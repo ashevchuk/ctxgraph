@@ -454,28 +454,38 @@ mod tests {
     #[test]
     fn component_options_merge_across_layers_with_provenance() {
         let resolved = resolve([
-            user("[components.default]\nhead_lines = 20\ntail_lines = 30\n"),
-            project("[components.default]\ntail_lines = 50\n"),
+            user("[components.selector.default]\nhead_lines = 20\ntail_lines = 30\n"),
+            project(
+                "[components.selector.default]\ntail_lines = 50\n\
+                 [components.renderer.default]\nmax_graph_links = 2\n",
+            ),
         ])
         .unwrap();
-        let options = &resolved.config.components["default"];
-        assert_eq!(options["head_lines"].as_integer(), Some(20));
-        assert_eq!(options["tail_lines"].as_integer(), Some(50));
+        let selector = &resolved.config.components["selector"]["default"];
+        assert_eq!(selector["head_lines"].as_integer(), Some(20));
+        assert_eq!(selector["tail_lines"].as_integer(), Some(50));
+        assert!(!selector.contains_key("max_graph_links"));
+        let renderer = &resolved.config.components["renderer"]["default"];
+        assert_eq!(renderer["max_graph_links"].as_integer(), Some(2));
         assert!(matches!(
-            resolved.source_of("components.default.head_lines"),
+            resolved.source_of("components.selector.default.head_lines"),
             Some(ConfigSource::UserFile(_))
         ));
         assert!(matches!(
-            resolved.source_of("components.default.tail_lines"),
+            resolved.source_of("components.selector.default.tail_lines"),
             Some(ConfigSource::ProjectFile(_))
         ));
     }
 
     #[test]
     fn component_options_can_be_set_from_env() {
-        let resolved = resolve(env(&[("CTXGRAPH_COMPONENTS__DEFAULT__HEAD_LINES", "5")])).unwrap();
+        let resolved = resolve(env(&[(
+            "CTXGRAPH_COMPONENTS__SELECTOR__DEFAULT__HEAD_LINES",
+            "5",
+        )]))
+        .unwrap();
         assert_eq!(
-            resolved.config.components["default"]["head_lines"].as_integer(),
+            resolved.config.components["selector"]["default"]["head_lines"].as_integer(),
             Some(5)
         );
     }

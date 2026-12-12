@@ -49,7 +49,8 @@ pub fn is_shown(selection: &Selection, line: u64) -> bool {
         .any(|r| (r.first..=r.last).contains(&line))
 }
 
-/// Settings for [`DefaultManifestRenderer`], read from `[components.default]`.
+/// Settings for [`DefaultManifestRenderer`], read from
+/// `[components.renderer.default]`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DefaultRendererOptions {

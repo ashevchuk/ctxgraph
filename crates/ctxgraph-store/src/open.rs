@@ -9,7 +9,7 @@ use serde::Deserialize;
 use crate::migrations::migrate;
 use crate::storage_error;
 
-/// Settings for the SQLite store, read from `[components.sqlite]`.
+/// Settings for the SQLite store, read from `[components.store.sqlite]`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StoreOptions {

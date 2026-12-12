@@ -7,7 +7,7 @@ use ctxgraph_core::signal::{LineSignal, SignalKind};
 use ctxgraph_core::traits::Selector;
 use serde::Deserialize;
 
-/// Settings for [`DefaultSelector`], read from `[components.default]`.
+/// Settings for [`DefaultSelector`], read from `[components.selector.default]`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DefaultSelectorOptions {

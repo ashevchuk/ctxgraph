@@ -256,10 +256,13 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   size, path globs → action and budgets), classifier/selector order,
   enabled languages, plugin list and capabilities, storage location, log
   level, hook deadline.
-- Per-implementation options: `[components.<name>]` is a free-form table
-  handed unchanged to the implementation registered under `<name>` (built-in
-  or plugin), so an implementation gains settings without a change to the
-  core schema. A plugin entry carries its own `options` table the same way.
+- Per-implementation options: `[components.<kind>.<name>]` (kind is
+  `chunker`, `classifier`, `selector`, `renderer`, `policy`, `store`, ...)
+  is a free-form table handed unchanged to the implementation of that kind
+  registered under `<name>` (built-in or plugin), so an implementation gains
+  settings without a change to the core schema, and implementations of
+  different kinds may share a name. A plugin entry carries its own
+  `options` table the same way.
 - Declarative classifiers: `[[classifier]]` entries (name, regular
   expression, optional tool and command filters, signal kind, severity)
   become `SignalClassifier`s under their name and are ordered in

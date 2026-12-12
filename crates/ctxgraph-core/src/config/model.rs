@@ -26,9 +26,10 @@ pub struct Config {
     pub log: LogConfig,
     pub graph: GraphConfig,
     pub plugins: Vec<PluginSpec>,
-    /// Options for implementations, keyed by the name they are registered
-    /// under. Each table is passed to that implementation unchanged.
-    pub components: BTreeMap<String, Table>,
+    /// Options for implementations, keyed by kind (`selector`, `store`, ...)
+    /// and then by the name they are registered under. Each table is passed
+    /// to that implementation unchanged.
+    pub components: BTreeMap<String, BTreeMap<String, Table>>,
     /// Classifiers defined by regular expressions.
     pub classifier: Vec<ClassifierRule>,
 }
