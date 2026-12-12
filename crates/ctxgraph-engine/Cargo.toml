@@ -8,16 +8,18 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+blake3.workspace = true
 ctxgraph-core.workspace = true
 ctxgraph-host-claude.workspace = true
 ctxgraph-output.workspace = true
+ctxgraph-store.workspace = true
+directories.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-ctxgraph-store.workspace = true
 tempfile.workspace = true
 
 [lints]

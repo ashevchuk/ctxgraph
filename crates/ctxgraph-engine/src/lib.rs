@@ -5,7 +5,9 @@ pub mod glob;
 pub mod pipeline;
 pub mod registry;
 pub mod rules;
+pub mod setup;
 
 pub use failopen::{ErrorSink, FileErrorLog, run_fail_open};
 pub use pipeline::{Engine, HookContext};
 pub use registry::{Registries, Registry};
+pub use setup::{Paths, Setup};

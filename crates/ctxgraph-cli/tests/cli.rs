@@ -1,0 +1,286 @@
+//! End-to-end: the `ctxgraph` binary fed with recorded Claude Code payloads.
+
+use std::path::{Path, PathBuf};
+
+use assert_cmd::cargo::cargo_bin_cmd;
+use serde_json::Value;
+
+fn repo_file(relative: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(relative)
+}
+
+fn payload(name: &str) -> Value {
+    let path = repo_file(&format!("fixtures/claude-code/{name}"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// The recorded Bash payload with a large real `cargo test` log as output.
+fn large_bash(command: &str) -> Vec<u8> {
+    let log = std::fs::read_to_string(repo_file("fixtures/logs/cargo-test.log")).unwrap();
+    let mut p = payload("post-tool-use-bash.json");
+    p["tool_input"]["command"] = command.into();
+    p["tool_response"]["stdout"] = log.repeat(8).into();
+    p.to_string().into_bytes()
+}
+
+struct Env {
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+    project: PathBuf,
+}
+
+impl Env {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        Self {
+            _dir: dir,
+            home,
+            project,
+        }
+    }
+
+    fn cmd(&self) -> assert_cmd::Command {
+        let mut cmd = cargo_bin_cmd!("ctxgraph");
+        cmd.env("CTXGRAPH_HOME", &self.home)
+            .env("CLAUDE_PROJECT_DIR", &self.project)
+            .current_dir(&self.project);
+        cmd
+    }
+
+    fn hook(&self, payload: Vec<u8>) -> String {
+        let output = self
+            .cmd()
+            .args(["hook", "claude-code", "post-tool-use"])
+            .write_stdin(payload)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(output).unwrap()
+    }
+
+    fn run(&self, args: &[&str]) -> String {
+        let output = self
+            .cmd()
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(output).unwrap()
+    }
+
+    fn error_log(&self) -> Vec<String> {
+        read_lines(&self.home.join("state/errors.log"))
+    }
+}
+
+/// Lines of a log file; a missing file has none. Any other read error fails
+/// the test instead of looking like an empty log.
+fn read_lines(path: &Path) -> Vec<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text.lines().map(str::to_owned).collect(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => panic!("cannot read {}: {err}", path.display()),
+    }
+}
+
+#[test]
+fn hook_trims_and_the_cli_retrieves_what_was_hidden() {
+    let env = Env::new();
+    let out = env.hook(large_bash("cargo test"));
+    let answer: Value = serde_json::from_str(&out).unwrap();
+    let stdout = answer["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+        .as_str()
+        .unwrap();
+    assert!(stdout.contains("[ctxgraph] Output trimmed"), "{stdout}");
+    assert!(stdout.contains("ctxgraph show 1 --lines A-B"), "{stdout}");
+    assert_eq!(env.error_log(), Vec::<String>::new());
+
+    let stats = env.run(&["stats"]);
+    assert!(stats.contains("sources:  1"), "{stats}");
+
+    let search = env.run(&["search", "sums_three_wrong", "--limit", "2"]);
+    assert!(search.starts_with("1:"), "{search}");
+
+    let shown = env.run(&["show", "1", "--lines", "40-42"]);
+    assert_eq!(
+        shown,
+        "    40  test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n    41  \n    42  error: test failed, to rerun pass `--bin demo`\n"
+    );
+    let raw = env.run(&["show", "1", "--lines", "42", "--raw"]);
+    assert_eq!(raw, "error: test failed, to rerun pass `--bin demo`\n");
+}
+
+#[test]
+fn small_output_passes_without_any_answer() {
+    let env = Env::new();
+    let small = serde_json::to_vec(&payload("post-tool-use-bash.json")).unwrap();
+    assert_eq!(env.hook(small), "");
+    assert!(env.run(&["stats"]).contains("sources:  0"));
+}
+
+#[test]
+fn ctxgraph_own_commands_are_never_trimmed() {
+    let env = Env::new();
+    assert_eq!(env.hook(large_bash("ctxgraph show 1 --lines 1-400")), "");
+    assert!(env.run(&["stats"]).contains("sources:  0"));
+}
+
+#[test]
+fn broken_configuration_allows_and_logs_one_line() {
+    let env = Env::new();
+    std::fs::write(env.project.join(".ctxgraph.toml"), "[hook\n").unwrap();
+    assert_eq!(env.hook(large_bash("cargo test")), "");
+    let log = env.error_log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("project file"), "{log:?}");
+}
+
+#[test]
+fn unreadable_persisted_output_allows_and_logs_one_line() {
+    let env = Env::new();
+    // Recorded with a path that does not exist on this machine.
+    let persisted = serde_json::to_vec(&payload("post-tool-use-bash-persisted.json")).unwrap();
+    assert_eq!(env.hook(persisted), "");
+    let log = env.error_log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("PostToolUse"), "{log:?}");
+}
+
+#[test]
+fn malformed_payload_allows_and_logs_one_line() {
+    let env = Env::new();
+    assert_eq!(env.hook(b"{not json".to_vec()), "");
+    assert_eq!(env.error_log().len(), 1);
+}
+
+#[test]
+fn configured_log_path_is_used() {
+    let env = Env::new();
+    let log = env.home.join("custom/hook.log");
+    let out = env
+        .cmd()
+        .env("CTXGRAPH_LOG__PATH", &log)
+        .args(["hook", "claude-code", "post-tool-use"])
+        .write_stdin(b"{not json".to_vec())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(out, Vec::<u8>::new());
+    assert_eq!(read_lines(&log).len(), 1);
+    assert_eq!(env.error_log(), Vec::<String>::new());
+}
+
+#[test]
+fn config_show_names_the_source_of_each_value() {
+    let env = Env::new();
+    std::fs::write(
+        env.project.join(".ctxgraph.toml"),
+        "[output]\nchunk_lines = 12\n",
+    )
+    .unwrap();
+    let out = env
+        .cmd()
+        .env("CTXGRAPH_HOOK__DEADLINE_MS", "750")
+        .args(["config", "show"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains("output.chunk_lines = 12  # project file "),
+        "{out}"
+    );
+    assert!(
+        out.contains("hook.deadline_ms = 750  # environment variable CTXGRAPH_HOOK__DEADLINE_MS"),
+        "{out}"
+    );
+    assert!(
+        out.contains("output.selector = \"default\"  # default"),
+        "{out}"
+    );
+}
+
+#[test]
+fn purge_by_source_and_by_project() {
+    let env = Env::new();
+    env.hook(large_bash("cargo test"));
+    env.hook(large_bash("cargo test --all"));
+    assert!(env.run(&["purge", "--source", "1"]).contains("removed 1"));
+    assert!(env.run(&["purge", "--this-project"]).contains("removed 1"));
+    assert!(env.run(&["stats"]).contains("sources:  0"));
+}
+
+#[test]
+fn purge_requires_exactly_one_scope() {
+    let env = Env::new();
+    env.cmd().args(["purge"]).assert().failure();
+    env.cmd()
+        .args(["purge", "--all", "--source", "1"])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn show_reports_unknown_sources_and_bad_ranges() {
+    let env = Env::new();
+    let missing = env
+        .cmd()
+        .args(["show", "9"])
+        .assert()
+        .failure()
+        .get_output()
+        .stderr
+        .clone();
+    assert!(
+        String::from_utf8(missing)
+            .unwrap()
+            .contains("no stored output with id 9")
+    );
+    env.hook(large_bash("cargo test"));
+    for range in ["0-3", "5-2", "x"] {
+        env.cmd()
+            .args(["show", "1", "--lines", range])
+            .assert()
+            .failure();
+    }
+}
+
+#[test]
+fn doctor_passes_on_a_healthy_setup_and_fails_on_broken_configuration() {
+    let env = Env::new();
+    let out = env.run(&["doctor"]);
+    assert!(out.contains("ok    pipeline"), "{out}");
+    assert!(!out.contains("FAIL"), "{out}");
+
+    std::fs::write(
+        env.project.join(".ctxgraph.toml"),
+        "[output]\nselector = \"nope\"\n",
+    )
+    .unwrap();
+    let out = env
+        .cmd()
+        .args(["doctor"])
+        .assert()
+        .failure()
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains("FAIL  pipeline") && out.contains("unknown selector"),
+        "{out}"
+    );
+}

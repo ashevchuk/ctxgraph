@@ -6,7 +6,11 @@ of the project. Claude Code is the first supported host.
 
 ## Status
 
-Early development. The workspace skeleton exists; no functionality yet.
+Early development. Working: the `ctxgraph hook claude-code post-tool-use`
+hook (trims large output, stores it, replaces it with shown lines plus a
+manifest), and `search`, `show`, `stats`, `purge`, `config show` and
+`doctor`. Not yet: packaging and setup for Claude Code, the code graph,
+plugins.
 
 ## Documents
 

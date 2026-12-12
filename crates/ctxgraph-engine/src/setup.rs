@@ -1,0 +1,319 @@
+//! Locating files and loading configuration for one project.
+
+use std::path::{Path, PathBuf};
+
+use ctxgraph_core::config::{ConfigLayer, ConfigSource, ResolvedConfig, resolve};
+use ctxgraph_core::{Error, Result};
+use ctxgraph_store::{SqliteOutputStore, StoreOptions};
+
+use crate::pipeline::Engine;
+use crate::registry::{Registries, options};
+
+/// Puts all of ctxgraph's files under one directory instead of the
+/// platform's configuration, data and state directories.
+pub const HOME_ENV: &str = "CTXGRAPH_HOME";
+/// Project configuration file name, at the project root.
+pub const PROJECT_FILE: &str = ".ctxgraph.toml";
+/// Longest project name kept in a database file name.
+const MAX_NAME_CHARS: usize = 40;
+/// Hex digits of the project path hash in a database file name.
+const HASH_DIGITS: usize = 16;
+
+/// Base directories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paths {
+    pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub state_dir: PathBuf,
+}
+
+impl Paths {
+    /// Directories under `home` when given (see [`HOME_ENV`]), otherwise the
+    /// platform's directories for ctxgraph.
+    pub fn new(home: Option<PathBuf>) -> Result<Self> {
+        if let Some(home) = home {
+            return Ok(Self {
+                config_dir: home.join("config"),
+                data_dir: home.join("data"),
+                state_dir: home.join("state"),
+            });
+        }
+        let dirs = directories::ProjectDirs::from("", "", "ctxgraph").ok_or_else(|| {
+            Error::Other("cannot determine the home directory; set CTXGRAPH_HOME".into())
+        })?;
+        Ok(Self {
+            config_dir: dirs.config_dir().to_path_buf(),
+            data_dir: dirs.data_dir().to_path_buf(),
+            state_dir: dirs
+                .state_dir()
+                .unwrap_or_else(|| dirs.data_dir())
+                .to_path_buf(),
+        })
+    }
+
+    pub fn user_config_file(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
+    pub fn default_error_log(&self) -> PathBuf {
+        self.state_dir.join("errors.log")
+    }
+
+    /// One database per project root: a readable name plus a hash of the
+    /// full path, so projects with the same directory name stay apart.
+    pub fn database_for(&self, project_root: &Path) -> PathBuf {
+        let name: String = project_root
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(MAX_NAME_CHARS)
+            .collect();
+        let name = if name.is_empty() {
+            "root".to_owned()
+        } else {
+            name
+        };
+        let hash = blake3::hash(project_root.to_string_lossy().as_bytes()).to_hex();
+        self.data_dir
+            .join("projects")
+            .join(format!("{name}-{}.sqlite", &hash[..HASH_DIGITS]))
+    }
+}
+
+/// The project root: an explicit choice, then the host's announcement,
+/// then the working directory. Canonical when the directory exists.
+pub fn project_root(
+    explicit: Option<PathBuf>,
+    announced: Option<PathBuf>,
+    cwd: PathBuf,
+) -> PathBuf {
+    let root = explicit.or(announced).unwrap_or(cwd);
+    std::fs::canonicalize(&root).unwrap_or(root)
+}
+
+/// Environment variables as strings; variables that are not valid UTF-8
+/// cannot be configuration values and are skipped.
+pub fn env_vars() -> Vec<(String, String)> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
+/// A configuration file that was looked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigFile {
+    pub source: ConfigSource,
+    pub path: PathBuf,
+    pub found: bool,
+}
+
+/// Everything needed to serve one project.
+#[derive(Debug, Clone)]
+pub struct Setup {
+    pub paths: Paths,
+    pub project_root: PathBuf,
+    pub resolved: ResolvedConfig,
+    pub files: Vec<ConfigFile>,
+}
+
+impl Setup {
+    /// Reads the user and project configuration files (both optional) and
+    /// the environment, and merges them over the defaults.
+    pub fn load(paths: Paths, project_root: PathBuf, env: Vec<(String, String)>) -> Result<Self> {
+        let candidates = [
+            ConfigSource::UserFile(paths.user_config_file()),
+            ConfigSource::ProjectFile(project_root.join(PROJECT_FILE)),
+        ];
+        let mut layers = Vec::new();
+        let mut files = Vec::new();
+        for source in candidates {
+            let path = match &source {
+                ConfigSource::UserFile(p) | ConfigSource::ProjectFile(p) => p.clone(),
+                _ => unreachable!("only file sources are listed"),
+            };
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    layers.push(ConfigLayer::from_toml(source.clone(), &text)?);
+                    files.push(ConfigFile {
+                        source,
+                        path,
+                        found: true,
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => files.push(ConfigFile {
+                    source,
+                    path,
+                    found: false,
+                }),
+                Err(err) => {
+                    return Err(Error::Config {
+                        origin: source.to_string(),
+                        message: err.to_string(),
+                    });
+                }
+            }
+        }
+        layers.extend(ConfigLayer::from_env(env));
+        Ok(Self {
+            paths,
+            project_root,
+            resolved: resolve(layers)?,
+            files,
+        })
+    }
+
+    pub fn database_path(&self) -> PathBuf {
+        self.resolved
+            .config
+            .storage
+            .path
+            .clone()
+            .unwrap_or_else(|| self.paths.database_for(&self.project_root))
+    }
+
+    pub fn error_log_path(&self) -> PathBuf {
+        self.resolved
+            .config
+            .log
+            .path
+            .clone()
+            .unwrap_or_else(|| self.paths.default_error_log())
+    }
+
+    pub fn open_store(&self) -> Result<SqliteOutputStore> {
+        let config = &self.resolved.config;
+        let empty = toml::Table::new();
+        let table = config
+            .components
+            .get("store")
+            .and_then(|by_name| by_name.get("sqlite"))
+            .unwrap_or(&empty);
+        let store_options: StoreOptions = options("store", "sqlite", table)?;
+        SqliteOutputStore::open(&self.database_path(), &store_options)
+    }
+
+    pub fn engine(&self, host: &str, registries: &Registries) -> Result<Engine> {
+        Engine::assemble(
+            &self.resolved.config,
+            registries,
+            host,
+            Box::new(self.open_store()?),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(dir: &Path) -> Paths {
+        Paths::new(Some(dir.to_path_buf())).unwrap()
+    }
+
+    #[test]
+    fn database_names_are_readable_stable_and_distinct() {
+        let p = paths(Path::new("/h"));
+        let a = p.database_for(Path::new("/work/my app"));
+        assert_eq!(a, p.database_for(Path::new("/work/my app")));
+        let name = a.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("my_app-") && name.ends_with(".sqlite"),
+            "{name}"
+        );
+        assert_eq!(name.len(), "my_app-".len() + HASH_DIGITS + ".sqlite".len());
+        assert_ne!(a, p.database_for(Path::new("/other/my app")));
+        assert!(a.starts_with("/h/data/projects"));
+        let root = p.database_for(Path::new("/"));
+        assert!(
+            root.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("root-")
+        );
+    }
+
+    #[test]
+    fn files_and_environment_layer_with_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        std::fs::create_dir_all(&p.config_dir).unwrap();
+        std::fs::write(p.user_config_file(), "[output]\nchunk_lines = 7\n").unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(PROJECT_FILE), "[hook]\ndeadline_ms = 99\n").unwrap();
+
+        let setup = Setup::load(
+            p,
+            project.clone(),
+            vec![("CTXGRAPH_LOG__LEVEL".into(), "debug".into())],
+        )
+        .unwrap();
+        let config = &setup.resolved.config;
+        assert_eq!(
+            (
+                config.output.chunk_lines,
+                config.hook.deadline_ms,
+                config.log.level.as_str()
+            ),
+            (7, 99, "debug")
+        );
+        assert!(matches!(
+            setup.resolved.source_of("hook.deadline_ms"),
+            Some(ConfigSource::ProjectFile(path)) if path == &project.join(PROJECT_FILE)
+        ));
+        assert!(setup.files.iter().all(|f| f.found));
+    }
+
+    #[test]
+    fn missing_files_are_fine_and_broken_ones_are_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let setup = Setup::load(paths(dir.path()), dir.path().to_path_buf(), Vec::new()).unwrap();
+        assert!(setup.files.iter().all(|f| !f.found));
+        assert_eq!(setup.database_path(), setup.paths.database_for(dir.path()));
+
+        std::fs::write(dir.path().join(PROJECT_FILE), "[hook\n").unwrap();
+        let err = Setup::load(paths(dir.path()), dir.path().to_path_buf(), Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("project file"), "{err}");
+    }
+
+    #[test]
+    fn storage_and_log_paths_follow_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let setup = Setup::load(
+            paths(dir.path()),
+            dir.path().to_path_buf(),
+            vec![
+                ("CTXGRAPH_STORAGE__PATH".into(), "/db/x.sqlite".into()),
+                ("CTXGRAPH_LOG__PATH".into(), "/logs/e.log".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(setup.database_path(), PathBuf::from("/db/x.sqlite"));
+        assert_eq!(setup.error_log_path(), PathBuf::from("/logs/e.log"));
+    }
+
+    #[test]
+    fn explicit_root_wins_over_announced_and_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(
+            project_root(Some(dir.path().into()), Some("/a".into()), "/b".into()),
+            canonical
+        );
+        assert_eq!(
+            project_root(None, Some("/nonexistent-a".into()), "/b".into()),
+            PathBuf::from("/nonexistent-a")
+        );
+        assert_eq!(
+            project_root(None, None, "/nonexistent-b".into()),
+            PathBuf::from("/nonexistent-b")
+        );
+    }
+}
