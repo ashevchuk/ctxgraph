@@ -114,9 +114,14 @@ benchmarks, CI, lints.
 - D10. The dependencies in section 9 are approved. Any crate not listed there
   needs approval before it is added.
 - D11. Trimming a 1 MB log has two budgets: 30 ms in process and 50 ms for a
-  cold hook process from start to exit (section 8). The daemon (phase 5) is
+  cold hook process from start to exit (section 8). The daemon (phase 4) is
   expected to bring the cold figure under 30 ms; it is not moved earlier for
   this.
+- D12. The daemon comes right after the graph half (phase 4), ahead of the
+  WASM plugins: an edit hook in a fresh process pays the tags query compile
+  (9 to 85 ms per language) and a full parse, so the single-file update
+  budget of section 8 is met through a daemon that keeps compiled queries
+  and parse trees. Process plugins still follow the WASM plugins.
 
 ## 4. Approaches considered
 
@@ -141,7 +146,7 @@ ctxgraph/
     ctxgraph-output/         chunking, signal classification, selection, manifest
     ctxgraph-graph/          tree-sitter extractors, indexer, graph algorithms
     ctxgraph-plugin-wasm/    wasmtime component host
-    ctxgraph-plugin-proc/    process plugin host (phase 5)
+    ctxgraph-plugin-proc/    process plugin host (phase 6)
     ctxgraph-plugin-sdk/     guest-side Rust SDK for writing WASM plugins
     ctxgraph-host-claude/    Claude Code hook protocol adapter
     ctxgraph-engine/         composition root: registries, config loading, wiring
@@ -211,7 +216,7 @@ interchangeable.
 - `PreToolUse` hook: used only by `DenyRedirect` policies (off by default).
 - `SessionStart` hook: open/create the project database; if the graph is
   missing or stale, spawn a detached `ctxgraph index` background process and
-  return immediately (the daemon takes this over in phase 5). Optionally
+  return immediately (the daemon takes this over in phase 4). Optionally
   inject a short project overview (configurable, off by default).
   *My call:* a per-project lock file guarantees one indexer at a time; edit
   hooks that find the lock held write the touched path to a pending queue
@@ -260,13 +265,13 @@ the error log (anti-goal A2). The hook enforces its own deadline.
 
 ### 5.5 Plugins
 
-- **WASM (phase 4):** WebAssembly Component Model via `wasmtime`. WIT package
+- **WASM (phase 5):** WebAssembly Component Model via `wasmtime`. WIT package
   `ctxgraph:plugin@0.1.0` with one world per extension kind:
   `classifier`, `extractor`, `selector`, `policy`. Data passes by value.
   No WASI capabilities unless granted per plugin in configuration (A6).
   Compiled modules are cached on disk keyed by module hash and wasmtime
   version. Fuel or epoch limits bound execution time.
-- **Process (phase 5):** JSON-RPC 2.0 over stdio, method set mirroring the
+- **Process (phase 6):** JSON-RPC 2.0 over stdio, method set mirroring the
   WIT interfaces (schema generated from the same Rust types). Plugins are
   long-lived children of a per-user daemon; the hook talks to the daemon over
   a Unix socket and falls back to built-ins if the daemon is absent.
@@ -396,11 +401,15 @@ input is either shown or counted in the manifest.
 3. **Graph half.** Extractors for the six languages, indexer with content
    hashing, incremental update on edits, Read outline action, mention
    resolution, graph CLI and MCP server.
-4. **WASM plugins.** WIT package, wasmtime host, guest SDK, example plugins
+4. **Daemon (D12).** Per-user daemon over a local socket that keeps
+   compiled queries, classifiers and open databases, re-parses edited files
+   incrementally from retained trees, and takes over background indexing;
+   the hook delegates to it and falls back to doing the work itself.
+5. **WASM plugins.** WIT package, wasmtime host, guest SDK, example plugins
    (a classifier and an extractor), compile cache, capability grants.
-5. **Daemon and process plugins.** Daemon, socket protocol, process plugin
-   host, graphify adapter plugin.
-6. **Later.** Community detection and overview, compaction/resume journal,
+6. **Process plugins.** Process plugin host under the daemon, graphify
+   adapter plugin.
+7. **Later.** Community detection and overview, compaction/resume journal,
    further hosts (Codex, Gemini CLI), further languages (Java, Perl, shell).
 
 Each phase ends with its tests and benchmarks green. No version bumps, tags
@@ -423,7 +432,7 @@ or releases without an explicit request.
   | Hook pass-through (small output), process start to exit | p95 ≤ 5 ms |
   | Trim of a 1 MB log incl. store and manifest, in process | ≤ 30 ms (D11) |
   | Same, cold hook process from start to exit | ≤ 50 ms (D11) |
-  | Single-file graph update after an edit (≤ 2,000 lines) | ≤ 20 ms |
+  | Single-file graph update after an edit (≤ 2,000 lines) | ≤ 20 ms, through the daemon (D12) |
   | Full index of a 100k-line repository | ≤ 10 s |
   | FTS search returning 10 hits | ≤ 5 ms |
 
@@ -433,9 +442,9 @@ or releases without an explicit request.
   *My call:* the budgets apply with built-ins only. Each enabled WASM plugin
   has its own measured per-call cost reported by `ctxgraph plugin check`,
   and plugins with precompiled, cached modules are expected to add well
-  under a millisecond each. If phase 4 benchmarks show the hook cannot stay
-  within 2x the built-in budget with typical plugins enabled, the daemon
-  moves ahead of phase 4 and the hook delegates plugin calls to it.
+  under a millisecond each. If the WASM phase's benchmarks show the hook
+  cannot stay within 2x the built-in budget with typical plugins enabled,
+  the hook delegates plugin calls to the daemon, which exists by then (D12).
 - CI: GitHub Actions, Linux required, macOS/Windows build and test.
 - MSRV: the current stable at project start (1.100), recorded in
   `rust-version`.

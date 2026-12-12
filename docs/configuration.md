@@ -156,7 +156,7 @@ background.
 ### Reserved for later phases
 
 `[[plugins]]` with `name`, `path`, `capabilities`, `enabled` and `options`
-(plugins, phases 4 and 5) is accepted and validated but not used yet.
+(plugins, phases 5 and 6) is accepted and validated but not used yet.
 
 ## Commands
 

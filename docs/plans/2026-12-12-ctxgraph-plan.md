@@ -110,7 +110,25 @@ findings document stays.
 8. Benchmarks: full index of a 100k-line repo, single-file update.
    Check: budgets met; `docs/benchmarks.md` updated.
 
-## Phase 4: WASM plugins
+## Phase 4: daemon (D12)
+
+Moved ahead of the plugin phases by decision D12.
+1. Daemon: per-user process on a local socket (Unix socket; named pipe on
+   Windows), started on demand, exits when idle; version handshake so a hook
+   never talks to a daemon of another build.
+2. Hook delegation with fallback: the hook sends the payload and answers
+   with the daemon's reply, or does the work itself when the daemon is
+   absent, busy past the deadline or of another version.
+3. Warm state in the daemon: compiled tags queries and classifiers, open
+   databases per project, retained parse trees for incremental re-parsing
+   of edited files; background indexing moves into it.
+4. Benchmarks: single-file update through the daemon, edit hook end to end,
+   pass-through with and without the daemon.
+Check for the phase: hook works with and without the daemon (tests for
+absent, killed and mismatched daemons); single-file update budget (section
+8) met through the daemon; `docs/benchmarks.md` updated.
+
+## Phase 5: WASM plugins
 
 1. WIT package `ctxgraph:plugin@0.1.0` in `wit/` (section 5.5).
 2. `ctxgraph-plugin-wasm`: component host, capability grants, fuel/epoch
@@ -122,16 +140,15 @@ Check for the phase: examples load and run through the engine; a plugin
 without grants cannot read files or the network (test); hook budget rule
 from section 8 evaluated and recorded.
 
-## Phase 5: daemon and process plugins
+## Phase 6: process plugins
 
-1. Daemon with Unix socket, hook delegation with built-in fallback.
-2. `ctxgraph-plugin-proc`: JSON-RPC 2.0 over stdio, schema from shared types.
-3. graphify adapter plugin contributing INFERRED edges.
-Check for the phase: hook works with and without the daemon; a crashed
-plugin is restarted and never blocks a hook; INFERRED edges appear with
-provenance.
+1. `ctxgraph-plugin-proc`: JSON-RPC 2.0 over stdio, schema from shared types,
+   plugins as children of the daemon.
+2. graphify adapter plugin contributing INFERRED edges.
+Check for the phase: a crashed plugin is restarted and never blocks a hook;
+INFERRED edges appear with provenance.
 
-## Phase 6: later
+## Phase 7: later
 
 Community detection and overview, compaction/resume journal, hosts Codex and
 Gemini CLI, languages Java, Perl, shell. Each gets its own design update

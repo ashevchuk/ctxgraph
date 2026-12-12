@@ -29,7 +29,7 @@ spawn to exit, so this harness is plain Rust.
 | FTS search, 10 hits, words (`search`) | 2.05 ms | ≤ 5 ms | met |
 | FTS search, 10 hits, substring | 1.35 ms | ≤ 5 ms | met |
 | FTS search, 10 hits, auto | 3.38 ms | ≤ 5 ms | met |
-| Graph update of one edited 2,000-line Rust file, in process (`update`) | 25.4 ms | ≤ 20 ms | not met (open) |
+| Graph update of one edited 2,000-line Rust file, in process (`update`) | 25.4 ms | ≤ 20 ms | not met; to be met through the daemon (phase 4, D12) |
 | Edit hook, 2,000-line file changed, cold process | p50 45.2 ms, p95 48.5 ms | (none yet) | |
 | Edit hook, file unchanged, cold process | p50 5.3 ms, p95 7.6 ms | (none yet) | |
 
@@ -43,7 +43,7 @@ loaded machine, which the baseline shows as well.
 A cold 1 MB trim adds to the in-process figure the process start, reading
 1 MB from stdin, opening the database and compiling the classifier patterns
 (built in parallel, about 1 ms). Both budgets are set by design decision
-D11; the phase 5 daemon, which keeps classifiers compiled and the database
+D11; the phase 4 daemon (D12), which keeps classifiers compiled and the database
 open, is expected to bring the cold figure under 30 ms.
 
 ### Graph update of one file

@@ -60,7 +60,7 @@ location as well.
 
 ## Plugins
 
-Plugins (phases 4 and 5) receive output content: a classifier sees every
+Plugins (phases 5 and 6) receive output content: a classifier sees every
 line it classifies, a selector sees the lines it chooses from. WASM plugins
 get no filesystem, network, clock or environment access unless the
 configuration grants it in their `capabilities`. A plugin granted network
