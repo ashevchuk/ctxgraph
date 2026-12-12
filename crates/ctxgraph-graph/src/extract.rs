@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use ctxgraph_core::graph::{
     Confidence, Edge, EdgeKind, FileGraph, Node, NodeId, NodeKind, Reference, Span,
@@ -43,26 +44,54 @@ pub struct LanguageSpec {
 }
 
 /// Extracts nodes, containment edges and references with a tags query.
-#[derive(Debug)]
+///
+/// The query is compiled on first use: compiling costs 8 to 85 ms depending
+/// on the language, and a file whose hash is unchanged needs no extraction.
+/// The version comes from the query text, so it is known without compiling.
 pub struct QueryExtractor {
     spec: LanguageSpec,
-    query: Query,
+    query_source: String,
+    query: OnceLock<std::result::Result<Query, String>>,
     version: String,
+}
+
+impl std::fmt::Debug for QueryExtractor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryExtractor")
+            .field("language", &self.spec.name)
+            .field("version", &self.version)
+            .field("compiled", &self.query.get().is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl QueryExtractor {
     pub fn new(spec: LanguageSpec, query_source: &str) -> Result<Self> {
-        let query = Query::new(&spec.language, query_source).map_err(|err| Error::Config {
-            origin: format!("{} extractor query", spec.name),
-            message: err.to_string(),
-        })?;
         let hash = blake3::hash(query_source.as_bytes()).to_hex();
         let version = format!("{}-{REVISION}-{}", spec.name, &hash[..QUERY_HASH_DIGITS]);
         Ok(Self {
             spec,
-            query,
+            query_source: query_source.to_owned(),
+            query: OnceLock::new(),
             version,
         })
+    }
+
+    /// Compiles the query now, reporting errors in it.
+    pub fn compile(&self) -> Result<()> {
+        self.query().map(|_| ())
+    }
+
+    fn query(&self) -> Result<&Query> {
+        self.query
+            .get_or_init(|| {
+                Query::new(&self.spec.language, &self.query_source).map_err(|err| err.to_string())
+            })
+            .as_ref()
+            .map_err(|message| Error::Config {
+                origin: format!("{} extractor query", self.spec.name),
+                message: message.clone(),
+            })
     }
 }
 
@@ -107,6 +136,10 @@ impl Extractor for QueryExtractor {
         self.spec.extensions
     }
 
+    fn prepare(&self) -> Result<()> {
+        self.compile()
+    }
+
     fn extract(&self, path: &Path, source: &[u8]) -> Result<FileGraph> {
         let mut parser = Parser::new();
         parser
@@ -115,7 +148,7 @@ impl Extractor for QueryExtractor {
         let tree = parser.parse(source, None).ok_or_else(|| {
             Error::Other(format!("{}: parser gave no tree", path.display()).into())
         })?;
-        let (definitions, scopes, references) = self.capture(&tree, source);
+        let (definitions, scopes, references) = self.capture(self.query()?, &tree, source);
         let lines = tree.root_node().end_position().row as u64 + 1;
         Ok(
             Builder::new(path, self.spec.separator, definitions, &scopes).finish(
@@ -130,10 +163,11 @@ impl Extractor for QueryExtractor {
 impl QueryExtractor {
     fn capture(
         &self,
+        query: &Query,
         tree: &tree_sitter::Tree,
         source: &[u8],
     ) -> (Vec<Captured>, Vec<ScopeCapture>, Vec<RefCapture>) {
-        let names = self.query.capture_names();
+        let names = query.capture_names();
         let text = |node: tree_sitter::Node<'_>| {
             String::from_utf8_lossy(&source[node.byte_range()]).into_owned()
         };
@@ -142,7 +176,7 @@ impl QueryExtractor {
         let mut references = Vec::new();
 
         let mut cursor = QueryCursor::new();
-        let mut matches = cursor.matches(&self.query, tree.root_node(), source);
+        let mut matches = cursor.matches(query, tree.root_node(), source);
         while let Some(found) = matches.next() {
             let mut role = None;
             let mut name = None;
@@ -249,8 +283,13 @@ struct Builder<'a> {
     definitions: Vec<Captured>,
     scopes: &'a [ScopeCapture],
     parents: Vec<Option<Container>>,
+    /// Innermost definition strictly enclosing each scope.
+    scope_parents: Vec<Option<usize>>,
     qualified: Vec<String>,
     ids: Vec<NodeId>,
+    /// First type with a given qualified name.
+    types: HashMap<String, usize>,
+    scope_by_range: HashMap<(usize, usize), usize>,
     file_id: NodeId,
 }
 
@@ -272,47 +311,91 @@ impl<'a> Builder<'a> {
             definitions,
             scopes,
             parents: Vec::new(),
+            scope_parents: Vec::new(),
             qualified: Vec::new(),
             ids: Vec::new(),
+            types: HashMap::new(),
+            scope_by_range: HashMap::new(),
             file_id,
         };
-        builder.parents = (0..builder.definitions.len())
-            .map(|i| builder.parent_of(i))
-            .collect();
+        builder.link_parents();
         for index in 0..builder.definitions.len() {
             let name = builder.qualify(index);
             builder.qualified.push(name);
         }
         builder.normalize_kinds();
         builder.ids = builder.assign_ids();
+        for (index, definition) in builder.definitions.iter().enumerate() {
+            if definition.kind == NodeKind::Type {
+                builder
+                    .types
+                    .entry(builder.qualified[index].clone())
+                    .or_insert(index);
+            }
+        }
+        for (index, scope) in builder.scopes.iter().enumerate() {
+            builder.scope_by_range.entry(scope.range).or_insert(index);
+        }
         builder
     }
 
-    /// Innermost definition or scope enclosing definition `index`.
-    fn parent_of(&self, index: usize) -> Option<Container> {
-        let range = self.definitions[index].range;
-        let definition = (0..self.definitions.len())
-            .filter(|&i| i != index && contains(self.definitions[i].range, range))
-            .min_by_key(|&i| size(self.definitions[i].range));
-        let scope = (0..self.scopes.len())
-            .filter(|&i| contains(self.scopes[i].range, range))
-            .min_by_key(|&i| size(self.scopes[i].range));
-        match (definition, scope) {
-            (Some(d), Some(s)) if size(self.scopes[s].range) < size(self.definitions[d].range) => {
-                Some(Container::Scope(s))
+    /// Finds the innermost strictly enclosing definition and scope of every
+    /// definition, and the innermost enclosing definition of every scope, in
+    /// one sweep: items sorted outermost-first, with a stack of the open
+    /// ones. A definition's parent is the smaller of the two, the definition
+    /// on a tie.
+    fn link_parents(&mut self) {
+        let mut items: Vec<Container> = (0..self.definitions.len())
+            .map(Container::Definition)
+            .chain((0..self.scopes.len()).map(Container::Scope))
+            .collect();
+        let range_of = |item: &Container| match *item {
+            Container::Definition(i) => self.definitions[i].range,
+            Container::Scope(i) => self.scopes[i].range,
+        };
+        items.sort_by(|a, b| {
+            let (a, b) = (range_of(a), range_of(b));
+            a.0.cmp(&b.0).then(b.1.cmp(&a.1))
+        });
+        let mut parents = vec![None; self.definitions.len()];
+        let mut scope_parents = vec![None; self.scopes.len()];
+        let mut open: Vec<Container> = Vec::new();
+        for item in items {
+            let range = range_of(&item);
+            while open.last().is_some_and(|top| range_of(top).1 < range.1) {
+                open.pop();
             }
-            (Some(d), _) => Some(Container::Definition(d)),
-            (None, Some(s)) => Some(Container::Scope(s)),
-            (None, None) => None,
+            let enclosing = |want_scope: bool| {
+                open.iter().rev().copied().find(|candidate| {
+                    matches!(candidate, Container::Scope(_)) == want_scope
+                        && contains(range_of(candidate), range)
+                })
+            };
+            let definition = enclosing(false);
+            match item {
+                Container::Definition(index) => {
+                    parents[index] = match (definition, enclosing(true)) {
+                        (Some(d), Some(s)) if size(range_of(&s)) < size(range_of(&d)) => Some(s),
+                        (Some(d), _) => Some(d),
+                        (None, scope) => scope,
+                    };
+                }
+                Container::Scope(index) => {
+                    scope_parents[index] = match definition {
+                        Some(Container::Definition(d)) => Some(d),
+                        _ => None,
+                    };
+                }
+            }
+            open.push(item);
         }
+        self.parents = parents;
+        self.scope_parents = scope_parents;
     }
 
     /// Qualified name of a scope: its name under whatever encloses it.
     fn scope_name(&self, scope: usize) -> String {
-        let range = self.scopes[scope].range;
-        let enclosing = (0..self.qualified.len())
-            .filter(|&i| contains(self.definitions[i].range, range))
-            .min_by_key(|&i| size(self.definitions[i].range));
+        let enclosing = self.scope_parents[scope].filter(|&i| i < self.qualified.len());
         match enclosing {
             Some(i) => format!(
                 "{}{}{}",
@@ -388,9 +471,7 @@ impl<'a> Builder<'a> {
     }
 
     fn type_named(&self, qualified: &str) -> Option<NodeId> {
-        (0..self.definitions.len())
-            .find(|&i| self.qualified[i] == qualified && self.definitions[i].kind == NodeKind::Type)
-            .map(|i| self.ids[i].clone())
+        self.types.get(qualified).map(|&i| self.ids[i].clone())
     }
 
     fn container_of(&self, index: usize) -> NodeId {
@@ -431,12 +512,12 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Who a reference belongs to. One captured on a scope's own node (Rust
-    /// `impl Trait for Type`) belongs to the scope's type; `None` drops one
-    /// that names that type itself (`impl Type` is not inheritance).
-    fn owner_of(&self, reference: &RefCapture) -> Option<NodeId> {
-        let scope = self.scopes.iter().position(|s| s.range == reference.range);
-        if let Some(scope) = scope {
+    /// Who a reference belongs to, given the innermost definition around it.
+    /// One captured on a scope's own node (Rust `impl Trait for Type`)
+    /// belongs to the scope's type; `None` drops one that names that type
+    /// itself (`impl Type` is not inheritance).
+    fn owner_of(&self, reference: &RefCapture, innermost: Option<usize>) -> Option<NodeId> {
+        if let Some(&scope) = self.scope_by_range.get(&reference.range) {
             if reference.kind == EdgeKind::Inherits && self.scopes[scope].name == reference.name {
                 return None;
             }
@@ -444,13 +525,42 @@ impl<'a> Builder<'a> {
                 return Some(owner);
             }
         }
-        let at = reference.range.0;
-        Some(
-            (0..self.definitions.len())
-                .filter(|&i| self.definitions[i].range.0 <= at && at < self.definitions[i].range.1)
-                .min_by_key(|&i| size(self.definitions[i].range))
-                .map_or_else(|| self.file_id.clone(), |i| self.ids[i].clone()),
-        )
+        Some(innermost.map_or_else(|| self.file_id.clone(), |i| self.ids[i].clone()))
+    }
+
+    /// For each position, the innermost definition containing it (start
+    /// inclusive, end exclusive); `positions` may come in any order.
+    fn innermost_at(&self, positions: &[usize]) -> Vec<Option<usize>> {
+        let mut order: Vec<usize> = (0..positions.len()).collect();
+        order.sort_by_key(|&i| positions[i]);
+        let mut result = vec![None; positions.len()];
+        let mut open: Vec<usize> = Vec::new();
+        let mut next = 0;
+        for i in order {
+            let at = positions[i];
+            while next < self.definitions.len() && self.definitions[next].range.0 <= at {
+                let start = self.definitions[next].range.0;
+                while open
+                    .last()
+                    .is_some_and(|&top| self.definitions[top].range.1 <= start)
+                {
+                    open.pop();
+                }
+                open.push(next);
+                next += 1;
+            }
+            while open
+                .last()
+                .is_some_and(|&top| self.definitions[top].range.1 <= at)
+            {
+                open.pop();
+            }
+            result[i] =
+                open.iter().rev().copied().find(|&d| {
+                    self.definitions[d].range.0 <= at && at < self.definitions[d].range.1
+                });
+        }
+        result
     }
 
     fn finish(self, source_len: usize, lines: u64, references: Vec<RefCapture>) -> FileGraph {
@@ -478,9 +588,11 @@ impl<'a> Builder<'a> {
                 origin: None,
             });
         }
+        let positions: Vec<usize> = references.iter().map(|r| r.range.0).collect();
+        let innermost = self.innermost_at(&positions);
         let mut seen = HashSet::new();
-        for reference in references {
-            let Some(from) = self.owner_of(&reference) else {
+        for (reference, innermost) in references.into_iter().zip(innermost) {
+            let Some(from) = self.owner_of(&reference, innermost) else {
                 continue;
             };
             if seen.insert((

@@ -531,3 +531,38 @@ fn session_start_does_not_index_when_disabled() {
         graph_line(&env)
     );
 }
+
+fn graph_nodes(env: &Env) -> u64 {
+    let line = graph_line(env);
+    line.split(", ")
+        .find_map(|part| part.strip_suffix(" nodes"))
+        .unwrap_or_else(|| panic!("no node count in {line:?}"))
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn an_edit_updates_the_graph() {
+    let env = code_env();
+    env.run(&["index"]);
+    let before = graph_nodes(&env);
+
+    let file = env.project.join("python/tok.py");
+    let content = format!(
+        "{}\n\ndef detokenize(tokens):\n    return ' '.join(tokens)\n",
+        std::fs::read_to_string(&file).unwrap()
+    );
+    std::fs::write(&file, &content).unwrap();
+    let payload = serde_json::json!({
+        "session_id": "s-1",
+        "cwd": env.project,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Write",
+        "tool_input": {"file_path": file, "content": content},
+        "tool_response": {"type": "update", "filePath": file, "content": content},
+        "tool_use_id": "toolu_w"
+    });
+    assert_eq!(env.hook(payload.to_string().into_bytes()), "");
+    assert_eq!(graph_nodes(&env), before + 1);
+    assert_eq!(env.error_log(), Vec::<String>::new());
+}

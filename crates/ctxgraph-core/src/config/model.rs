@@ -264,6 +264,9 @@ pub struct GraphConfig {
     pub index_on_session_start: bool,
     /// An index lock not updated for this long belongs to a crashed indexer.
     pub stale_lock_secs: u64,
+    /// Tools whose successful call changed a file; the file is re-extracted
+    /// after the call.
+    pub update_tools: Vec<String>,
 }
 
 impl Default for GraphConfig {
@@ -283,6 +286,9 @@ impl Default for GraphConfig {
             max_file_bytes: DEFAULT_MAX_INDEXED_FILE_BYTES,
             index_on_session_start: true,
             stale_lock_secs: DEFAULT_STALE_LOCK_SECS,
+            update_tools: ["Edit", "Write", "MultiEdit", "NotebookEdit"]
+                .map(str::to_owned)
+                .to_vec(),
         }
     }
 }

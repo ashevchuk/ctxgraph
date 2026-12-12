@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use ctxgraph_core::traits::{Extractor, OutputStore};
 use ctxgraph_core::{Error, Result};
-use ctxgraph_graph::index::{IndexOptions, IndexReport, Indexer, index_project};
+use ctxgraph_graph::builtin_spec;
+use ctxgraph_graph::index::{
+    EditOutcome, FileOutcome, IndexOptions, IndexReport, Indexer, index_project, update_or_queue,
+};
 use ctxgraph_graph::lock::{LockFiles, Progress};
 use ctxgraph_store::{SqliteGraphStore, SqliteOutputStore, StoreOptions};
 
@@ -237,6 +240,55 @@ impl Setup {
             .iter()
             .map(|language| registries.extractors.build(language, config))
             .collect()
+    }
+
+    /// The extractor for `path`'s language, if one of `graph.languages`
+    /// handles its extension. Only that extractor's query is compiled.
+    fn extractor_for(
+        &self,
+        registries: &Registries,
+        path: &Path,
+    ) -> Result<Option<Box<dyn Extractor>>> {
+        let Some(extension) = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        else {
+            return Ok(None);
+        };
+        let config = &self.resolved.config;
+        for language in &config.graph.languages {
+            let handles = builtin_spec(language)
+                .is_some_and(|(spec, _)| spec.extensions.contains(&extension.as_str()));
+            if handles {
+                return registries.extractors.build(language, config).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Brings one changed file's graph up to date, or queues it for a
+    /// running indexer. Builds only that file's extractor, unless the queue
+    /// already holds files, which may be of any language.
+    pub fn file_changed(&self, registries: &Registries, path: &Path) -> Result<EditOutcome> {
+        let files = self.lock_files();
+        let extractors = if files.has_queued() {
+            self.extractors(registries)?
+        } else {
+            match self.extractor_for(registries, path)? {
+                Some(extractor) => vec![extractor],
+                None => return Ok(EditOutcome::Applied(FileOutcome::NotIndexed)),
+            }
+        };
+        let store = self.open_graph_store()?;
+        let indexer = Indexer::new(
+            &self.project_root,
+            &store,
+            extractors,
+            IndexOptions {
+                max_file_bytes: self.resolved.config.graph.max_file_bytes,
+            },
+        );
+        update_or_queue(&indexer, &files, path)
     }
 
     /// Indexes the project unless another indexer is running.

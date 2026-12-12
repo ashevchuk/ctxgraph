@@ -142,6 +142,12 @@ pub trait Extractor: Send + Sync {
     fn extensions(&self) -> &[&str];
 
     fn extract(&self, path: &Path, source: &[u8]) -> Result<FileGraph>;
+
+    /// Does expensive setup now (such as compiling a query) and reports
+    /// errors in it; otherwise it happens on the first extraction.
+    fn prepare(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Finds references to code in output lines and resolves them to nodes.

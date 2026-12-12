@@ -2,7 +2,7 @@
 
 use std::io::{Read as _, Write as _};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -13,8 +13,8 @@ use ctxgraph_core::output::{LineRange, PurgeScope, SearchMode, SearchQuery, Sour
 use ctxgraph_core::traits::{GraphStore, OutputStore};
 use ctxgraph_engine::setup::{HOME_ENV, env_vars, project_root};
 use ctxgraph_engine::{
-    ErrorSink, FileErrorLog, HookContext, IndexRun, Paths, Registries, SessionStartAction, Setup,
-    run_fail_open,
+    ErrorSink, FileErrorLog, GraphUpdate, HookContext, IndexRun, Paths, Registries,
+    SessionStartAction, Setup, run_fail_open,
 };
 
 /// Starts `ctxgraph index` as a detached process unless an indexer is
@@ -40,6 +40,20 @@ impl SessionStartAction for SpawnIndexer {
             .spawn()
             .map(|_| ())
             .map_err(|e| ctxgraph_core::Error::Other(e.into()))
+    }
+}
+
+/// Re-extracts a file an agent tool changed, or queues it for a running
+/// indexer.
+struct IndexOnEdit {
+    setup: Setup,
+}
+
+impl GraphUpdate for IndexOnEdit {
+    fn file_changed(&self, path: &Path) -> ctxgraph_core::Result<()> {
+        self.setup
+            .file_changed(&Registries::with_builtins(), path)
+            .map(|_| ())
     }
 }
 
@@ -262,6 +276,9 @@ fn hook(project: Option<PathBuf>, host: &str, event: HookEvent) {
             .with_session_start(Box::new(SpawnIndexer {
                 project_root: setup.project_root.clone(),
                 lock_files: setup.lock_files(),
+            }))
+            .with_graph_update(Box::new(IndexOnEdit {
+                setup: setup.clone(),
             }));
         engine.handle(event.into(), &payload, &context)
     });
@@ -534,6 +551,20 @@ fn doctor(project: Option<PathBuf>) -> ExitCode {
             report(
                 "error log",
                 Ok(setup.error_log_path().display().to_string()),
+            );
+            report(
+                "extractors",
+                setup
+                    .extractors(&Registries::with_builtins())
+                    .and_then(|extractors| {
+                        extractors.iter().try_for_each(|e| e.prepare())?;
+                        Ok(extractors
+                            .iter()
+                            .map(|e| e.language().to_owned())
+                            .collect::<Vec<_>>()
+                            .join(", "))
+                    })
+                    .map_err(Into::into),
             );
             report(
                 "pipeline",

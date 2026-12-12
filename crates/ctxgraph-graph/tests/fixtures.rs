@@ -82,6 +82,7 @@ fn every_builtin_query_compiles_and_has_a_distinct_version() {
     let mut versions = Vec::new();
     for language in BUILTIN_LANGUAGES {
         let extractor = extractor(language);
+        extractor.compile().unwrap();
         assert_eq!(extractor.language(), *language);
         assert_ne!(extractor.extensions(), &[] as &[&str]);
         versions.push(extractor.version().to_owned());

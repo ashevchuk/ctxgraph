@@ -2,6 +2,7 @@
 //! for a small output that passes through. Criterion cannot time a child
 //! process from spawn to exit, so this is a plain harness.
 
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -11,15 +12,18 @@ const BUDGET_P95_MS: f64 = 5.0;
 /// Design decision D11: trimming 1 MB in a cold hook process, p95.
 const COLD_TRIM_BUDGET_P95_MS: f64 = 50.0;
 
-/// Runs `args` `RUNS` times with `stdin` and returns sorted wall times in ms.
-fn time_runs(
+/// Runs `args` `RUNS` times with `stdin`, calling `before` with the run
+/// number first, and returns sorted wall times in ms.
+fn time_runs_with(
     args: &[&str],
     stdin: &[u8],
     home: &std::path::Path,
     project: &std::path::Path,
+    before: &dyn Fn(usize),
 ) -> Vec<f64> {
     let mut times: Vec<f64> = (0..RUNS)
-        .map(|_| {
+        .map(|run| {
+            before(run);
             let start = Instant::now();
             let mut child = Command::new(env!("CARGO_BIN_EXE_ctxgraph"))
                 .args(args)
@@ -38,6 +42,15 @@ fn time_runs(
         .collect();
     times.sort_by(f64::total_cmp);
     times
+}
+
+fn time_runs(
+    args: &[&str],
+    stdin: &[u8],
+    home: &std::path::Path,
+    project: &std::path::Path,
+) -> Vec<f64> {
+    time_runs_with(args, stdin, home, project, &|_| {})
 }
 
 fn report(name: &str, times: &[f64]) -> f64 {
@@ -85,6 +98,37 @@ fn main() {
         &project,
     );
     let trim_p95 = report("hook trim 1 MB, cold process", &trim);
+
+    // An edit of a 2,000-line Rust file: the hook re-extracts it.
+    let source_file = project.join("src/engine.rs");
+    std::fs::create_dir_all(source_file.parent().unwrap()).unwrap();
+    let mut source = String::new();
+    for i in 0..400 {
+        writeln!(
+            source,
+            "pub fn step_{i}(value: usize) -> usize {{\n    let doubled = value * 2;\n    step_{}(doubled)\n}}\n",
+            i + 1
+        )
+        .unwrap();
+    }
+    std::fs::write(&source_file, &source).unwrap();
+    let mut edit: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+    edit["tool_name"] = "Write".into();
+    edit["tool_input"] = serde_json::json!({"file_path": source_file, "content": source});
+    edit["tool_response"] = serde_json::json!({"type": "update", "filePath": source_file});
+    let edit = edit.to_string().into_bytes();
+    let args = ["hook", "claude-code", "post-tool-use"];
+    let unchanged = time_runs(&args, &edit, home.path(), &project);
+    report(
+        "hook edit, 2,000-line file unchanged, cold process",
+        &unchanged,
+    );
+    let changed = time_runs_with(&args, &edit, home.path(), &project, &|run| {
+        let mut content = source.clone();
+        writeln!(content, "// revision {run}").unwrap();
+        std::fs::write(&source_file, content).unwrap();
+    });
+    report("hook edit, 2,000-line file changed, cold process", &changed);
 
     let log = home.path().join("state/errors.log");
     assert!(

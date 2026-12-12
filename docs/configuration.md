@@ -151,6 +151,7 @@ background.
 | `graph.max_file_bytes` | `1048576` | Larger files (generated or minified code) are not indexed. |
 | `graph.index_on_session_start` | `true` | Start a background index when an agent session starts. |
 | `graph.stale_lock_secs` | `120` | An index lock not updated for this long belongs to a crashed indexer and is taken over. |
+| `graph.update_tools` | `["Edit", "Write", "MultiEdit", "NotebookEdit"]` | Tools whose call changed a file (named by `file_path` or `notebook_path` in the tool input); the file is re-extracted right after the call, or queued while an indexer runs. |
 
 ### Reserved for later phases
 

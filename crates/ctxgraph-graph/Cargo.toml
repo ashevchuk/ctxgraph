@@ -30,9 +30,14 @@ lang-javascript = ["dep:tree-sitter-javascript"]
 lang-rust = ["dep:tree-sitter-rust"]
 
 [dev-dependencies]
+criterion.workspace = true
 ctxgraph-store.workspace = true
 insta.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "update"
+harness = false
 
 [lints]
 workspace = true

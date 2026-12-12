@@ -1,7 +1,7 @@
 //! The hook pipeline: decode, decide, trim and store, encode.
 
 use std::cell::OnceCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ctxgraph_core::config::Config;
@@ -64,7 +64,16 @@ pub struct Engine {
     store_factory: StoreFactory,
     store: OnceCell<Box<dyn OutputStore>>,
     session_start: Option<Box<dyn SessionStartAction>>,
+    graph_update: Option<Box<dyn GraphUpdate>>,
 }
+
+/// Brings the graph up to date after a tool changed a file.
+pub trait GraphUpdate: Send + Sync {
+    fn file_changed(&self, path: &Path) -> Result<()>;
+}
+
+/// Tool input fields that name the file a tool changed.
+const CHANGED_FILE_FIELDS: &[&str] = &["file_path", "notebook_path"];
 
 /// Runs when an agent session starts and `graph.index_on_session_start` is
 /// set; the CLI uses it to start a background index. It must return
@@ -160,7 +169,38 @@ impl Engine {
             store_factory,
             store: OnceCell::new(),
             session_start: None,
+            graph_update: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_graph_update(mut self, update: Box<dyn GraphUpdate>) -> Self {
+        self.graph_update = Some(update);
+        self
+    }
+
+    /// Re-extracts the file a `graph.update_tools` tool changed.
+    fn update_graph(&self, event: &HookEvent) -> Result<()> {
+        let Some(update) = &self.graph_update else {
+            return Ok(());
+        };
+        let tool = event.tool_name.as_deref().unwrap_or_default();
+        if !self.config.graph.update_tools.iter().any(|t| t == tool) {
+            return Ok(());
+        }
+        let Some(path) = CHANGED_FILE_FIELDS
+            .iter()
+            .find_map(|field| event.tool_input.get(*field).and_then(|p| p.as_str()))
+        else {
+            return Ok(());
+        };
+        let path = Path::new(path);
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            event.cwd.join(path)
+        };
+        update.file_changed(&absolute)
     }
 
     #[must_use]
@@ -262,6 +302,9 @@ impl Engine {
             .project_dir
             .clone()
             .or_else(|| Some(event.cwd.clone()));
+        if event.kind == HookKind::PostToolUse {
+            self.update_graph(&event)?;
+        }
         let decision = self.decide(&event)?;
         self.host.encode(&event, &decision)
     }

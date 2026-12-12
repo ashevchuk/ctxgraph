@@ -633,3 +633,92 @@ fn extractor_queries_can_be_extended_or_replaced_from_configuration() {
     .to_string();
     assert!(err.contains("[components.extractor.rust]"), "{err}");
 }
+
+struct RecordingUpdate(Arc<Mutex<Vec<PathBuf>>>);
+
+impl ctxgraph_engine::GraphUpdate for RecordingUpdate {
+    fn file_changed(&self, path: &Path) -> Result<()> {
+        self.0.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    }
+}
+
+fn tool_payload(tool: &str, input: &Value) -> Vec<u8> {
+    json!({
+        "session_id": "s-1", "cwd": "/work", "tool_name": tool,
+        "tool_input": input, "tool_response": {"type": "update"}
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[test]
+fn files_changed_by_update_tools_reach_the_graph_update() {
+    let setup = Setup::new();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let engine = setup
+        .engine(&Config::default())
+        .with_graph_update(Box::new(RecordingUpdate(recorded.clone())));
+    let cases = [
+        (
+            "Edit",
+            json!({"file_path": "/work/src/a.rs", "old_string": "a", "new_string": "b"}),
+        ),
+        (
+            "Write",
+            json!({"file_path": "src/b.rs", "content": "fn b() {}"}),
+        ),
+        (
+            "NotebookEdit",
+            json!({"notebook_path": "/work/n.ipynb", "new_source": "x"}),
+        ),
+        (
+            "Bash",
+            json!({"command": "touch c.rs", "file_path": "/work/c.rs"}),
+        ),
+        ("Read", json!({"file_path": "/work/d.rs"})),
+    ];
+    for (tool, input) in cases {
+        engine
+            .handle(
+                HookKind::PostToolUse,
+                &tool_payload(tool, &input),
+                &HookContext::default(),
+            )
+            .unwrap();
+        engine
+            .handle(
+                HookKind::PreToolUse,
+                &tool_payload(tool, &input),
+                &HookContext::default(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        *recorded.lock().unwrap(),
+        vec![
+            PathBuf::from("/work/src/a.rs"),
+            PathBuf::from("/work/src/b.rs"),
+            PathBuf::from("/work/n.ipynb"),
+        ]
+    );
+}
+
+#[test]
+fn update_tools_can_be_configured_away() {
+    let setup = Setup::new();
+    let mut config = Config::default();
+    config.graph.update_tools.clear();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let engine = setup
+        .engine(&config)
+        .with_graph_update(Box::new(RecordingUpdate(recorded.clone())));
+    engine
+        .handle(
+            HookKind::PostToolUse,
+            &tool_payload("Edit", &json!({"file_path": "/work/a.rs"})),
+            &HookContext::default(),
+        )
+        .unwrap();
+    assert_eq!(*recorded.lock().unwrap(), Vec::<PathBuf>::new());
+}

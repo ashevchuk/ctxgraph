@@ -10,6 +10,7 @@ average about 2.
 cargo bench -p ctxgraph-cli --bench hook_process   # process-level, fails over budget
 cargo bench -p ctxgraph-engine --bench trim         # criterion
 cargo bench -p ctxgraph-store --bench search        # criterion
+cargo bench -p ctxgraph-graph --bench update        # criterion
 ```
 
 `hook_process` spawns the release binary 200 times per case with a fresh
@@ -28,6 +29,9 @@ spawn to exit, so this harness is plain Rust.
 | FTS search, 10 hits, words (`search`) | 2.05 ms | ≤ 5 ms | met |
 | FTS search, 10 hits, substring | 1.35 ms | ≤ 5 ms | met |
 | FTS search, 10 hits, auto | 3.38 ms | ≤ 5 ms | met |
+| Graph update of one edited 2,000-line Rust file, in process (`update`) | 25.4 ms | ≤ 20 ms | not met (open) |
+| Edit hook, 2,000-line file changed, cold process | p50 45.2 ms, p95 48.5 ms | (none yet) | |
+| Edit hook, file unchanged, cold process | p50 5.3 ms, p95 7.6 ms | (none yet) | |
 
 The search corpus is 200 stored outputs of about 47 KB each (9.5 MB, 6,400
 chunks) built from `fixtures/logs/`.
@@ -41,6 +45,16 @@ A cold 1 MB trim adds to the in-process figure the process start, reading
 (built in parallel, about 1 ms). Both budgets are set by design decision
 D11; the phase 5 daemon, which keeps classifiers compiled and the database
 open, is expected to bring the cold figure under 30 ms.
+
+### Graph update of one file
+
+In process, the 25.4 ms split as tree-sitter parsing about 10.5 ms, query
+matching about 6 ms, the graph write about 6 ms and the rest (reading,
+hashing, building the graph) about 2 ms. A cold edit hook also compiles
+the language's tags query, which costs (in ms) C 10.8, C++ 69.9, Python
+9.0, TypeScript 85.1, TSX 83.9, JavaScript 28.8, Rust 17.6. Most of that
+comes from the query's patterns: a one-pattern query compiles in 1 to
+12 ms per grammar.
 
 ## What the hook does to stay within budget
 
@@ -61,6 +75,13 @@ open, is expected to bring the cold figure under 30 ms.
   which is what a hook runs in. The classifiers are compiled in parallel.
 - Searches order by FTS5's own `rank` or by rowid, so no sorter runs and
   `highlight()` / `snippet()` run for the returned rows only.
+
+- Tags queries compile on first use; their version comes from the query
+  text, so a file whose hash is unchanged is skipped without compiling
+  (a cold edit hook on an unchanged file went from 25 ms to 5 ms), and an
+  edit hook builds only the edited file's extractor.
+- Graph building finds parents and owners with sorted sweeps and maps
+  instead of nested scans (output verified identical).
 
 Rejected after measurement: ASCII-only word boundaries in the built-in
 patterns (no change in compile or match time), stripping the binary (no
