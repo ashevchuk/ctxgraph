@@ -1,0 +1,27 @@
+{
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/-home-user-devel-ctxgraph-spike-work/00000000-0000-0000-0000-000000000000.jsonl",
+  "cwd": "/home/user/devel/ctxgraph/spike/work",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "auto",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "mcp__spike__echo",
+  "tool_input": {
+    "text": "MCP_ORIG"
+  },
+  "tool_response": [
+    {
+      "type": "text",
+      "text": "ECHO: MCP_ORIG"
+    }
+  ],
+  "tool_use_id": "toolu_012JijpXPryFecVsQQwggwHR",
+  "duration_ms": 34,
+  "mcp_server": {
+    "name": "spike",
+    "source": "dynamic"
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/-home-user-devel-ctxgraph-spike-work/00000000-0000-0000-0000-000000000000.jsonl",
+  "cwd": "/home/user/devel/ctxgraph/spike/work",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "auto",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Read",
+  "tool_input": {
+    "file_path": "/home/user/devel/ctxgraph/spike/work/sample.txt"
+  },
+  "tool_response": {
+    "type": "text",
+    "file": {
+      "filePath": "/home/user/devel/ctxgraph/spike/work/sample.txt",
+      "content": "alpha line\nbeta line\ngamma SECRET_WORD_ORIG line\n",
+      "numLines": 4,
+      "startLine": 1,
+      "totalLines": 4
+    }
+  },
+  "tool_use_id": "toolu_01Y1AnsCxtmPDZgbTUPQHf2y",
+  "duration_ms": 16
+}

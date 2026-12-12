@@ -1,0 +1,42 @@
+{
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/-home-user-devel-ctxgraph-spike-work/00000000-0000-0000-0000-000000000000.jsonl",
+  "cwd": "/home/user/devel/ctxgraph/spike/work",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "auto",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Edit",
+  "tool_input": {
+    "file_path": "/home/user/devel/ctxgraph/spike/work/sample.txt",
+    "old_string": "alpha line",
+    "new_string": "alpha edited",
+    "replace_all": false
+  },
+  "tool_response": {
+    "filePath": "/home/user/devel/ctxgraph/spike/work/sample.txt",
+    "oldString": "alpha line",
+    "newString": "alpha edited",
+    "originalFile": "alpha line\nbeta line\ngamma SECRET_WORD_ORIG line\n",
+    "structuredPatch": [
+      {
+        "oldStart": 1,
+        "oldLines": 3,
+        "newStart": 1,
+        "newLines": 3,
+        "lines": [
+          "-alpha line",
+          "+alpha edited",
+          " beta line",
+          " gamma SECRET_WORD_ORIG line"
+        ]
+      }
+    ],
+    "userModified": false,
+    "replaceAll": false
+  },
+  "tool_use_id": "toolu_01YT9tPV8LszfrAsV8i4nACc",
+  "duration_ms": 30
+}

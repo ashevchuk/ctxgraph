@@ -1,0 +1,25 @@
+{
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/-home-user-devel-ctxgraph-spike-work/00000000-0000-0000-0000-000000000000.jsonl",
+  "cwd": "/home/user/devel/ctxgraph/spike/work",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "auto",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "echo BASH_ORIG_OUTPUT",
+    "description": "Print a test marker string"
+  },
+  "tool_response": {
+    "stdout": "BASH_ORIG_OUTPUT",
+    "stderr": "",
+    "interrupted": false,
+    "isImage": false,
+    "noOutputExpected": false
+  },
+  "tool_use_id": "toolu_01TWzMUixXPz6PLGfBMARu6A",
+  "duration_ms": 113
+}
