@@ -1,0 +1,22 @@
+---
+source: crates/ctxgraph-graph/tests/fixtures.rs
+expression: parser
+---
+node file parser.cpp L1-24
+node module text L3-23
+node type text::Base L4-7
+node type text::Parser L9-16
+node method text::Parser::parse L11-11
+node method text::Parser::advance L14-14
+node method text::Parser::parse L18-22
+edge contains # -> #text
+edge contains #text -> #text::Base
+edge contains #text -> #text::Parser
+edge contains #text::Parser -> #text::Parser::parse
+edge contains #text::Parser -> #text::Parser::advance
+edge contains #text::Parser -> #text::Parser::parse@18
+ref imports # -> tok L1
+ref inherits #text::Parser -> Base L9
+ref calls #text::Parser::parse@18 -> tokenize L19
+ref calls #text::Parser::parse@18 -> advance L20
+ref calls #text::Parser::parse@18 -> size L20

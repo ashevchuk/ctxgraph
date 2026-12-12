@@ -1,0 +1,19 @@
+---
+source: crates/ctxgraph-graph/tests/fixtures.rs
+expression: parser
+---
+node file parser.js L1-23
+node type Base L3-3
+node type Parser L5-20
+node method Parser.parse L11-15
+node method Parser.advance L17-19
+node function helper L22-22
+edge contains # -> #Base
+edge contains # -> #Parser
+edge contains #Parser -> #Parser.parse
+edge contains #Parser -> #Parser.advance
+edge contains # -> #helper
+ref imports # -> tok L1
+ref inherits #Parser -> Base L5
+ref calls #Parser.parse -> tokenize L12
+ref calls #Parser.parse -> advance L13

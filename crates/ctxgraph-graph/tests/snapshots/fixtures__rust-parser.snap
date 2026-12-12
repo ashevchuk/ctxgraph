@@ -1,0 +1,26 @@
+---
+source: crates/ctxgraph-graph/tests/fixtures.rs
+expression: parser
+---
+node file src/parser.rs L1-36
+node type Parser L3-5
+node method Parser::new L8-10
+node method Parser::parse L12-16
+node method Parser::advance L18-20
+node type Visit L23-25
+node method Parser::visit L28-28
+node module helpers L31-35
+node function helpers::helper L32-34
+edge contains # -> #Parser
+edge contains #Parser -> #Parser::new
+edge contains #Parser -> #Parser::parse
+edge contains #Parser -> #Parser::advance
+edge contains # -> #Visit
+edge contains #Parser -> #Parser::visit
+edge contains # -> #helpers
+edge contains #helpers -> #helpers::helper
+ref imports # -> tokenize L1
+ref calls #Parser::parse -> tokenize L13
+ref calls #Parser::parse -> advance L14
+ref calls #Parser::parse -> len L14
+ref inherits #Parser -> Visit L27

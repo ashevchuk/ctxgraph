@@ -1,0 +1,16 @@
+---
+source: crates/ctxgraph-graph/tests/fixtures.rs
+expression: parser
+---
+node file parser.c L1-18
+node type parser L4-6
+node function advance L8-10
+node function parse L12-17
+edge contains # -> #parser
+edge contains # -> #advance
+edge contains # -> #parse
+ref imports # -> tok L1
+ref imports # -> string L2
+ref calls #parse -> tokenize L14
+ref calls #parse -> advance L15
+ref calls #parse -> strlen L16

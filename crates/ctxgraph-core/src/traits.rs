@@ -135,6 +135,10 @@ pub trait Policy: Send + Sync {
 pub trait Extractor: Send + Sync {
     fn language(&self) -> &str;
 
+    /// Changes whenever the extractor would produce different output, so
+    /// files extracted by an older version are re-extracted.
+    fn version(&self) -> &str;
+
     fn extensions(&self) -> &[&str];
 
     fn extract(&self, path: &Path, source: &[u8]) -> Result<FileGraph>;

@@ -1,0 +1,23 @@
+---
+source: crates/ctxgraph-graph/tests/fixtures.rs
+expression: parser
+---
+node file parser.py L1-22
+node constant LIMIT L4-4
+node type Base L7-8
+node type Parser L11-21
+node method Parser.__init__ L12-13
+node method Parser.parse L15-18
+node method Parser.advance L20-21
+edge contains # -> #LIMIT
+edge contains # -> #Base
+edge contains # -> #Parser
+edge contains #Parser -> #Parser.__init__
+edge contains #Parser -> #Parser.parse
+edge contains #Parser -> #Parser.advance
+ref imports # -> tok L1
+ref imports # -> path L2
+ref inherits #Parser -> Base L11
+ref calls #Parser.parse -> tokenize L16
+ref calls #Parser.parse -> advance L17
+ref calls #Parser.parse -> len L17
