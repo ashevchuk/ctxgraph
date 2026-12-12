@@ -1,12 +1,14 @@
 //! Extension points. Each trait has a registry in the engine; configuration
 //! selects and orders implementations by name.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::Result;
 use crate::config::PluginSpec;
 use crate::event::{Action, Decision, HookEvent, HookKind};
-use crate::graph::{Direction, Edge, EdgeKind, FileGraph, Mention, Node, NodeId};
+use crate::graph::{
+    Direction, Edge, EdgeKind, FileGraph, FileRecord, GraphStats, Mention, Node, NodeId,
+};
 use crate::output::{
     Chunk, LineRange, Manifest, NewSource, PurgeScope, SearchHit, SearchQuery, Selection,
     SelectionInput, SourceId, SourceMeta, StoreStats,
@@ -56,17 +58,25 @@ pub trait OutputStore: Send {
 
 /// Storage of the code graph.
 pub trait GraphStore: Send {
-    /// Replaces everything previously extracted from `path`.
-    fn replace_file(&self, path: &Path, graph: &FileGraph) -> Result<()>;
+    /// Replaces everything previously extracted from `file.path`.
+    fn replace_file(&self, file: &FileRecord, graph: &FileGraph) -> Result<()>;
 
     fn remove_file(&self, path: &Path) -> Result<()>;
 
+    fn file(&self, path: &Path) -> Result<Option<FileRecord>>;
+
+    fn file_paths(&self) -> Result<Vec<PathBuf>>;
+
     fn node(&self, id: &NodeId) -> Result<Option<Node>>;
 
+    /// Nodes whose name or qualified name equals `name`.
     fn find_by_name(&self, name: &str, limit: usize) -> Result<Vec<Node>>;
 
+    /// Nodes of one file in source order.
     fn nodes_in_file(&self, path: &Path) -> Result<Vec<Node>>;
 
+    /// Adjacent nodes; references are resolved by name as inferred edges.
+    /// An empty `kinds` means every kind.
     fn neighbors(
         &self,
         id: &NodeId,
@@ -74,8 +84,7 @@ pub trait GraphStore: Send {
         kinds: &[EdgeKind],
     ) -> Result<Vec<(Edge, Node)>>;
 
-    /// Shortest path from `from` to `to`, at most `max_depth` edges long.
-    fn path(&self, from: &NodeId, to: &NodeId, max_depth: usize) -> Result<Option<Vec<NodeId>>>;
+    fn stats(&self) -> Result<GraphStats>;
 }
 
 /// Splits text into line-aligned chunks with stable line numbers.

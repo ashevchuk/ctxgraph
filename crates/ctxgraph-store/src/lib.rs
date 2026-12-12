@@ -1,9 +1,11 @@
 //! SQLite storage for ctxgraph.
 
+mod graph;
 mod migrations;
 mod open;
 mod output;
 
+pub use graph::SqliteGraphStore;
 pub use open::StoreOptions;
 pub use output::SqliteOutputStore;
 

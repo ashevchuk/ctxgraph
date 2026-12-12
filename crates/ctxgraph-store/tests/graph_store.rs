@@ -1,0 +1,321 @@
+use std::path::{Path, PathBuf};
+
+use ctxgraph_core::graph::{
+    Confidence, Direction, Edge, EdgeKind, FileGraph, FileRecord, Node, NodeId, NodeKind,
+    Reference, Span,
+};
+use ctxgraph_core::output::{Chunk, LineRange, NewSource, PurgeScope, SourceMeta};
+use ctxgraph_core::traits::{GraphStore, OutputStore};
+use ctxgraph_store::{SqliteGraphStore, SqliteOutputStore, StoreOptions};
+
+fn open(dir: &Path) -> SqliteGraphStore {
+    SqliteGraphStore::open(&dir.join("db.sqlite"), &StoreOptions::default()).unwrap()
+}
+
+fn node(path: &str, qualified: &str, kind: NodeKind, lines: (u64, u64)) -> Node {
+    let name = qualified.rsplit("::").next().unwrap().to_owned();
+    Node {
+        id: NodeId(format!("{path}#{qualified}")),
+        kind,
+        name,
+        qualified_name: qualified.to_owned(),
+        path: PathBuf::from(path),
+        span: Span {
+            start_byte: 0,
+            end_byte: 10,
+            start_line: lines.0,
+            end_line: lines.1,
+        },
+    }
+}
+
+fn id(text: &str) -> NodeId {
+    NodeId(text.to_owned())
+}
+
+fn record(path: &str, hash: &str) -> FileRecord {
+    FileRecord {
+        path: PathBuf::from(path),
+        content_hash: hash.to_owned(),
+        language: "rust".to_owned(),
+        extractor_version: "rust-1".to_owned(),
+    }
+}
+
+/// `src/lib.rs`: `Lexer` containing `next`, and `parse`, which calls
+/// `tokenize` from another file and references `Lexer`.
+fn lib_graph() -> FileGraph {
+    FileGraph {
+        nodes: vec![
+            node("src/lib.rs", "parse", NodeKind::Function, (10, 20)),
+            node("src/lib.rs", "Lexer", NodeKind::Type, (1, 8)),
+            node("src/lib.rs", "Lexer::next", NodeKind::Method, (3, 6)),
+        ],
+        edges: vec![Edge {
+            from: id("src/lib.rs#Lexer"),
+            to: id("src/lib.rs#Lexer::next"),
+            kind: EdgeKind::Contains,
+            confidence: Confidence::Extracted,
+            origin: None,
+        }],
+        references: vec![
+            Reference {
+                from: id("src/lib.rs#parse"),
+                name: "tokenize".into(),
+                kind: EdgeKind::Calls,
+                line: 12,
+            },
+            Reference {
+                from: id("src/lib.rs#parse"),
+                name: "tokenize".into(),
+                kind: EdgeKind::Calls,
+                line: 15,
+            },
+            Reference {
+                from: id("src/lib.rs#parse"),
+                name: "Lexer".into(),
+                kind: EdgeKind::References,
+                line: 11,
+            },
+        ],
+    }
+}
+
+fn tok_graph(function: &str) -> FileGraph {
+    FileGraph {
+        nodes: vec![node("src/tok.rs", function, NodeKind::Function, (1, 5))],
+        ..FileGraph::default()
+    }
+}
+
+fn indexed(dir: &Path) -> SqliteGraphStore {
+    let store = open(dir);
+    store
+        .replace_file(&record("src/lib.rs", "h1"), &lib_graph())
+        .unwrap();
+    store
+        .replace_file(&record("src/tok.rs", "h2"), &tok_graph("tokenize"))
+        .unwrap();
+    store
+}
+
+fn neighbor_ids(
+    store: &SqliteGraphStore,
+    node: &str,
+    direction: Direction,
+    kinds: &[EdgeKind],
+) -> Vec<(String, String, Confidence)> {
+    let mut found: Vec<_> = store
+        .neighbors(&id(node), direction, kinds)
+        .unwrap()
+        .into_iter()
+        .map(|(edge, other)| (other.id.0, edge.kind.to_string(), edge.confidence))
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    found
+}
+
+#[test]
+fn nodes_are_found_by_id_name_qualified_name_and_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = indexed(dir.path());
+
+    let next = store.node(&id("src/lib.rs#Lexer::next")).unwrap().unwrap();
+    assert_eq!(next.kind, NodeKind::Method);
+    assert_eq!(next.path, PathBuf::from("src/lib.rs"));
+    assert_eq!(store.node(&id("nope")).unwrap(), None);
+
+    assert_eq!(store.find_by_name("next", 10).unwrap().len(), 1);
+    assert_eq!(store.find_by_name("Lexer::next", 10).unwrap().len(), 1);
+    assert_eq!(store.find_by_name("missing", 10).unwrap(), Vec::new());
+
+    let outline: Vec<String> = store
+        .nodes_in_file(Path::new("src/lib.rs"))
+        .unwrap()
+        .into_iter()
+        .map(|n| n.qualified_name)
+        .collect();
+    assert_eq!(outline, ["Lexer", "Lexer::next", "parse"]);
+
+    let stats = store.stats().unwrap();
+    assert_eq!(
+        (stats.files, stats.nodes, stats.edges, stats.references),
+        (2, 4, 1, 3)
+    );
+}
+
+#[test]
+fn references_resolve_across_files_as_inferred_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = indexed(dir.path());
+
+    assert_eq!(
+        neighbor_ids(&store, "src/lib.rs#parse", Direction::Outgoing, &[]),
+        vec![
+            (
+                "src/lib.rs#Lexer".into(),
+                "references".into(),
+                Confidence::Inferred
+            ),
+            (
+                "src/tok.rs#tokenize".into(),
+                "calls".into(),
+                Confidence::Inferred
+            ),
+        ]
+    );
+    assert_eq!(
+        neighbor_ids(&store, "src/tok.rs#tokenize", Direction::Incoming, &[]),
+        vec![(
+            "src/lib.rs#parse".into(),
+            "calls".into(),
+            Confidence::Inferred
+        )]
+    );
+    assert_eq!(
+        neighbor_ids(
+            &store,
+            "src/lib.rs#Lexer",
+            Direction::Both,
+            &[EdgeKind::Contains]
+        ),
+        vec![(
+            "src/lib.rs#Lexer::next".into(),
+            "contains".into(),
+            Confidence::Extracted
+        )]
+    );
+    assert_eq!(
+        neighbor_ids(
+            &store,
+            "src/lib.rs#parse",
+            Direction::Outgoing,
+            &[EdgeKind::Calls]
+        ),
+        vec![(
+            "src/tok.rs#tokenize".into(),
+            "calls".into(),
+            Confidence::Inferred
+        )]
+    );
+}
+
+#[test]
+fn replacing_a_file_changes_only_its_rows_and_reresolves_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = indexed(dir.path());
+
+    store
+        .replace_file(&record("src/tok.rs", "h3"), &tok_graph("lex"))
+        .unwrap();
+    assert_eq!(store.node(&id("src/tok.rs#tokenize")).unwrap(), None);
+    assert!(store.node(&id("src/tok.rs#lex")).unwrap().is_some());
+    assert_eq!(
+        store
+            .file(Path::new("src/tok.rs"))
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        "h3"
+    );
+    // parse still calls `tokenize`, which no longer exists anywhere.
+    assert_eq!(
+        neighbor_ids(
+            &store,
+            "src/lib.rs#parse",
+            Direction::Outgoing,
+            &[EdgeKind::Calls]
+        ),
+        Vec::new()
+    );
+    // lib.rs was not touched.
+    assert_eq!(store.stats().unwrap().references, 3);
+}
+
+#[test]
+fn removing_a_file_removes_everything_it_produced() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = indexed(dir.path());
+    store.remove_file(Path::new("src/lib.rs")).unwrap();
+    let stats = store.stats().unwrap();
+    assert_eq!(
+        (stats.files, stats.nodes, stats.edges, stats.references),
+        (1, 1, 0, 0)
+    );
+    assert_eq!(store.file(Path::new("src/lib.rs")).unwrap(), None);
+    assert_eq!(
+        store.file_paths().unwrap(),
+        vec![PathBuf::from("src/tok.rs")]
+    );
+    assert_eq!(
+        neighbor_ids(&store, "src/tok.rs#tokenize", Direction::Incoming, &[]),
+        Vec::new()
+    );
+}
+
+#[test]
+fn file_records_keep_hash_language_and_extractor_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = indexed(dir.path());
+    assert_eq!(
+        store.file(Path::new("src/lib.rs")).unwrap(),
+        Some(record("src/lib.rs", "h1"))
+    );
+    assert_eq!(
+        store.file_paths().unwrap(),
+        vec![PathBuf::from("src/lib.rs"), PathBuf::from("src/tok.rs")]
+    );
+}
+
+#[test]
+fn duplicate_node_ids_fail_without_partial_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = indexed(dir.path());
+    let mut broken = tok_graph("dup");
+    broken.nodes.push(broken.nodes[0].clone());
+    assert!(
+        store
+            .replace_file(&record("src/tok.rs", "h9"), &broken)
+            .is_err()
+    );
+    // The earlier version of the file is still there.
+    assert!(store.node(&id("src/tok.rs#tokenize")).unwrap().is_some());
+    assert_eq!(
+        store
+            .file(Path::new("src/tok.rs"))
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        "h2"
+    );
+}
+
+#[test]
+fn graph_and_outputs_share_the_database_independently() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = indexed(dir.path());
+    let outputs =
+        SqliteOutputStore::open(&dir.path().join("db.sqlite"), &StoreOptions::default()).unwrap();
+    let text = "error: x\n";
+    outputs
+        .put(&NewSource {
+            meta: SourceMeta {
+                host: "h".into(),
+                session_id: "s".into(),
+                project_root: None,
+                tool_name: "Bash".into(),
+                tool_input: "{}".into(),
+                created_unix_ms: 0,
+            },
+            text,
+            chunks: &[Chunk {
+                index: 0,
+                lines: LineRange { first: 1, last: 1 },
+                bytes: 0..text.len(),
+            }],
+            signals: &[],
+        })
+        .unwrap();
+    outputs.purge(&PurgeScope::All).unwrap();
+    assert_eq!(graph.stats().unwrap().nodes, 4);
+}

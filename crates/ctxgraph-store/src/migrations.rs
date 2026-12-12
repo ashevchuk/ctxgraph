@@ -86,6 +86,52 @@ INSERT INTO signal_lines (source_id, kind, severity, lines, count)
     GROUP BY source_id, kind, severity;
 DROP TABLE signals;
 ",
+    // Code graph. Everything a file produced hangs off its `files` row, so
+    // replacing or deleting a file is one cascading delete.
+    r"
+CREATE TABLE files (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    content_hash TEXT NOT NULL,
+    language TEXT NOT NULL,
+    extractor_version TEXT NOT NULL
+);
+CREATE TABLE nodes (
+    id TEXT PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    qualified_name TEXT NOT NULL,
+    start_byte INTEGER NOT NULL,
+    end_byte INTEGER NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL
+);
+CREATE INDEX nodes_name ON nodes(name);
+CREATE INDEX nodes_qualified_name ON nodes(qualified_name);
+CREATE INDEX nodes_file ON nodes(file_id, start_line);
+CREATE TABLE edges (
+    src TEXT NOT NULL,
+    dst TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    confidence TEXT NOT NULL,
+    origin TEXT,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE
+);
+CREATE INDEX edges_src ON edges(src);
+CREATE INDEX edges_dst ON edges(dst);
+CREATE INDEX edges_file ON edges(file_id);
+CREATE TABLE refs (
+    src TEXT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE
+);
+CREATE INDEX refs_src ON refs(src);
+CREATE INDEX refs_name ON refs(name);
+CREATE INDEX refs_file ON refs(file_id);
+",
 ];
 
 /// Schema version this build writes.

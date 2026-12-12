@@ -168,8 +168,10 @@ Names are indicative; the builder may refine signatures.
   `Deny{reason}`) back into the host's wire format.
 - `OutputStore`: put source, chunk, search (FTS), get line range, stats,
   purge.
-- `GraphStore`: upsert/delete nodes and edges per file, queries by id, name,
-  file, neighbors; path queries.
+- `GraphStore`: replace or delete everything extracted from one file (with
+  the file's content hash, language and extractor version), queries by id,
+  name, file and neighbors. Path and other algorithms live in
+  `ctxgraph-graph` on `petgraph`.
 - `Chunker`: splits text into line-aligned chunks with stable line numbers.
 - `SignalClassifier`: maps a line (with tool context) to zero or more
   `Signal{kind, severity}` (error, warning, failure, panic, test-summary, ...).
@@ -240,7 +242,11 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   a few kinds, and a row per line made storing it several times slower.
 - Graph: `files` (path, content hash, language, extractor version), `nodes`
   (id, kind, name, qualified name, file, span), `edges` (src, dst, kind,
-  provenance EXTRACTED/INFERRED, confidence, origin plugin).
+  provenance EXTRACTED/INFERRED, origin plugin), `refs` (src node, target
+  name, kind, line). An extractor sees one file, so a call or import of
+  something defined elsewhere is stored as a reference by name and
+  resolved against `nodes` when queried, as an INFERRED edge. Updating a
+  file then touches only that file's rows.
 - Graph algorithms (paths, neighborhoods, later communities) load the needed
   subgraph into `petgraph`.
 - *Builder's call:* exact schema, indices, FTS tokenizer options.
