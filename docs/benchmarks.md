@@ -13,18 +13,18 @@ cargo bench -p ctxgraph-store --bench search        # criterion
 ```
 
 `hook_process` spawns the release binary 200 times per case with a fresh
-payload on stdin and exits non-zero when the pass-through p95 exceeds its
-budget. Criterion cannot time a child process from spawn to exit, so this
-harness is plain Rust.
+payload on stdin and exits non-zero when the pass-through or the cold 1 MB
+trim p95 exceeds its budget. Criterion cannot time a child process from
+spawn to exit, so this harness is plain Rust.
 
 ## Results
 
 | Operation | Measured | Budget | Status |
 |---|---|---|---|
 | Process baseline: `ctxgraph --version` | p50 2.4 ms, p95 3.7 ms | (reference) | |
-| Hook pass-through, small output, start to exit | p50 2.9 ms, p95 4.6 to 5.1 ms over four runs | p95 ≤ 5 ms | at the limit |
-| Trim 1 MB log incl. store and manifest, in process (`trim`) | 24.8 ms | ≤ 30 ms | met |
-| Trim 1 MB log, cold process start to exit | p50 44.8 ms, p95 48.8 ms | (see below) | |
+| Hook pass-through, small output, start to exit | p50 2.8 to 3.0 ms, p95 4.6 to 5.2 ms over six runs | p95 ≤ 5 ms | at the limit; the harness fails on it in some runs |
+| Trim 1 MB log incl. store and manifest, in process (`trim`) | 27.7 ms | ≤ 30 ms (D11) | met |
+| Trim 1 MB log, cold process start to exit | p50 43.4 ms, p95 47.1 ms over two runs | p95 ≤ 50 ms (D11) | met |
 | FTS search, 10 hits, words (`search`) | 2.05 ms | ≤ 5 ms | met |
 | FTS search, 10 hits, substring | 1.35 ms | ≤ 5 ms | met |
 | FTS search, 10 hits, auto | 3.38 ms | ≤ 5 ms | met |
@@ -38,9 +38,9 @@ loaded machine, which the baseline shows as well.
 
 A cold 1 MB trim adds to the in-process figure the process start, reading
 1 MB from stdin, opening the database and compiling the classifier patterns
-(built in parallel, about 1 ms). Design section 8 does not say whether the
-30 ms trim budget is per process or in process; the in-process figure meets
-it, the cold-process one does not.
+(built in parallel, about 1 ms). Both budgets are set by design decision
+D11; the phase 5 daemon, which keeps classifiers compiled and the database
+open, is expected to bring the cold figure under 30 ms.
 
 ## What the hook does to stay within budget
 
@@ -53,12 +53,17 @@ it, the cold-process one does not.
   word and trigram FTS5 tables took about 400 ms.
 - Signals are stored one row per output, kind and severity instead of one
   row per line (5,500 rows for a 1 MB cargo log took 7.5 ms).
-- Each classifier's patterns form one `RegexSet`, and outputs of 4,096 lines
-  or more are classified on several threads (`output.parallel_min_lines`,
-  `output.max_threads`).
+- Each classifier's patterns form one `RegexSet`. Outputs of 4,096 lines or
+  more are classified on several threads (`output.parallel_min_lines`,
+  `output.max_threads`), with classifiers rather than line ranges spread
+  over the threads: each automaton then warms its caches once. Splitting by
+  line ranges was 3 ms faster in process but slower in a cold process,
+  which is what a hook runs in. The classifiers are compiled in parallel.
 - Searches order by FTS5's own `rank` or by rowid, so no sorter runs and
   `highlight()` / `snippet()` run for the returned rows only.
 
 Rejected after measurement: ASCII-only word boundaries in the built-in
-patterns (no change in compile or match time) and stripping the binary (no
-change in start-up time).
+patterns (no change in compile or match time), stripping the binary (no
+change in start-up time), and skipping SQLite's checkpoint when the
+connection closes (the WAL then grows without bound; a cold 1 MB trim rose
+to 220 ms).

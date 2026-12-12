@@ -8,8 +8,8 @@ use std::time::Instant;
 
 const RUNS: usize = 200;
 const BUDGET_P95_MS: f64 = 5.0;
-/// Design section 8 budget for trimming 1 MB; reported for a cold process.
-const TRIM_BUDGET_MS: f64 = 30.0;
+/// Design decision D11: trimming 1 MB in a cold hook process, p95.
+const COLD_TRIM_BUDGET_P95_MS: f64 = 50.0;
 
 /// Runs `args` `RUNS` times with `stdin` and returns sorted wall times in ms.
 fn time_runs(
@@ -84,10 +84,7 @@ fn main() {
         home.path(),
         &project,
     );
-    report("hook trim 1 MB, cold process", &trim);
-    println!(
-        "reference: 1 MB trim budget {TRIM_BUDGET_MS} ms (in-process, criterion bench `trim`)"
-    );
+    let trim_p95 = report("hook trim 1 MB, cold process", &trim);
 
     let log = home.path().join("state/errors.log");
     assert!(
@@ -95,8 +92,10 @@ fn main() {
         "pass-through must not log errors: {}",
         log.display()
     );
-    println!("budget: hook pass-through p95 <= {BUDGET_P95_MS} ms");
-    if p95 > BUDGET_P95_MS {
+    println!(
+        "budgets: pass-through p95 <= {BUDGET_P95_MS} ms, cold 1 MB trim p95 <= {COLD_TRIM_BUDGET_P95_MS} ms"
+    );
+    if p95 > BUDGET_P95_MS || trim_p95 > COLD_TRIM_BUDGET_P95_MS {
         eprintln!("over budget");
         std::process::exit(1);
     }

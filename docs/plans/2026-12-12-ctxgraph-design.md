@@ -113,6 +113,10 @@ benchmarks, CI, lints.
   crates.io is not planned for now.
 - D10. The dependencies in section 9 are approved. Any crate not listed there
   needs approval before it is added.
+- D11. Trimming a 1 MB log has two budgets: 30 ms in process and 50 ms for a
+  cold hook process from start to exit (section 8). The daemon (phase 5) is
+  expected to bring the cold figure under 30 ms; it is not moved earlier for
+  this.
 
 ## 4. Approaches considered
 
@@ -404,7 +408,8 @@ or releases without an explicit request.
   | Operation | Budget |
   |---|---|
   | Hook pass-through (small output), process start to exit | p95 ≤ 5 ms |
-  | Trim of a 1 MB log incl. store and manifest | ≤ 30 ms |
+  | Trim of a 1 MB log incl. store and manifest, in process | ≤ 30 ms (D11) |
+  | Same, cold hook process from start to exit | ≤ 50 ms (D11) |
   | Single-file graph update after an edit (≤ 2,000 lines) | ≤ 20 ms |
   | Full index of a 100k-line repository | ≤ 10 s |
   | FTS search returning 10 hits | ≤ 5 ms |

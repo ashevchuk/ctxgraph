@@ -184,9 +184,7 @@ impl ClassifierChain {
             0 => cpus,
             n => n.min(cpus),
         };
-        limit
-            .min(lines.div_ceil(self.parallelism.min_lines.max(1)))
-            .max(1)
+        limit.max(1)
     }
 
     /// Signals for each line, numbered from 1. A line gets at most one signal
@@ -209,57 +207,72 @@ impl ClassifierChain {
         lines: &[&str],
         fallback: bool,
     ) -> Vec<LineSignal> {
-        let threads = self.threads_for(lines.len());
+        let active: Vec<&dyn SignalClassifier> = self
+            .classifiers
+            .iter()
+            .filter(|c| c.is_fallback() == fallback)
+            .map(AsRef::as_ref)
+            .collect();
+        let threads = self.threads_for(lines.len()).min(active.len());
         if threads <= 1 {
-            return self.run_part(context, lines, 1, fallback);
+            return classify_lines(&active, context, lines);
         }
-        let part_len = lines.len().div_ceil(threads);
-        std::thread::scope(|scope| {
-            let parts: Vec<_> = lines
-                .chunks(part_len)
-                .zip((1u64..).step_by(part_len))
-                .map(|(part, first)| {
-                    scope.spawn(move || self.run_part(context, part, first, fallback))
-                })
+        // Classifiers, not line ranges, are spread over threads: each
+        // classifier's automaton then warms its caches once instead of once
+        // per thread.
+        let per_thread = active.len().div_ceil(threads);
+        let mut merged: Vec<LineSignal> = std::thread::scope(|scope| {
+            let groups: Vec<_> = active
+                .chunks(per_thread)
+                .map(|group| scope.spawn(move || classify_lines(group, context, lines)))
                 .collect();
-            parts
+            groups
                 .into_iter()
-                .flat_map(|part| {
-                    part.join()
+                .flat_map(|group| {
+                    group
+                        .join()
                         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
                 })
                 .collect()
-        })
+        });
+        sort_and_dedup(&mut merged);
+        merged
     }
+}
 
-    /// Classifies `lines`, the first of which has number `first`.
-    fn run_part(
-        &self,
-        context: &ClassifyContext<'_>,
-        lines: &[&str],
-        first: u64,
-        fallback: bool,
-    ) -> Vec<LineSignal> {
-        let mut out = Vec::new();
-        let mut found = Vec::new();
-        for (number, line) in (first..).zip(lines) {
-            found.clear();
-            for classifier in self
-                .classifiers
-                .iter()
-                .filter(|c| c.is_fallback() == fallback)
-            {
-                classifier.classify(context, line, &mut found);
-            }
-            found.sort_by(|a, b| a.kind.cmp(&b.kind).then(b.severity.cmp(&a.severity)));
-            found.dedup_by(|later, kept| later.kind == kept.kind);
-            out.extend(found.drain(..).map(|signal| LineSignal {
-                line: number,
-                signal,
-            }));
+/// Runs `classifiers` over every line, numbered from 1.
+fn classify_lines(
+    classifiers: &[&dyn SignalClassifier],
+    context: &ClassifyContext<'_>,
+    lines: &[&str],
+) -> Vec<LineSignal> {
+    let mut out = Vec::new();
+    let mut found = Vec::new();
+    for (number, line) in (1u64..).zip(lines) {
+        found.clear();
+        for classifier in classifiers {
+            classifier.classify(context, line, &mut found);
         }
-        out
+        out.extend(found.drain(..).map(|signal| LineSignal {
+            line: number,
+            signal,
+        }));
     }
+    sort_and_dedup(&mut out);
+    out
+}
+
+/// Orders by line, then kind, keeping one signal per line and kind: the most
+/// severe.
+fn sort_and_dedup(signals: &mut Vec<LineSignal>) {
+    signals.sort_by(|a, b| {
+        a.line
+            .cmp(&b.line)
+            .then(a.signal.kind.cmp(&b.signal.kind))
+            .then(b.signal.severity.cmp(&a.signal.severity))
+    });
+    signals
+        .dedup_by(|later, kept| later.line == kept.line && later.signal.kind == kept.signal.kind);
 }
 
 /// Names of the built-in classifiers, in their default order.
@@ -404,29 +417,35 @@ mod tests {
 
     #[test]
     fn parallel_classification_matches_sequential() {
+        // Neighbouring lines belong to different classifiers, so results from
+        // different threads interleave and must be merged in line order.
         let lines: Vec<String> = (0..10_000)
-            .map(|i| match i % 7 {
+            .map(|i| match i % 5 {
                 0 => format!("error[E0{i}]: broken"),
-                3 => format!("warning: unused {i}"),
-                5 => format!("test t{i} ... FAILED"),
+                1 => format!("src/a.c:{i}:1: error: bad"),
+                2 => "Traceback (most recent call last):".to_owned(),
+                3 => format!("FAIL src/t{i}.test.js"),
                 _ => format!("   Compiling crate{i}"),
             })
             .collect();
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let sequential = chain(&["cargo", "generic"]).with_parallelism(Parallelism {
-            min_lines: usize::MAX,
-            max_threads: 1,
-        });
-        let parallel = chain(&["cargo", "generic"]).with_parallelism(Parallelism {
-            min_lines: 100,
-            max_threads: 4,
-        });
+        // Several specific classifiers, so the parallel path really runs.
+        let sequential = chain(&["cargo", "gcc", "python", "node", "jest", "generic"])
+            .with_parallelism(Parallelism {
+                min_lines: usize::MAX,
+                max_threads: 1,
+            });
+        let parallel = chain(&["cargo", "gcc", "python", "node", "jest", "generic"])
+            .with_parallelism(Parallelism {
+                min_lines: 100,
+                max_threads: 4,
+            });
         assert!(
             parallel.threads_for(lines.len()) > 1
                 || std::thread::available_parallelism().map_or(1, std::num::NonZero::get) == 1
         );
         let expected = sequential.classify(&BASH, &lines);
-        let signal_lines = (0..10_000).filter(|i| [0, 3, 5].contains(&(i % 7))).count();
+        let signal_lines = (0..10_000).filter(|i| i % 5 != 4).count();
         assert_eq!(expected.len(), signal_lines);
         assert_eq!(parallel.classify(&BASH, &lines), expected);
     }
