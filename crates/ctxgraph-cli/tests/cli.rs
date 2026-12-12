@@ -1,5 +1,6 @@
 //! End-to-end: the `ctxgraph` binary fed with recorded Claude Code payloads.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use assert_cmd::cargo::cargo_bin_cmd;
@@ -565,4 +566,163 @@ fn an_edit_updates_the_graph() {
     assert_eq!(env.hook(payload.to_string().into_bytes()), "");
     assert_eq!(graph_nodes(&env), before + 1);
     assert_eq!(env.error_log(), Vec::<String>::new());
+}
+
+/// A Rust file over the trim threshold: a struct with many methods.
+fn large_rust_source() -> String {
+    let mut source = String::from("pub struct Engine {\n    count: usize,\n}\n\nimpl Engine {\n");
+    for i in 0..300 {
+        writeln!(
+            source,
+            "    pub fn step_{i}(&mut self, value: usize) -> usize {{\n        self.count += value;\n        self.count\n    }}\n"
+        )
+        .unwrap();
+    }
+    source.push_str("}\n");
+    source
+}
+
+fn read_payload(
+    env: &Env,
+    path: &Path,
+    content: &str,
+    input_extra: &[(&str, serde_json::Value)],
+) -> Vec<u8> {
+    let mut input = serde_json::json!({ "file_path": path });
+    for (key, value) in input_extra {
+        input[*key] = value.clone();
+    }
+    let lines = content.lines().count();
+    serde_json::json!({
+        "session_id": "s-1",
+        "cwd": env.project,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Read",
+        "tool_input": input,
+        "tool_response": {"type": "text", "file": {
+            "filePath": path, "content": content,
+            "numLines": lines, "startLine": 1, "totalLines": lines
+        }},
+        "tool_use_id": "toolu_r"
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn replaced_read_text(out: &str) -> String {
+    let answer: Value = serde_json::from_str(out).unwrap_or_else(|_| panic!("no answer: {out:?}"));
+    answer["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn a_whole_file_read_of_indexed_code_returns_its_outline() {
+    let env = Env::new();
+    let file = env.project.join("src/engine.rs");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let source = large_rust_source();
+    std::fs::write(&file, &source).unwrap();
+    env.run(&["index"]);
+
+    let outline = replaced_read_text(&env.hook(read_payload(&env, &file, &source, &[])));
+    assert!(
+        outline.starts_with("[ctxgraph] Outline of src/engine.rs: "),
+        "{outline}"
+    );
+    assert!(outline.contains("type Engine"), "{outline}");
+    assert!(outline.contains("  method Engine::step_0"), "{outline}");
+    // The outline keeps to the selection budget; the rest is summarized
+    // with its line range.
+    assert!(!outline.contains("  method Engine::step_299"), "{outline}");
+    assert!(outline.contains(" more definitions, lines "), "{outline}");
+    assert!(outline.contains("ctxgraph show 1 --lines A-B"), "{outline}");
+    assert!(
+        outline.len() < source.len() / 3,
+        "{} vs {}",
+        outline.len(),
+        source.len()
+    );
+
+    // A ranged read is not a whole-file read: it is trimmed, not outlined.
+    let ranged = env.hook(read_payload(
+        &env,
+        &file,
+        &source,
+        &[("offset", 1.into()), ("limit", 2000.into())],
+    ));
+    let text = replaced_read_text(&ranged);
+    assert!(text.contains("[ctxgraph] Output trimmed"), "{text}");
+}
+
+#[test]
+fn a_whole_file_read_the_graph_does_not_know_is_trimmed() {
+    let env = Env::new();
+    let file = env.project.join("notes.txt");
+    let content = "a line of notes\n".repeat(1000);
+    std::fs::write(&file, &content).unwrap();
+    let text = replaced_read_text(&env.hook(read_payload(&env, &file, &content, &[])));
+    assert!(text.contains("[ctxgraph] Output trimmed"), "{text}");
+}
+
+/// The sources the recorded logs in fixtures/logs came from, at the same
+/// line numbers.
+fn write_log_sources(project: &Path) {
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("src/parser.rs"),
+        "pub fn parse(input: &str) -> u32 {\n    let unused = input.len();\n    let values: Vec<u32> = input.split(' ').map(|s| s.parse().unwrap()).collect();\n    values.iter().sum::<u32>() + \"1\"\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/main.rs"),
+        "mod parser;\n\nfn main() {\n    let count = 3;\n    let total: u32 = parser::parse(\"1 2 3\");\n    println!(\"{}\", total);\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("util.c"),
+        "#include <stdio.h>\nint scale(int x) { int unused; return x * 2; }\nint main(void) {\n    char *name = 42;\n    printf(\"%d\\n\", scale(\"three\"));\n    undefined_call();\n    return 0;\n}\n",
+    )
+    .unwrap();
+}
+
+fn manifest_for_log(env: &Env, log: &str, command: &str) -> String {
+    let mut payload = payload("post-tool-use-bash.json");
+    payload["cwd"] = env.project.to_string_lossy().into_owned().into();
+    payload["tool_input"]["command"] = command.into();
+    payload["tool_response"]["stdout"] = std::fs::read_to_string(repo_file(log)).unwrap().into();
+    // Hide every line so all signals reach the manifest.
+    let out = env
+        .cmd()
+        .env("CTXGRAPH_OUTPUT__TRIM_THRESHOLD_BYTES", "100")
+        .env("CTXGRAPH_OUTPUT__SELECTION_BUDGET_BYTES", "1")
+        .args(["hook", "claude-code", "post-tool-use"])
+        .write_stdin(payload.to_string())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let answer: Value = serde_json::from_slice(&out).unwrap();
+    answer["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn compiler_error_lines_link_to_the_functions_they_point_at() {
+    let env = Env::new();
+    write_log_sources(&env.project);
+    env.run(&["index"]);
+
+    let cargo = manifest_for_log(&env, "fixtures/logs/cargo-build.log", "cargo build");
+    assert!(cargo.contains("Mentioned code:"), "{cargo}");
+    assert!(cargo.contains("  parse src/parser.rs:1"), "{cargo}");
+    assert!(cargo.contains("  main src/main.rs:3"), "{cargo}");
+
+    let gcc = manifest_for_log(&env, "fixtures/logs/gcc.log", "gcc -Wall -c util.c");
+    assert!(gcc.contains("  scale util.c:2"), "{gcc}");
+    assert!(gcc.contains("  main util.c:3"), "{gcc}");
 }

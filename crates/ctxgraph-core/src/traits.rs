@@ -160,7 +160,14 @@ pub trait MentionResolver: Send + Sync {
 
     fn find_mentions(&self, line: &str) -> Vec<Mention>;
 
-    fn resolve(&self, mention: &Mention, graph: &dyn GraphStore) -> Result<Option<NodeId>>;
+    /// `project_root` lets absolute paths in output match the graph's
+    /// root-relative ones.
+    fn resolve(
+        &self,
+        mention: &Mention,
+        graph: &dyn GraphStore,
+        project_root: &Path,
+    ) -> Result<Option<NodeId>>;
 }
 
 /// Implementations a plugin contributes.

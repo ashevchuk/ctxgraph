@@ -16,6 +16,7 @@ struct CompiledRule {
     tools: Vec<Glob>,
     command: Option<Regex>,
     paths: Vec<Glob>,
+    without_input: Vec<String>,
     min_output_bytes: Option<usize>,
     action: ActionSpec,
 }
@@ -64,9 +65,18 @@ impl RulePolicy {
                 return false;
             }
         }
+        if rule
+            .without_input
+            .iter()
+            .any(|key| event.tool_input.get(key).is_some_and(|v| !v.is_null()))
+        {
+            return false;
+        }
         let min_size = match (&rule.min_output_bytes, &rule.action) {
             (Some(min), _) => Some(*min),
-            (None, ActionSpec::Trim { .. }) => Some(self.output.trim_threshold_bytes),
+            (None, ActionSpec::Trim { .. } | ActionSpec::Outline) => {
+                Some(self.output.trim_threshold_bytes)
+            }
             (None, _) => None,
         };
         match min_size {
@@ -126,6 +136,7 @@ fn compile(index: usize, rule: &PolicyRule) -> Result<CompiledRule> {
             .map(|p| Glob::new(p))
             .collect::<Result<_, _>>()
             .map_err(invalid)?,
+        without_input: rule.without_input.clone(),
         min_output_bytes: rule.min_output_bytes,
         action: rule.action.clone(),
     })

@@ -17,6 +17,7 @@ const DEFAULT_CHUNK_LINES: usize = 40;
 const DEFAULT_PARALLEL_MIN_LINES: usize = 4096;
 const DEFAULT_MAX_INDEXED_FILE_BYTES: u64 = 1024 * 1024;
 const DEFAULT_STALE_LOCK_SECS: u64 = 120;
+const DEFAULT_OUTLINE_MAX_ENTRIES: usize = 300;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -42,17 +43,29 @@ impl Default for Config {
         Self {
             hook: HookConfig::default(),
             output: OutputConfig::default(),
-            policy: vec![PolicyRule {
-                name: Some("trim-large-output".to_owned()),
-                tools: vec!["*".to_owned()],
-                command: None,
-                paths: Vec::new(),
-                min_output_bytes: None,
-                action: ActionSpec::Trim {
-                    selection_budget_bytes: None,
-                    manifest_budget_bytes: None,
+            policy: vec![
+                PolicyRule {
+                    name: Some("outline-large-file-read".to_owned()),
+                    tools: vec!["Read".to_owned()],
+                    command: None,
+                    paths: Vec::new(),
+                    without_input: vec!["offset".to_owned(), "limit".to_owned()],
+                    min_output_bytes: None,
+                    action: ActionSpec::Outline,
                 },
-            }],
+                PolicyRule {
+                    name: Some("trim-large-output".to_owned()),
+                    tools: vec!["*".to_owned()],
+                    command: None,
+                    paths: Vec::new(),
+                    without_input: Vec::new(),
+                    min_output_bytes: None,
+                    action: ActionSpec::Trim {
+                        selection_budget_bytes: None,
+                        manifest_budget_bytes: None,
+                    },
+                },
+            ],
             storage: StorageConfig::default(),
             log: LogConfig::default(),
             graph: GraphConfig::default(),
@@ -176,6 +189,10 @@ pub struct PolicyRule {
     /// Glob patterns matched against file paths in the tool input.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
+    /// Tool input keys that must be absent, e.g. `offset` and `limit` to
+    /// match a Read of a whole file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub without_input: Vec<String>,
     /// Overrides `output.trim_threshold_bytes` for this rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_output_bytes: Option<usize>,
@@ -270,6 +287,10 @@ pub struct GraphConfig {
     /// Languages whose code calls each other; a reference resolves only to
     /// nodes of its own family. A language in no family is its own.
     pub language_families: Vec<Vec<String>>,
+    /// Mention resolver by name, linking output lines to graph nodes.
+    pub mention_resolver: String,
+    /// Most definitions listed in a file outline.
+    pub outline_max_entries: usize,
 }
 
 impl Default for GraphConfig {
@@ -292,6 +313,8 @@ impl Default for GraphConfig {
             update_tools: ["Edit", "Write", "MultiEdit", "NotebookEdit"]
                 .map(str::to_owned)
                 .to_vec(),
+            mention_resolver: "default".to_owned(),
+            outline_max_entries: DEFAULT_OUTLINE_MAX_ENTRIES,
             language_families: vec![
                 vec!["c".to_owned(), "cpp".to_owned()],
                 vec![

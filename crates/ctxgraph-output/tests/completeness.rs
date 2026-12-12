@@ -59,6 +59,7 @@ proptest! {
                     call: "ctxgraph show 1 --lines A-B".into(),
                 }],
                 graph_links: Vec::new(),
+                link_finder: None,
             },
             &DefaultSelector::default(),
             &DefaultManifestRenderer::default(),

@@ -5,16 +5,20 @@ use std::path::{Path, PathBuf};
 use ctxgraph_core::config::{ConfigLayer, ConfigSource, ResolvedConfig, resolve};
 use std::time::Duration;
 
+use ctxgraph_core::output::GraphLink;
 use ctxgraph_core::traits::{Extractor, OutputStore};
+use ctxgraph_core::traits::{GraphStore, MentionResolver};
 use ctxgraph_core::{Error, Result};
 use ctxgraph_graph::builtin_spec;
+use ctxgraph_graph::index::relative_path;
 use ctxgraph_graph::index::{
     EditOutcome, FileOutcome, IndexOptions, IndexReport, Indexer, index_project, update_or_queue,
 };
 use ctxgraph_graph::lock::{LockFiles, Progress};
+use ctxgraph_graph::query::{GraphQueries, OutlineEntry};
 use ctxgraph_store::{SqliteGraphStore, SqliteOutputStore, StoreOptions};
 
-use crate::pipeline::Engine;
+use crate::pipeline::{Engine, GraphLookup};
 use crate::registry::{Registries, options};
 
 /// Puts all of ctxgraph's files under one directory instead of the
@@ -112,6 +116,66 @@ pub fn env_vars() -> Vec<(String, String)> {
     std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect()
+}
+
+/// Most graph links collected for one manifest.
+const MAX_GRAPH_LINKS: usize = 20;
+
+/// [`GraphLookup`] on the project's graph store, opened per lookup.
+struct ProjectGraph {
+    setup: Setup,
+    resolver: Box<dyn MentionResolver>,
+}
+
+impl std::fmt::Debug for ProjectGraph {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectGraph")
+            .field("root", &self.setup.project_root)
+            .field("resolver", &self.resolver.name())
+            .finish()
+    }
+}
+
+impl GraphLookup for ProjectGraph {
+    fn outline(&self, path: &Path) -> Result<Option<Vec<OutlineEntry>>> {
+        let Some(relative) = relative_path(&self.setup.project_root, path) else {
+            return Ok(None);
+        };
+        let store = self.setup.open_graph_store()?;
+        let entries = GraphQueries::new(&store).outline(&relative)?;
+        Ok((!entries.is_empty()).then_some(entries))
+    }
+
+    fn links(&self, lines: &[&str]) -> Result<Vec<GraphLink>> {
+        let store = self.setup.open_graph_store()?;
+        let mut seen = std::collections::HashSet::new();
+        let mut found = Vec::new();
+        for line in lines {
+            for mention in self.resolver.find_mentions(line) {
+                let Some(id) = self
+                    .resolver
+                    .resolve(&mention, &store, &self.setup.project_root)?
+                else {
+                    continue;
+                };
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                if let Some(node) = store.node(&id)? {
+                    found.push(GraphLink {
+                        node: id,
+                        name: node.qualified_name,
+                        path: node.path,
+                        line: node.span.start_line,
+                    });
+                }
+                if found.len() == MAX_GRAPH_LINKS {
+                    return Ok(found);
+                }
+            }
+        }
+        Ok(found)
+    }
 }
 
 /// Outcome of [`Setup::index`].
@@ -292,6 +356,18 @@ impl Setup {
             },
         );
         update_or_queue(&indexer, &files, path)
+    }
+
+    /// Graph lookups for outlines and manifest links, with the resolver
+    /// named by `graph.mention_resolver`.
+    pub fn graph_lookup(&self, registries: &Registries) -> Result<Box<dyn GraphLookup>> {
+        let config = &self.resolved.config;
+        Ok(Box::new(ProjectGraph {
+            setup: self.clone(),
+            resolver: registries
+                .resolvers
+                .build(&config.graph.mention_resolver, config)?,
+        }))
     }
 
     /// Indexes the project unless another indexer is running.

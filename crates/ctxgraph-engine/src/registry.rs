@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 
 use ctxgraph_core::config::Config;
 use ctxgraph_core::traits::{
-    Chunker, Extractor, Host, ManifestRenderer, Policy, Selector, SignalClassifier,
+    Chunker, Extractor, Host, ManifestRenderer, MentionResolver, Policy, Selector, SignalClassifier,
 };
 use ctxgraph_core::{Error, Result};
+use ctxgraph_graph::mention::DefaultMentionResolver;
 use ctxgraph_graph::{BUILTIN_LANGUAGES, QueryExtractor, builtin_spec};
 use ctxgraph_host_claude::ClaudeCodeHost;
 use ctxgraph_output::chunker::LineChunker;
@@ -103,6 +104,7 @@ pub struct Registries {
     pub renderers: Registry<dyn ManifestRenderer>,
     pub policies: Registry<dyn Policy>,
     pub extractors: Registry<dyn Extractor>,
+    pub resolvers: Registry<dyn MentionResolver>,
 }
 
 /// Settings for a built-in extractor, read from `[components.extractor.<language>]`.
@@ -149,6 +151,7 @@ impl Registries {
             renderers: Registry::new("renderer"),
             policies: Registry::new("policy"),
             extractors: Registry::new("extractor"),
+            resolvers: Registry::new("resolver"),
         }
     }
 
@@ -220,6 +223,25 @@ impl Registries {
                 }),
             );
         }
+        r.resolvers.register(
+            DefaultMentionResolver::NAME,
+            Box::new(|config, _| {
+                // Paths with the extensions of the configured languages.
+                let extensions: Vec<&str> = config
+                    .graph
+                    .languages
+                    .iter()
+                    .filter_map(|l| builtin_spec(l))
+                    .flat_map(|(spec, _)| spec.extensions.iter().copied())
+                    .collect();
+                let resolver =
+                    DefaultMentionResolver::new(&extensions).map_err(|err| Error::Config {
+                        origin: "resolver default".to_owned(),
+                        message: err.to_string(),
+                    })?;
+                Ok(Box::new(resolver))
+            }),
+        );
         r.policies.register(
             RulePolicy::NAME,
             Box::new(|config, _| Ok(Box::new(RulePolicy::from_config(config)?))),

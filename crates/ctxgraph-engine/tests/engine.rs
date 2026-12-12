@@ -109,6 +109,7 @@ fn rule(tools: &[&str], command: Option<&str>, action: ActionSpec) -> PolicyRule
         tools: tools.iter().map(|t| (*t).to_owned()).collect(),
         command: command.map(str::to_owned),
         paths: Vec::new(),
+        without_input: Vec::new(),
         min_output_bytes: None,
         action,
     }
@@ -185,14 +186,18 @@ fn deny_redirect_denies_pre_tool_use_only() {
 }
 
 #[test]
-fn outline_action_allows_until_the_graph_exists() {
+fn outline_without_graph_lookup_falls_back_to_trimming() {
     let setup = Setup::new();
     let config = Config {
         policy: vec![rule(&["Bash"], None, ActionSpec::Outline)],
         ..Config::default()
     };
     let engine = setup.engine(&config);
-    assert_eq!(post(&engine, &bash("cat big.rs", &big_output())), None);
+    let answer = post(&engine, &bash("cat big.rs", &big_output())).expect("a replacement");
+    let stdout = answer["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+        .as_str()
+        .unwrap();
+    assert!(stdout.contains("[ctxgraph] Output trimmed"), "{stdout}");
 }
 
 #[test]

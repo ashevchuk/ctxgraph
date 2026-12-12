@@ -463,6 +463,7 @@ dependencies = [
  "ignore",
  "insta",
  "petgraph",
+ "regex",
  "tempfile",
  "tree-sitter",
  "tree-sitter-c",

@@ -11,8 +11,16 @@ use ctxgraph_core::traits::{ManifestRenderer, Selector};
 
 use crate::manifest::hidden_signals;
 
+/// Lines after a hidden signal line that are searched for code mentions:
+/// compilers print the location on the next line (rustc `-->`) or a few
+/// lines on (a Python traceback's frames).
+const MENTION_CONTEXT_LINES: usize = 3;
+
+/// Resolves code mentions in output lines to graph nodes.
+pub type LinkFinder<'a> = &'a dyn Fn(&[&str]) -> Vec<GraphLink>;
+
 /// Everything needed to trim one stored output.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TrimInput<'a> {
     pub lines: &'a [&'a str],
     pub total_bytes: u64,
@@ -22,6 +30,39 @@ pub struct TrimInput<'a> {
     pub source: SourceId,
     pub retrieval: Vec<RetrievalHint>,
     pub graph_links: Vec<GraphLink>,
+    /// Called with the hidden signal lines and the lines after them; what it
+    /// returns joins `graph_links`.
+    pub link_finder: Option<LinkFinder<'a>>,
+}
+
+impl std::fmt::Debug for TrimInput<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrimInput")
+            .field("lines", &self.lines.len())
+            .field("signals", &self.signals.len())
+            .field("budget", &self.budget)
+            .field("source", &self.source)
+            .field("link_finder", &self.link_finder.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Hidden signal lines and the lines that follow them, in order.
+fn mention_lines<'a>(
+    lines: &[&'a str],
+    signals: &[LineSignal],
+    selection: &Selection,
+) -> Vec<&'a str> {
+    let mut wanted: Vec<usize> = signals
+        .iter()
+        .filter(|s| !crate::manifest::is_shown(selection, s.line))
+        .filter_map(|s| usize::try_from(s.line - 1).ok())
+        .flat_map(|i| i..=i + MENTION_CONTEXT_LINES)
+        .filter(|&i| i < lines.len())
+        .collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    wanted.into_iter().map(|i| lines[i]).collect()
 }
 
 #[derive(Debug, Clone)]
@@ -65,7 +106,13 @@ pub fn trim(
         shown_bytes,
         hidden_signals: hidden_signals(input.lines, input.signals, &selection),
         exit_summary: last_summary(input.lines, input.signals),
-        graph_links: input.graph_links.clone(),
+        graph_links: {
+            let mut links = input.graph_links.clone();
+            if let Some(find) = input.link_finder {
+                links.extend(find(&mention_lines(input.lines, input.signals, &selection)));
+            }
+            links
+        },
     };
     let manifest_text = renderer.render(&manifest, input.budget.manifest_bytes);
 

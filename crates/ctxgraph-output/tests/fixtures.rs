@@ -146,6 +146,7 @@ fn trimmed_output_snapshot_and_completeness() {
                     call: "ctxgraph show 7 --lines A-B".into(),
                 }],
                 graph_links: Vec::new(),
+                link_finder: None,
             },
             &selector,
             &renderer,

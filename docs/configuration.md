@@ -69,8 +69,10 @@ working directory.
 ### `[[policy]]`
 
 Rules in priority order; the first rule whose conditions all match decides.
-Setting `policy` replaces the default rule (trim every tool's output above
-the threshold).
+Setting `policy` replaces the default rules: a `Read` of a whole file (no
+`offset` or `limit`) above the threshold is answered with the file's
+outline from the code graph (or trimmed if the graph has no definitions for
+it), and every other tool's output above the threshold is trimmed.
 
 | Field | Meaning |
 |---|---|
@@ -78,8 +80,9 @@ the threshold).
 | `tools` | Tool name globs; default `["*"]`. |
 | `command` | Regular expression matched against the shell command. |
 | `paths` | Globs matched against the tool input's `file_path`, `path` or `notebook_path`. `*` stops at `/`, `**` does not. |
+| `without_input` | Tool input keys that must be absent, e.g. `["offset", "limit"]` for a whole-file `Read`. |
 | `min_output_bytes` | Output size above which the rule matches. Trim rules without it use `output.trim_threshold_bytes`. |
-| `action` | `{ kind = "trim" }` (optional `selection_budget_bytes`, `manifest_budget_bytes`), `{ kind = "pass" }`, `{ kind = "deny_redirect", message = "..." }` (needs the PreToolUse hook: `ctxgraph setup --pre-tool-use`), or `{ kind = "outline" }` (needs the code graph; passes output through until then). |
+| `action` | `{ kind = "trim" }` (optional `selection_budget_bytes`, `manifest_budget_bytes`), `{ kind = "pass" }`, `{ kind = "deny_redirect", message = "..." }` (needs the PreToolUse hook: `ctxgraph setup --pre-tool-use`), or `{ kind = "outline" }` (the file's outline from the code graph instead of its text; files the graph does not know are trimmed). Outline rules without `min_output_bytes` also use `output.trim_threshold_bytes`. |
 
 ```toml
 [[policy]]
@@ -152,6 +155,8 @@ background.
 | `graph.index_on_session_start` | `true` | Start a background index when an agent session starts. |
 | `graph.stale_lock_secs` | `120` | An index lock not updated for this long belongs to a crashed indexer and is taken over. |
 | `graph.language_families` | `[["c", "cpp"], ["javascript", "typescript", "tsx"]]` | Languages whose code calls each other. A reference (a call, import or type use found by name) resolves only to definitions in its own family; a language in no family is its own. |
+| `graph.mention_resolver` | `"default"` | Mention resolver by name. It finds `path:line[:col]`, `path(line,col)`, `File "path", line N` and names in backticks in hidden signal lines (and the few lines after each) and links them to graph nodes in the manifest. |
+| `graph.outline_max_entries` | `300` | Most definitions listed when a whole-file read is answered with an outline. |
 | `graph.update_tools` | `["Edit", "Write", "MultiEdit", "NotebookEdit"]` | Tools whose call changed a file (named by `file_path` or `notebook_path` in the tool input); the file is re-extracted right after the call, or queued while an indexer runs. |
 
 ### Reserved for later phases

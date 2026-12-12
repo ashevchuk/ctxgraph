@@ -1,17 +1,19 @@
 //! The hook pipeline: decode, decide, trim and store, encode.
 
 use std::cell::OnceCell;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ctxgraph_core::config::Config;
 use ctxgraph_core::event::{Action, Budget, Decision, HookEvent, HookKind};
-use ctxgraph_core::output::{NewSource, RetrievalHint, SourceMeta};
-use ctxgraph_core::signal::ClassifyContext;
+use ctxgraph_core::output::{GraphLink, NewSource, RetrievalHint, SourceId, SourceMeta};
+use ctxgraph_core::signal::{ClassifyContext, LineSignal};
 use ctxgraph_core::traits::{
     Chunker, Host, ManifestRenderer, OutputStore, Policy, Selector, SignalClassifier,
 };
 use ctxgraph_core::{Error, Result};
+use ctxgraph_graph::query::OutlineEntry;
 use ctxgraph_output::classify::{ClassifierChain, Parallelism, RegexClassifier};
 use ctxgraph_output::trim::{TrimInput, trim};
 use regex::Regex;
@@ -65,6 +67,17 @@ pub struct Engine {
     store: OnceCell<Box<dyn OutputStore>>,
     session_start: Option<Box<dyn SessionStartAction>>,
     graph_update: Option<Box<dyn GraphUpdate>>,
+    graph_lookup: Option<Box<dyn GraphLookup>>,
+}
+
+/// Code-graph lookups used while answering a hook.
+pub trait GraphLookup: Send + Sync {
+    /// The outline of `path` (absolute), or `None` when the graph holds no
+    /// definitions for it.
+    fn outline(&self, path: &Path) -> Result<Option<Vec<OutlineEntry>>>;
+
+    /// Graph nodes mentioned in `lines`.
+    fn links(&self, lines: &[&str]) -> Result<Vec<GraphLink>>;
 }
 
 /// Brings the graph up to date after a tool changed a file.
@@ -170,7 +183,14 @@ impl Engine {
             store: OnceCell::new(),
             session_start: None,
             graph_update: None,
+            graph_lookup: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_graph_lookup(mut self, lookup: Box<dyn GraphLookup>) -> Self {
+        self.graph_lookup = Some(lookup);
+        self
     }
 
     #[must_use]
@@ -327,7 +347,7 @@ impl Engine {
         }
         // Exemptions only matter when something would happen, so passing
         // calls never compile their patterns.
-        if !matches!(action, Action::Pass | Action::Outline) && self.is_exempt(event)? {
+        if !matches!(action, Action::Pass) && self.is_exempt(event)? {
             return Ok(Decision::Allow);
         }
         Ok(match action {
@@ -337,6 +357,7 @@ impl Engine {
             Action::Trim { budget } if event.kind == HookKind::PostToolUse => {
                 self.trim(event, budget)?
             }
+            Action::Outline if event.kind == HookKind::PostToolUse => self.outline(event)?,
             // Deny and trim only apply at their own hook point; outlines need
             // the code graph, which arrives in phase 3.
             Action::Pass | Action::Outline | Action::DenyRedirect { .. } | Action::Trim { .. } => {
@@ -355,20 +376,58 @@ impl Engine {
         Ok(command(event).is_some_and(|c| exemptions.commands.iter().any(|p| p.is_match(c))))
     }
 
-    fn trim(&self, event: &HookEvent, budget: Budget) -> Result<Decision> {
+    /// A whole-file read becomes the file's outline from the graph; files the
+    /// graph does not know are trimmed instead.
+    fn outline(&self, event: &HookEvent) -> Result<Decision> {
+        let budget = self.config.output.default_budget();
+        let Some(lookup) = &self.graph_lookup else {
+            return self.trim(event, budget);
+        };
+        let Some(path) = changed_file(event) else {
+            return self.trim(event, budget);
+        };
+        let Some(entries) = lookup.outline(&path)? else {
+            return self.trim(event, budget);
+        };
         let Some(full) = self.host.read_full_output(event)? else {
             return Ok(Decision::Allow);
         };
         let lines: Vec<&str> = full.lines().collect();
+        let (source, _) = self.store_output(event, &full, &lines)?;
+        let shown = event
+            .project_root
+            .as_deref()
+            .and_then(|root| ctxgraph_graph::index::relative_path(root, &path))
+            .unwrap_or_else(|| path.clone());
+        Ok(Decision::Replace {
+            text: render_outline(
+                &shown,
+                lines.len(),
+                full.len(),
+                &entries,
+                self.config.graph.outline_max_entries,
+                self.config.output.selection_budget_bytes,
+                &self.retrieval_hints(&source),
+            ),
+        })
+    }
+
+    /// Classifies and stores an output; returns its id and signals.
+    fn store_output(
+        &self,
+        event: &HookEvent,
+        full: &str,
+        lines: &[&str],
+    ) -> Result<(SourceId, Vec<LineSignal>)> {
         let tool = event.tool_name.as_deref().unwrap_or_default();
         let signals = self.classifiers()?.classify(
             &ClassifyContext {
                 tool_name: tool,
                 command: command(event),
             },
-            &lines,
+            lines,
         );
-        let chunks = self.chunker.chunk(&full);
+        let chunks = self.chunker.chunk(full);
         let source = self.store()?.put(&NewSource {
             meta: SourceMeta {
                 host: event.host.clone(),
@@ -378,12 +437,15 @@ impl Engine {
                 tool_input: event.tool_input.to_string(),
                 created_unix_ms: now_unix_ms(),
             },
-            text: &full,
+            text: full,
             chunks: &chunks,
             signals: &signals,
         })?;
-        let retrieval = self
-            .config
+        Ok((source, signals))
+    }
+
+    fn retrieval_hints(&self, source: &SourceId) -> Vec<RetrievalHint> {
+        self.config
             .output
             .retrieval
             .iter()
@@ -391,7 +453,24 @@ impl Engine {
                 label: t.label.clone(),
                 call: t.call.replace("{source}", &source.0),
             })
-            .collect();
+            .collect()
+    }
+
+    fn trim(&self, event: &HookEvent, budget: Budget) -> Result<Decision> {
+        let Some(full) = self.host.read_full_output(event)? else {
+            return Ok(Decision::Allow);
+        };
+        let lines: Vec<&str> = full.lines().collect();
+        let (source, signals) = self.store_output(event, &full, &lines)?;
+        let retrieval = self.retrieval_hints(&source);
+        // Graph links only enrich the manifest; if the graph cannot be read
+        // the output is still trimmed, without them.
+        let find_links = |lines: &[&str]| -> Vec<GraphLink> {
+            self.graph_lookup
+                .as_ref()
+                .and_then(|lookup| lookup.links(lines).ok())
+                .unwrap_or_default()
+        };
         let trimmed = trim(
             &TrimInput {
                 lines: &lines,
@@ -402,6 +481,7 @@ impl Engine {
                 source,
                 retrieval,
                 graph_links: Vec::new(),
+                link_finder: Some(&find_links),
             },
             self.selector.as_ref(),
             self.renderer.as_ref(),
@@ -412,6 +492,73 @@ impl Engine {
             Decision::Replace { text: trimmed.text }
         })
     }
+}
+
+/// The file a tool read or changed, absolute (relative paths against cwd).
+fn changed_file(event: &HookEvent) -> Option<PathBuf> {
+    let path = CHANGED_FILE_FIELDS
+        .iter()
+        .find_map(|field| event.tool_input.get(*field).and_then(|p| p.as_str()))?;
+    let path = Path::new(path);
+    Some(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        event.cwd.join(path)
+    })
+}
+
+/// The outline shown instead of a whole file's text.
+fn render_outline(
+    path: &Path,
+    lines: usize,
+    bytes: usize,
+    entries: &[OutlineEntry],
+    max_entries: usize,
+    budget_bytes: usize,
+    retrieval: &[RetrievalHint],
+) -> String {
+    let mut out = format!(
+        "[ctxgraph] Outline of {}: {lines} lines, {bytes} bytes. The file's text is not \
+         shown; read the line ranges you need (Read with offset and limit).\n",
+        path.display()
+    );
+    let mut listed = 0;
+    for entry in entries.iter().take(max_entries) {
+        let span = &entry.node.span;
+        let mut line = String::new();
+        let _ = writeln!(
+            line,
+            "  L{}-{}{:width$} {}{} {}",
+            span.start_line,
+            span.end_line,
+            "",
+            "  ".repeat(entry.depth),
+            entry.node.kind,
+            entry.node.qualified_name,
+            width = 10usize.saturating_sub(format!("{}-{}", span.start_line, span.end_line).len()),
+        );
+        if out.len() + line.len() > budget_bytes {
+            break;
+        }
+        out.push_str(&line);
+        listed += 1;
+    }
+    if let (Some(first), Some(last)) = (entries.get(listed), entries.last()) {
+        let _ = writeln!(
+            out,
+            "  … {} more definitions, lines {}-{}",
+            entries.len() - listed,
+            first.node.span.start_line,
+            last.node.span.end_line
+        );
+    }
+    if !retrieval.is_empty() {
+        out.push_str("Full text stored:\n");
+        for hint in retrieval {
+            let _ = writeln!(out, "  {}: {}", hint.label, hint.call);
+        }
+    }
+    out
 }
 
 fn command(event: &HookEvent) -> Option<&str> {

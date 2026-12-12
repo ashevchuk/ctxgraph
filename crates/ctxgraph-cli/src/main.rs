@@ -279,7 +279,8 @@ fn hook(project: Option<PathBuf>, host: &str, event: HookEvent) {
             }))
             .with_graph_update(Box::new(IndexOnEdit {
                 setup: setup.clone(),
-            }));
+            }))
+            .with_graph_lookup(setup.graph_lookup(&Registries::with_builtins())?);
         engine.handle(event.into(), &payload, &context)
     });
     if let Some(output) = output {
