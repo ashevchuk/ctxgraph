@@ -1,0 +1,12 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: listing
+---
+  7 error Error: E       assert 2.5 == 2
+  8 error Error: E        +  where 2.5 = mean([1, 2, 3, 4])
+ 25 error Error: E       ZeroDivisionError: division by zero
+ 35 error Error: E       assert 3 < 3
+ 39 failure Error: FAILED test_calc.py::test_mean_wrong - assert 2.5 == 2
+ 40 failure Error: FAILED test_calc.py::test_mean_empty - ZeroDivisionError: division by zero
+ 41 failure Error: FAILED test_calc.py::test_param[3] - assert 3 < 3
+ 42 test-summary Info: 3 failed, 3 passed, 1 skipped in 0.05s

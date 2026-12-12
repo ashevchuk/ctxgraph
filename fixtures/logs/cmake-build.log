@@ -1,0 +1,12 @@
+[ 25%] Building C object CMakeFiles/core.dir/src/core.c.o
+[ 50%] Linking C static library libcore.a
+[ 50%] Built target core
+[ 75%] Building C object CMakeFiles/app.dir/src/main.c.o
+/home/user/work/cm/src/main.c: In function ‘main’:
+/home/user/work/cm/src/main.c:3:52: error: ‘oops’ undeclared (first use in this function)
+    3 | int main(void) { return core_value() + missing() + oops; }
+      |                                                    ^~~~
+/home/user/work/cm/src/main.c:3:52: note: each undeclared identifier is reported only once for each function it appears in
+make[2]: *** [CMakeFiles/app.dir/build.make:79: CMakeFiles/app.dir/src/main.c.o] Error 1
+make[1]: *** [CMakeFiles/Makefile2:122: CMakeFiles/app.dir/all] Error 2
+make: *** [Makefile:91: all] Error 2

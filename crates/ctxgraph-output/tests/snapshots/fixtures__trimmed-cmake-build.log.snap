@@ -1,0 +1,18 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: trimmed.text
+---
+[ 25%] Building C object CMakeFiles/core.dir/src/core.c.o
+… [4 lines hidden: 2-5] …
+/home/user/work/cm/src/main.c:3:52: error: ‘oops’ undeclared (first use in this function)
+    3 | int main(void) { return core_value() + missing() + oops; }
+      |                                                    ^~~~
+… [line 9 hidden] …
+make[2]: *** [CMakeFiles/app.dir/build.make:79: CMakeFiles/app.dir/src/main.c.o] Error 1
+make[1]: *** [CMakeFiles/Makefile2:122: CMakeFiles/app.dir/all] Error 2
+make: *** [Makefile:91: all] Error 2
+
+[ctxgraph] Output trimmed: showing 7 of 12 lines (481 of 783 bytes). Full output stored as source 7.
+Hidden signals: none.
+Retrieve hidden lines:
+  CLI: ctxgraph show 7 --lines A-B

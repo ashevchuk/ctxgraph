@@ -1,0 +1,8 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: listing
+---
+  2 error Error: error[E0277]: cannot add `&str` to `u32`
+ 27 warning Warning: warning: unused variable: `count`
+ 36 warning Warning: warning: `demo` (bin "demo") generated 1 warning
+ 37 error Error: error: could not compile `demo` (bin "demo") due to 1 previous error; 1 warning emitted

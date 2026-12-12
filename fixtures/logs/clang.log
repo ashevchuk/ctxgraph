@@ -1,0 +1,19 @@
+util.c:2:24: warning: unused variable 'unused' [-Wunused-variable]
+    2 | int scale(int x) { int unused; return x * 2; }
+      |                        ^~~~~~
+util.c:4:11: error: incompatible integer to pointer conversion initializing 'char *' with an expression of type 'int' [-Wint-conversion]
+    4 |     char *name = 42;
+      |           ^      ~~
+util.c:5:26: error: incompatible pointer to integer conversion passing 'char[6]' to parameter of type 'int' [-Wint-conversion]
+    5 |     printf("%d\n", scale("three"));
+      |                          ^~~~~~~
+util.c:2:15: note: passing argument to parameter 'x' here
+    2 | int scale(int x) { int unused; return x * 2; }
+      |               ^
+util.c:6:5: error: call to undeclared function 'undefined_call'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+    6 |     undefined_call();
+      |     ^
+util.c:4:11: warning: unused variable 'name' [-Wunused-variable]
+    4 |     char *name = 42;
+      |           ^~~~
+2 warnings and 3 errors generated.

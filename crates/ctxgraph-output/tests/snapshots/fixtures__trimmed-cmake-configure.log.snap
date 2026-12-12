@@ -1,0 +1,18 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: trimmed.text
+---
+-- The C compiler identification is GNU 16.2.1
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: /usr/bin/cc - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Configuring done (0.3s)
+-- Generating done (0.0s)
+-- Build files have been written to: /home/user/work/cm/build
+
+[ctxgraph] Output trimmed: showing 9 of 9 lines (361 of 361 bytes). Full output stored as source 7.
+Hidden signals: none.
+Retrieve hidden lines:
+  CLI: ctxgraph show 7 --lines A-B

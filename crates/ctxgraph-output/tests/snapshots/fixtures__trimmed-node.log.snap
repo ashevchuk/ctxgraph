@@ -1,0 +1,23 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: trimmed.text
+---
+starting
+/home/user/work/js/app.js:5
+  return JSON.parse(raw).users.map((u) => u.name.toUpperCase());
+                                                 ^
+
+TypeError: Cannot read properties of undefined (reading 'toUpperCase')
+    at /home/user/work/js/app.js:5:50
+    at Array.map (<anonymous>)
+    at loadUsers (/home/user/work/js/app.js:5:32)
+    at main (/home/user/work/js/app.js:10:17)
+    at Object.<anonymous> (/home/user/work/js/app.js:14:1)
+… [5 lines hidden: 12-16] …
+
+Node.js v26.13.1
+
+[ctxgraph] Output trimmed: showing 13 of 18 lines (467 of 783 bytes). Full output stored as source 7.
+Hidden signals: none.
+Retrieve hidden lines:
+  CLI: ctxgraph show 7 --lines A-B

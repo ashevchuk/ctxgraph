@@ -1,0 +1,51 @@
+npm notice run js@1.0.0 npx
+npm notice run 'vitest' run --root vtest --reporter=default --no-color
+
+ RUN  v5.1.2 /home/user/work/js/vtest
+
+ ❯ str.test.mjs (3 tests | 2 failed) 13ms
+   ❯ slug (3)
+     ✓ lowercases 2ms
+     × replaces spaces 7ms
+     × trims 2ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  str.test.mjs > slug > replaces spaces
+AssertionError: expected 'a--b' to be 'a-b' // Object.is equality
+
+Expected: "a-b"
+Received: "a--b"
+
+ ❯ str.test.mjs:10:26
+      8|   });
+      9|   it("replaces spaces", () => {
+     10|     expect(slug("a  b")).toBe("a-b");
+       |                          ^
+     11|   });
+     12|   it("trims", () => {
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+
+ FAIL  str.test.mjs > slug > trims
+AssertionError: expected '-x-' to deeply equal 'x'
+
+Expected: "x"
+Received: "-x-"
+
+ ❯ str.test.mjs:13:25
+     11|   });
+     12|   it("trims", () => {
+     13|     expect(slug(" x ")).toEqual("x");
+       |                         ^
+     14|   });
+     15| });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  2 failed | 1 passed (3)
+   Start at  20:59:35
+   Duration  218ms (transform 44%, import 28%, tests 20%, worker 8%)
+

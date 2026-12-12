@@ -12,7 +12,9 @@ pub enum SignalKind {
     Failure,
     Panic,
     TestSummary,
-    /// A kind contributed by a plugin.
+    /// A build or tool summary line, such as a count of errors.
+    Summary,
+    /// A kind contributed by a plugin or configuration.
     Custom(String),
 }
 
@@ -25,6 +27,7 @@ impl SignalKind {
             "failure" => Self::Failure,
             "panic" => Self::Panic,
             "test-summary" => Self::TestSummary,
+            "summary" => Self::Summary,
             other => Self::Custom(other.to_owned()),
         }
     }
@@ -38,6 +41,7 @@ impl fmt::Display for SignalKind {
             Self::Failure => f.write_str("failure"),
             Self::Panic => f.write_str("panic"),
             Self::TestSummary => f.write_str("test-summary"),
+            Self::Summary => f.write_str("summary"),
             Self::Custom(name) => f.write_str(name),
         }
     }

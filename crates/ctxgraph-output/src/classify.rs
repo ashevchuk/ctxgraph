@@ -1,0 +1,415 @@
+//! Regex-driven signal classifiers and the chain that runs them.
+//!
+//! Every built-in classifier is a table of patterns, so built-ins and
+//! `[[classifier]]` entries from configuration share one implementation.
+
+use ctxgraph_core::config::ClassifierRule;
+use ctxgraph_core::signal::{ClassifyContext, LineSignal, Severity, Signal, SignalKind};
+use ctxgraph_core::traits::SignalClassifier;
+use regex::Regex;
+
+/// One pattern and the signal it produces.
+#[derive(Debug, Clone)]
+pub struct PatternRule {
+    pattern: Regex,
+    kind: SignalKind,
+    severity: Severity,
+}
+
+impl PatternRule {
+    pub fn new(pattern: &str, kind: SignalKind, severity: Severity) -> Result<Self, regex::Error> {
+        Ok(Self {
+            pattern: Regex::new(pattern)?,
+            kind,
+            severity,
+        })
+    }
+}
+
+/// A classifier made of pattern rules. Every matching rule adds a signal.
+#[derive(Debug, Clone)]
+pub struct RegexClassifier {
+    name: String,
+    rules: Vec<PatternRule>,
+    /// Tool names this classifier applies to; `*` matches any.
+    tools: Vec<String>,
+    command: Option<Regex>,
+    fallback: bool,
+}
+
+impl RegexClassifier {
+    pub fn new(name: impl Into<String>, rules: Vec<PatternRule>) -> Self {
+        Self {
+            name: name.into(),
+            rules,
+            tools: vec!["*".to_owned()],
+            command: None,
+            fallback: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_tools(mut self, tools: Vec<String>) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    #[must_use]
+    pub fn with_command(mut self, command: Regex) -> Self {
+        self.command = Some(command);
+        self
+    }
+
+    #[must_use]
+    pub fn as_fallback(mut self) -> Self {
+        self.fallback = true;
+        self
+    }
+
+    /// Builds a classifier from a `[[classifier]]` configuration entry.
+    pub fn from_rule(rule: &ClassifierRule) -> Result<Self, regex::Error> {
+        let pattern = PatternRule::new(
+            &rule.pattern,
+            SignalKind::from_name(&rule.kind),
+            rule.severity,
+        )?;
+        let mut classifier =
+            Self::new(rule.name.clone(), vec![pattern]).with_tools(rule.tools.clone());
+        if let Some(command) = &rule.command {
+            classifier = classifier.with_command(Regex::new(command)?);
+        }
+        if rule.fallback {
+            classifier = classifier.as_fallback();
+        }
+        Ok(classifier)
+    }
+
+    fn applies_to(&self, context: &ClassifyContext<'_>) -> bool {
+        let tool_ok = self
+            .tools
+            .iter()
+            .any(|tool| tool == "*" || tool == context.tool_name);
+        let command_ok = match &self.command {
+            None => true,
+            Some(pattern) => context.command.is_some_and(|c| pattern.is_match(c)),
+        };
+        tool_ok && command_ok
+    }
+}
+
+impl SignalClassifier for RegexClassifier {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn classify(&self, context: &ClassifyContext<'_>, line: &str, signals: &mut Vec<Signal>) {
+        if !self.applies_to(context) {
+            return;
+        }
+        for rule in &self.rules {
+            if rule.pattern.is_match(line) {
+                signals.push(Signal {
+                    kind: rule.kind.clone(),
+                    severity: rule.severity,
+                });
+            }
+        }
+    }
+
+    fn is_fallback(&self) -> bool {
+        self.fallback
+    }
+}
+
+/// Runs classifiers in order over every line of an output.
+pub struct ClassifierChain {
+    classifiers: Vec<Box<dyn SignalClassifier>>,
+}
+
+impl std::fmt::Debug for ClassifierChain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.classifiers.iter().map(|c| c.name()))
+            .finish()
+    }
+}
+
+impl ClassifierChain {
+    pub fn new(classifiers: Vec<Box<dyn SignalClassifier>>) -> Self {
+        Self { classifiers }
+    }
+
+    /// Signals for each line, numbered from 1. A line gets at most one signal
+    /// per kind, with the highest severity reported for it. Fallback
+    /// classifiers run only when no other classifier recognized any line:
+    /// their loose patterns would otherwise flag prose such as "for more
+    /// information about this error" in output a specific classifier knows.
+    pub fn classify(&self, context: &ClassifyContext<'_>, lines: &[&str]) -> Vec<LineSignal> {
+        let specific = self.run(context, lines, false);
+        if specific.is_empty() {
+            self.run(context, lines, true)
+        } else {
+            specific
+        }
+    }
+
+    fn run(
+        &self,
+        context: &ClassifyContext<'_>,
+        lines: &[&str],
+        fallback: bool,
+    ) -> Vec<LineSignal> {
+        let mut out = Vec::new();
+        let mut found = Vec::new();
+        for (number, line) in (1u64..).zip(lines) {
+            found.clear();
+            for classifier in self
+                .classifiers
+                .iter()
+                .filter(|c| c.is_fallback() == fallback)
+            {
+                classifier.classify(context, line, &mut found);
+            }
+            found.sort_by(|a, b| a.kind.cmp(&b.kind).then(b.severity.cmp(&a.severity)));
+            found.dedup_by(|later, kept| later.kind == kept.kind);
+            out.extend(found.drain(..).map(|signal| LineSignal {
+                line: number,
+                signal,
+            }));
+        }
+        out
+    }
+}
+
+/// Names of the built-in classifiers, in their default order.
+pub const BUILTIN_NAMES: &[&str] = &[
+    "cargo", "gcc", "cmake", "pytest", "python", "tsc", "eslint", "jest", "node", "generic",
+];
+
+/// The built-in classifier registered under `name`.
+pub fn builtin(name: &str) -> Option<RegexClassifier> {
+    use Severity::{Error, Fatal, Info, Warning};
+    use SignalKind as K;
+
+    let table: &[(&str, SignalKind, Severity)] = match name {
+        "cargo" => &[
+            (r"^error(\[E\d+\])?: ", K::Error, Error),
+            (r"^warning: ", K::Warning, Warning),
+            (r"^test \S.* \.\.\. FAILED$", K::Failure, Error),
+            (r"^thread '[^']*'( \(\d+\))? panicked at ", K::Panic, Fatal),
+            (r"^test result: FAILED\.", K::TestSummary, Error),
+            (r"^test result: ok\.", K::TestSummary, Info),
+        ],
+        "gcc" => &[
+            (r"^\S.*:\d+:\d+: (fatal )?error: ", K::Error, Error),
+            (r"^\S.*:\d+:\d+: warning: ", K::Warning, Warning),
+            (r"undefined reference to ", K::Error, Error),
+            (
+                r"^(collect2|ld|ld\.lld|clang|gcc|cc1\w*): (fatal )?error: ",
+                K::Error,
+                Error,
+            ),
+            (
+                r"^\d+ (warnings?|errors?)( and \d+ (warnings?|errors?))? generated\.$",
+                K::Summary,
+                Warning,
+            ),
+        ],
+        "cmake" => &[
+            (r"^CMake Error", K::Error, Error),
+            (r"^CMake Warning", K::Warning, Warning),
+            (r"^g?make(\[\d+\])?: \*\*\* ", K::Failure, Error),
+            (r"^ninja: build stopped", K::Failure, Error),
+        ],
+        "pytest" => &[
+            (r"^FAILED \S", K::Failure, Error),
+            (r"^ERROR \S", K::Error, Error),
+            (r"^E +\S", K::Error, Error),
+            (
+                r"^(=+ )?\d+ (failed|passed|error|errors)\b.* in [\d.]+s( \([^)]*\))?( =+)?$",
+                K::TestSummary,
+                Info,
+            ),
+        ],
+        "python" => &[
+            (r"^Traceback \(most recent call last\):", K::Error, Error),
+            (
+                r"^[A-Za-z_][\w.]*(Error|Exception|Interrupt|Exit)(: .*)?$",
+                K::Error,
+                Error,
+            ),
+            (r"^[A-Za-z_][\w.]*Warning: ", K::Warning, Warning),
+        ],
+        "tsc" => &[
+            (r"^\S.*\(\d+,\d+\): error TS\d+: ", K::Error, Error),
+            (r"^\S.*:\d+:\d+ - error TS\d+: ", K::Error, Error),
+            (r"^Found \d+ errors?\b", K::Summary, Error),
+        ],
+        "eslint" => &[
+            (r"^\s+\d+:\d+\s+error\s", K::Error, Error),
+            (r"^\s+\d+:\d+\s+warning\s", K::Warning, Warning),
+            (r"^✖ \d+ problems?\b", K::Summary, Error),
+        ],
+        "jest" => &[
+            (r"^\s*●\s.*›", K::Failure, Error),
+            (r"^\s*FAIL\s+\S", K::Failure, Error),
+            (r"^\s*(×|✕)\s", K::Failure, Error),
+            (
+                r"^\s*(Tests|Test Suites|Test Files):?\s+\d+.*\bfailed\b",
+                K::TestSummary,
+                Error,
+            ),
+            (
+                r"^\s*(Tests|Test Suites|Test Files):?\s+\d+ passed",
+                K::TestSummary,
+                Info,
+            ),
+            (r"^AssertionError\b", K::Error, Error),
+        ],
+        "node" => &[
+            (r"^(Uncaught )?([A-Z]\w*)?Error(: .*)?$", K::Error, Error),
+            (r"^node:internal/.*:\d+$", K::Error, Error),
+        ],
+        "generic" => {
+            return Some(
+                RegexClassifier::new(
+                    "generic",
+                    rules(&[
+                        (r"(?i)\b(error|fatal)\b", K::Error, Error),
+                        (r"(?i)\bwarn(ing)?\b", K::Warning, Warning),
+                        (r"\b(FAIL|FAILED|FAILURE)\b", K::Failure, Error),
+                        (r"(?i)\bpanic(ked)?\b", K::Panic, Fatal),
+                    ]),
+                )
+                .as_fallback(),
+            );
+        }
+        _ => return None,
+    };
+    Some(RegexClassifier::new(name, rules(table)))
+}
+
+fn rules(table: &[(&str, SignalKind, Severity)]) -> Vec<PatternRule> {
+    table
+        .iter()
+        .map(|(pattern, kind, severity)| {
+            PatternRule::new(pattern, kind.clone(), *severity).expect("built-in patterns are valid")
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASH: ClassifyContext<'static> = ClassifyContext {
+        tool_name: "Bash",
+        command: Some("make"),
+    };
+
+    fn chain(names: &[&str]) -> ClassifierChain {
+        ClassifierChain::new(
+            names
+                .iter()
+                .map(|n| Box::new(builtin(n).unwrap()) as Box<dyn SignalClassifier>)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn every_builtin_name_resolves() {
+        for name in BUILTIN_NAMES {
+            assert!(builtin(name).is_some(), "{name}");
+        }
+        assert!(builtin("nope").is_none());
+    }
+
+    #[test]
+    fn fallback_is_skipped_when_a_specific_classifier_recognized_the_output() {
+        let chain = chain(&["cargo", "generic"]);
+        let signals = chain.classify(&BASH, &["warning: unused", "about this error", "fine"]);
+        let got: Vec<_> = signals
+            .iter()
+            .map(|s| (s.line, s.signal.kind.clone()))
+            .collect();
+        assert_eq!(got, vec![(1, SignalKind::Warning)]);
+    }
+
+    #[test]
+    fn fallback_classifies_output_no_specific_classifier_knows() {
+        let chain = chain(&["cargo", "generic"]);
+        let signals = chain.classify(&BASH, &["starting", "Error while syncing", "done"]);
+        let got: Vec<_> = signals
+            .iter()
+            .map(|s| (s.line, s.signal.kind.clone()))
+            .collect();
+        assert_eq!(got, vec![(2, SignalKind::Error)]);
+    }
+
+    #[test]
+    fn one_signal_per_kind_per_line_with_highest_severity() {
+        let low = RegexClassifier::new(
+            "low",
+            vec![PatternRule::new("x", SignalKind::Error, Severity::Warning).unwrap()],
+        );
+        let high = RegexClassifier::new(
+            "high",
+            vec![PatternRule::new("x", SignalKind::Error, Severity::Fatal).unwrap()],
+        );
+        let chain = ClassifierChain::new(vec![Box::new(low), Box::new(high)]);
+        let signals = chain.classify(&BASH, &["x"]);
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].signal.severity, Severity::Fatal);
+    }
+
+    #[test]
+    fn configured_rule_respects_tool_and_command_filters() {
+        let rule = ClassifierRule {
+            name: "my-lint".into(),
+            pattern: r"^LINT\[".into(),
+            tools: vec!["Bash".into()],
+            command: Some("^my-lint".into()),
+            kind: "lint-finding".into(),
+            severity: Severity::Warning,
+            fallback: false,
+        };
+        let classifier = RegexClassifier::from_rule(&rule).unwrap();
+        let chain = ClassifierChain::new(vec![Box::new(classifier)]);
+        let line = ["LINT[W1] style"];
+
+        let matching = ClassifyContext {
+            tool_name: "Bash",
+            command: Some("my-lint src"),
+        };
+        let signals = chain.classify(&matching, &line);
+        assert_eq!(
+            signals[0].signal.kind,
+            SignalKind::Custom("lint-finding".into())
+        );
+
+        let other_command = ClassifyContext {
+            tool_name: "Bash",
+            command: Some("cargo build"),
+        };
+        assert_eq!(chain.classify(&other_command, &line), Vec::new());
+        let other_tool = ClassifyContext {
+            tool_name: "Read",
+            command: None,
+        };
+        assert_eq!(chain.classify(&other_tool, &line), Vec::new());
+    }
+
+    #[test]
+    fn invalid_configured_pattern_is_an_error() {
+        let rule = ClassifierRule {
+            name: "bad".into(),
+            pattern: "(".into(),
+            tools: vec!["*".into()],
+            command: None,
+            kind: "error".into(),
+            severity: Severity::Error,
+            fallback: false,
+        };
+        assert!(RegexClassifier::from_rule(&rule).is_err());
+    }
+}

@@ -1,0 +1,21 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: trimmed.text
+---
+util.c:2:24: warning: unused variable 'unused' [-Wunused-variable]
+… [2 lines hidden: 2-3] …
+util.c:4:11: error: incompatible integer to pointer conversion initializing 'char *' with an expression of type 'int' [-Wint-conversion]
+    4 |     char *name = 42;
+… [7 lines hidden: 6-12] …
+util.c:6:5: error: call to undeclared function 'undefined_call'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+… [2 lines hidden: 14-15] …
+util.c:4:11: warning: unused variable 'name' [-Wunused-variable]
+… [2 lines hidden: 17-18] …
+2 warnings and 3 errors generated.
+
+[ctxgraph] Output trimmed: showing 6 of 19 lines (496 of 1062 bytes). Full output stored as source 7.
+Hidden signals:
+  error: 1 (lines 7-7), first: util.c:5:26: error: incompatible pointer to integer conversion passing 'char[6]' to parameter of type 'int' [-Wint-conversion]
+Summary: 2 warnings and 3 errors generated.
+Retrieve hidden lines:
+  CLI: ctxgraph show 7 --lines A-B

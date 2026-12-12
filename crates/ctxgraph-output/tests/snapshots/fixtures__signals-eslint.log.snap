@@ -1,0 +1,8 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: listing
+---
+  5 warning Warning:   1:5   warning  'counter' is never reassigned. Use 'const' instead  prefer-const
+  6 error Error:   2:7   error    'unused' is assigned a value but never used         no-unused-vars
+  7 error Error:   6:12  error    'undefinedThing' is not defined                     no-undef
+  9 summary Error: ✖ 3 problems (2 errors, 1 warning)

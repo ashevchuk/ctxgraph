@@ -1,0 +1,7 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: listing
+---
+  3 error Error: src/model.ts(7,27): error TS2551: Property 'nam' does not exist on type 'User'. Did you mean 'name'?
+  4 error Error: src/model.ts(10,23): error TS2322: Type 'string' is not assignable to type 'number'.
+  5 error Error: src/model.ts(11,14): error TS2322: Type 'string' is not assignable to type 'number'.

@@ -262,7 +262,10 @@ pub struct ClassifierRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     /// A built-in kind (`error`, `warning`, `failure`, `panic`,
-    /// `test-summary`) or any other name for a custom kind.
+    /// `test-summary`, `summary`) or any other name for a custom kind.
     pub kind: String,
     pub severity: Severity,
+    /// Runs only on outputs in which no other classifier recognized a line.
+    #[serde(default)]
+    pub fallback: bool,
 }

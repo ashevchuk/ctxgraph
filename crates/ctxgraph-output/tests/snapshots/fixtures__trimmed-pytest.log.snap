@@ -1,0 +1,30 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: trimmed.text
+---
+.FF..Fs                                                                  [100%]
+… [2 lines hidden: 2-3] …
+
+    def test_mean_wrong():
+>       assert mean([1, 2, 3, 4]) == 2
+E       assert 2.5 == 2
+E        +  where 2.5 = mean([1, 2, 3, 4])
+
+… [16 lines hidden: 10-25] …
+
+… [8 lines hidden: 27-34] …
+E       assert 3 < 3
+
+test_calc.py:15: AssertionError
+… [line 38 hidden] …
+FAILED test_calc.py::test_mean_wrong - assert 2.5 == 2
+FAILED test_calc.py::test_mean_empty - ZeroDivisionError: division by zero
+FAILED test_calc.py::test_param[3] - assert 3 < 3
+3 failed, 3 passed, 1 skipped in 0.05s
+
+[ctxgraph] Output trimmed: showing 15 of 42 lines (489 of 1394 bytes). Full output stored as source 7.
+Hidden signals:
+  error: 1 (lines 25-25), first: E       ZeroDivisionError: division by zero
+Summary: 3 failed, 3 passed, 1 skipped in 0.05s
+Retrieve hidden lines:
+  CLI: ctxgraph show 7 --lines A-B

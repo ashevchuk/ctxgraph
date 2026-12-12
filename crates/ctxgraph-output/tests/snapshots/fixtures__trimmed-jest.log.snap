@@ -1,0 +1,35 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: trimmed.text
+---
+npm notice run js@1.0.0 npx
+npm notice run 'jest' --ci --rootDir jtest
+FAIL jtest/math.test.js
+  ● divide › thirds
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 0.33
+    Received: 0.3333333333333333
+
+… [10 lines hidden: 11-20] …
+  ● divide › by zero
+
+    division by zero
+… [6 lines hidden: 24-29] …
+      5 | module.exports = { divide };
+
+      at divide (math.js:2:22)
+… [line 33 hidden] …
+
+Test Suites: 1 failed, 1 total
+Tests:       2 failed, 1 passed, 3 total
+Snapshots:   0 total
+Time:        0.442 s
+Ran all test suites.
+
+[ctxgraph] Output trimmed: showing 22 of 39 lines (486 of 986 bytes). Full output stored as source 7.
+Hidden signals: none.
+Summary: Tests:       2 failed, 1 passed, 3 total
+Retrieve hidden lines:
+  CLI: ctxgraph show 7 --lines A-B

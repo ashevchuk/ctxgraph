@@ -1,0 +1,12 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: listing
+---
+  2 warning Warning: warning: unused variable: `count`
+ 10 warning Warning: warning: `demo` (bin "demo" test) generated 1 warning (run `cargo fix --bin "demo" -p demo --tests` to apply 1 suggestion)
+ 16 failure Error: test parser::tests::rejects_garbage ... FAILED
+ 18 failure Error: test parser::tests::sums_three_wrong ... FAILED
+ 24 panic Fatal: thread 'parser::tests::rejects_garbage' (1801506) panicked at src/parser.rs:2:47:
+ 30 panic Fatal: thread 'parser::tests::sums_three_wrong' (1801508) panicked at src/parser.rs:12:29:
+ 40 test-summary Error: test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+ 42 error Error: error: test failed, to rerun pass `--bin demo`

@@ -1,0 +1,30 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: trimmed.text
+---
+… [line 1 hidden] …
+warning: unused variable: `count`
+… [6 lines hidden: 3-8] …
+
+… [6 lines hidden: 10-15] …
+test parser::tests::rejects_garbage ... FAILED
+… [line 17 hidden] …
+test parser::tests::sums_three_wrong ... FAILED
+
+… [4 lines hidden: 20-23] …
+thread 'parser::tests::rejects_garbage' (1801506) panicked at src/parser.rs:2:47:
+… [5 lines hidden: 25-29] …
+thread 'parser::tests::sums_three_wrong' (1801508) panicked at src/parser.rs:12:29:
+assertion `left == right` failed: sum of three
+  left: 6
+… [7 lines hidden: 33-39] …
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--bin demo`
+
+[ctxgraph] Output trimmed: showing 12 of 42 lines (500 of 1519 bytes). Full output stored as source 7.
+Hidden signals:
+  warning: 1 (lines 10-10), first: warning: `demo` (bin "demo" test) generated 1 warning (run `cargo fix --bin "demo" -p demo --tests` to apply 1 suggestion)
+Summary: test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Retrieve hidden lines:
+  CLI: ctxgraph show 7 --lines A-B

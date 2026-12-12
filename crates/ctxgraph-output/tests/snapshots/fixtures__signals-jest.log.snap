@@ -1,0 +1,9 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: listing
+---
+  3 failure Error: FAIL jtest/math.test.js
+  4 failure Error:   ● divide › thirds
+ 21 failure Error:   ● divide › by zero
+ 35 test-summary Error: Test Suites: 1 failed, 1 total
+ 36 test-summary Error: Tests:       2 failed, 1 passed, 3 total

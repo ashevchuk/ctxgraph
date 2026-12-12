@@ -1,0 +1,14 @@
+---
+source: crates/ctxgraph-output/src/manifest.rs
+expression: text
+---
+[ctxgraph] Output trimmed: showing 20 of 300 lines (600 of 9000 bytes). Full output stored as source 42.
+Hidden signals:
+  error: 7 (lines 34-188), first: error[E0308]: mismatched types
+  warning: 2 (lines 12-40), first: warning: unused variable
+Summary: test result: FAILED. 2 passed; 2 failed
+Mentioned code:
+  parse src/parser.rs:17
+Retrieve hidden lines:
+  CLI: ctxgraph show 42 --lines A-B
+  MCP: output_show {"source": "42", "lines": "A-B"}

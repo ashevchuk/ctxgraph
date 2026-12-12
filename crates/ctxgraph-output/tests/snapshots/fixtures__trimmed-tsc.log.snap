@@ -1,0 +1,14 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: trimmed.text
+---
+npm notice run js@1.0.0 npx
+npm notice run 'tsc' -p .
+src/model.ts(7,27): error TS2551: Property 'nam' does not exist on type 'User'. Did you mean 'name'?
+src/model.ts(10,23): error TS2322: Type 'string' is not assignable to type 'number'.
+src/model.ts(11,14): error TS2322: Type 'string' is not assignable to type 'number'.
+
+[ctxgraph] Output trimmed: showing 5 of 5 lines (325 of 325 bytes). Full output stored as source 7.
+Hidden signals: none.
+Retrieve hidden lines:
+  CLI: ctxgraph show 7 --lines A-B

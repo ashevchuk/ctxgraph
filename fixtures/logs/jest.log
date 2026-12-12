@@ -1,0 +1,39 @@
+npm notice run js@1.0.0 npx
+npm notice run 'jest' --ci --rootDir jtest
+FAIL jtest/math.test.js
+  ● divide › thirds
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 0.33
+    Received: 0.3333333333333333
+
+       6 |   });
+       7 |   test("thirds", () => {
+    >  8 |     expect(divide(1, 3)).toBe(0.33);
+         |                          ^
+       9 |   });
+      10 |   test("by zero", () => {
+      11 |     expect(divide(1, 0)).toBe(Infinity);
+
+      at Object.toBe (math.test.js:8:26)
+
+  ● divide › by zero
+
+    division by zero
+
+      1 | function divide(a, b) {
+    > 2 |   if (b === 0) throw new Error("division by zero");
+        |                      ^
+      3 |   return a / b;
+      4 | }
+      5 | module.exports = { divide };
+
+      at divide (math.js:2:22)
+      at Object.divide (math.test.js:11:12)
+
+Test Suites: 1 failed, 1 total
+Tests:       2 failed, 1 passed, 3 total
+Snapshots:   0 total
+Time:        0.442 s
+Ran all test suites.

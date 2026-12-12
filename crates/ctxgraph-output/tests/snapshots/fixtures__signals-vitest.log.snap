@@ -1,0 +1,12 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: listing
+---
+  9 failure Error:      × replaces spaces 7ms
+ 10 failure Error:      × trims 2ms
+ 14 failure Error:  FAIL  str.test.mjs > slug > replaces spaces
+ 15 error Error: AssertionError: expected 'a--b' to be 'a-b' // Object.is equality
+ 30 failure Error:  FAIL  str.test.mjs > slug > trims
+ 31 error Error: AssertionError: expected '-x-' to deeply equal 'x'
+ 47 test-summary Error:  Test Files  1 failed (1)
+ 48 test-summary Error:       Tests  2 failed | 1 passed (3)

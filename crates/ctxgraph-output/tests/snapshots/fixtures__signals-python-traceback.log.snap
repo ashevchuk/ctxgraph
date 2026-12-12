@@ -1,0 +1,6 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: listing
+---
+  1 error Error: Traceback (most recent call last):
+ 10 error Error: FileNotFoundError: [Errno 2] No such file or directory: 'missing.txt'

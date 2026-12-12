@@ -76,6 +76,12 @@ pub trait SignalClassifier: Send + Sync {
     fn name(&self) -> &str;
 
     fn classify(&self, context: &ClassifyContext<'_>, line: &str, signals: &mut Vec<Signal>);
+
+    /// A fallback classifier runs only on outputs in which no other
+    /// classifier recognized any line.
+    fn is_fallback(&self) -> bool {
+        false
+    }
 }
 
 /// Chooses which lines to show within a byte budget.

@@ -1,0 +1,42 @@
+.FF..Fs                                                                  [100%]
+=================================== FAILURES ===================================
+_______________________________ test_mean_wrong ________________________________
+
+    def test_mean_wrong():
+>       assert mean([1, 2, 3, 4]) == 2
+E       assert 2.5 == 2
+E        +  where 2.5 = mean([1, 2, 3, 4])
+
+test_calc.py:8: AssertionError
+_______________________________ test_mean_empty ________________________________
+
+    def test_mean_empty():
+>       assert mean([]) == 0
+               ^^^^^^^^
+
+test_calc.py:11: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+values = []
+
+    def mean(values):
+>       return sum(values) / len(values)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^
+E       ZeroDivisionError: division by zero
+
+calc.py:2: ZeroDivisionError
+________________________________ test_param[3] _________________________________
+
+n = 3
+
+    @pytest.mark.parametrize("n", [1, 2, 3])
+    def test_param(n):
+>       assert n < 3
+E       assert 3 < 3
+
+test_calc.py:15: AssertionError
+=========================== short test summary info ============================
+FAILED test_calc.py::test_mean_wrong - assert 2.5 == 2
+FAILED test_calc.py::test_mean_empty - ZeroDivisionError: division by zero
+FAILED test_calc.py::test_param[3] - assert 3 < 3
+3 failed, 3 passed, 1 skipped in 0.05s

@@ -1,0 +1,5 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: listing
+---
+  6 error Error: TypeError: Cannot read properties of undefined (reading 'toUpperCase')

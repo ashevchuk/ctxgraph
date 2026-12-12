@@ -1,0 +1,4 @@
+# Byte counts in snapshots depend on line endings; keep fixtures and
+# snapshots as LF on every platform.
+fixtures/** text eol=lf
+*.snap text eol=lf

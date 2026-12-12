@@ -1,0 +1,38 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: trimmed.text
+---
+npm notice run js@1.0.0 npx
+npm notice run 'vitest' run --root vtest --reporter=default --no-color
+
+… [line 4 hidden] …
+
+… [3 lines hidden: 6-8] …
+     × replaces spaces 7ms
+     × trims 2ms
+
+… [3 lines hidden: 12-14] …
+AssertionError: expected 'a--b' to be 'a-b' // Object.is equality
+
+Expected: "a-b"
+… [12 lines hidden: 18-29] …
+ FAIL  str.test.mjs > slug > trims
+AssertionError: expected '-x-' to deeply equal 'x'
+
+Expected: "x"
+… [8 lines hidden: 34-41] …
+     15| });
+
+… [3 lines hidden: 44-46] …
+ Test Files  1 failed (1)
+      Tests  2 failed | 1 passed (3)
+   Start at  20:59:35
+   Duration  218ms (transform 44%, import 28%, tests 20%, worker 8%)
+… [line 51 hidden] …
+
+[ctxgraph] Output trimmed: showing 20 of 51 lines (500 of 1305 bytes). Full output stored as source 7.
+Hidden signals:
+  failure: 1 (lines 14-14), first: FAIL  str.test.mjs > slug > replaces spaces
+Summary: Tests  2 failed | 1 passed (3)
+Retrieve hidden lines:
+  CLI: ctxgraph show 7 --lines A-B

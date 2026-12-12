@@ -1,0 +1,22 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: trimmed.text
+---
+… [line 1 hidden] …
+util.c:2:24: warning: unused variable ‘unused’ [-Wunused-variable]
+… [3 lines hidden: 3-5] …
+util.c:4:18: error: initialization of ‘char *’ from ‘int’ makes pointer from integer without a cast [-Wint-conversion]
+    4 |     char *name = 42;
+      |                  ^~
+… [8 lines hidden: 9-16] …
+util.c:6:5: error: implicit declaration of function ‘undefined_call’ [-Wimplicit-function-declaration]
+    6 |     undefined_call();
+      |     ^~~~~~~~~~~~~~
+util.c:4:11: warning: unused variable ‘name’ [-Wunused-variable]
+… [2 lines hidden: 21-22] …
+
+[ctxgraph] Output trimmed: showing 8 of 22 lines (488 of 1127 bytes). Full output stored as source 7.
+Hidden signals:
+  error: 1 (lines 9-9), first: util.c:5:26: error: passing argument 1 of ‘scale’ makes integer from pointer without a cast [-Wint-conversion]
+Retrieve hidden lines:
+  CLI: ctxgraph show 7 --lines A-B

@@ -1,0 +1,21 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: trimmed.text
+---
+npm notice run js@1.0.0 npx
+npm notice run 'eslint' src/lint-me.js
+
+/home/user/work/js/src/lint-me.js
+  1:5   warning  'counter' is never reassigned. Use 'const' instead  prefer-const
+  2:7   error    'unused' is assigned a value but never used         no-unused-vars
+  6:12  error    'undefinedThing' is not defined                     no-undef
+
+✖ 3 problems (2 errors, 1 warning)
+  0 errors and 1 warning potentially fixable with the `--fix` option.
+
+
+[ctxgraph] Output trimmed: showing 11 of 11 lines (455 of 455 bytes). Full output stored as source 7.
+Hidden signals: none.
+Summary: ✖ 3 problems (2 errors, 1 warning)
+Retrieve hidden lines:
+  CLI: ctxgraph show 7 --lines A-B

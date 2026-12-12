@@ -1,0 +1,11 @@
+npm notice run js@1.0.0 npx
+npm notice run 'eslint' src/lint-me.js
+
+/home/user/work/js/src/lint-me.js
+  1:5   warning  'counter' is never reassigned. Use 'const' instead  prefer-const
+  2:7   error    'unused' is assigned a value but never used         no-unused-vars
+  6:12  error    'undefinedThing' is not defined                     no-undef
+
+✖ 3 problems (2 errors, 1 warning)
+  0 errors and 1 warning potentially fixable with the `--fix` option.
+

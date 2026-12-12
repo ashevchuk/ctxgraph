@@ -1,0 +1,28 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: trimmed.text
+---
+   Compiling demo v0.1.0 (/home/user/work/demo)
+error[E0277]: cannot add `&str` to `u32`
+ --> src/parser.rs:4:32
+  |
+4 |     values.iter().sum::<u32>() + "1"
+  |                                ^ no implementation for `u32 + &str`
+  |
+  = help: the trait `Add<&str>` is not implemented for `u32`
+… [18 lines hidden: 9-26] …
+warning: unused variable: `count`
+ --> src/main.rs:4:9
+  |
+… [2 lines hidden: 30-31] …
+  |
+… [line 33 hidden] …
+
+… [line 35 hidden] …
+warning: `demo` (bin "demo") generated 1 warning
+error: could not compile `demo` (bin "demo") due to 1 previous error; 1 warning emitted
+
+[ctxgraph] Output trimmed: showing 15 of 37 lines (496 of 1352 bytes). Full output stored as source 7.
+Hidden signals: none.
+Retrieve hidden lines:
+  CLI: ctxgraph show 7 --lines A-B

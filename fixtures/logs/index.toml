@@ -1,0 +1,68 @@
+# Real tool output recorded on 2026-12-12 (Linux). Absolute paths
+# replaced with /home/user/work. Each entry gives the tool call context the
+# classifiers see.
+
+[[log]]
+file = "cargo-build.log"
+command = "cargo build"
+toolchain = "cargo 1.100.0 (3acc79c0c 2026-11-05) (Arch Linux rust 1:1.100.0-1)"
+
+[[log]]
+file = "cargo-test.log"
+command = "cargo test"
+toolchain = "cargo 1.100.0 (3acc79c0c 2026-11-05) (Arch Linux rust 1:1.100.0-1)"
+
+[[log]]
+file = "gcc.log"
+command = "gcc -Wall -Wextra -c util.c -o util.o"
+toolchain = "gcc (GCC) 16.2.1 20260810"
+
+[[log]]
+file = "clang.log"
+command = "clang -Wall -Wextra -c util.c -o util.o"
+toolchain = "clang version 23.1.5"
+
+[[log]]
+file = "cmake-configure.log"
+command = "cmake -S . -B build"
+toolchain = "cmake version 4.5.1"
+
+[[log]]
+file = "cmake-build.log"
+command = "cmake --build build"
+toolchain = "cmake version 4.5.1, GNU Make 4.4.1"
+
+[[log]]
+file = "pytest.log"
+command = "python3 -m pytest -q"
+toolchain = "pytest 9.2.0, Python 3.14.10"
+
+[[log]]
+file = "python-traceback.log"
+command = "python3 main.py"
+toolchain = "Python 3.14.10"
+
+[[log]]
+file = "node.log"
+command = "node app.js"
+toolchain = "Node.js v26.13.1"
+
+[[log]]
+file = "tsc.log"
+command = "npx tsc -p ."
+toolchain = "TypeScript 7.0.2"
+
+[[log]]
+file = "eslint.log"
+command = "npx eslint src/lint-me.js"
+toolchain = "ESLint v10.17.0"
+
+[[log]]
+file = "jest.log"
+command = "npx jest --ci --rootDir jtest"
+toolchain = "Jest 30.5.2"
+
+[[log]]
+file = "vitest.log"
+command = "npx vitest run --root vtest"
+toolchain = "Vitest 5.1.2 linux-x64 node-v26.13.1"

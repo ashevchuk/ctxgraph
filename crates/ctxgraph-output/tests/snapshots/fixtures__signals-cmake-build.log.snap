@@ -1,0 +1,8 @@
+---
+source: crates/ctxgraph-output/tests/fixtures.rs
+expression: listing
+---
+  6 error Error: /home/user/work/cm/src/main.c:3:52: error: ‘oops’ undeclared (first use in this function)
+ 10 failure Error: make[2]: *** [CMakeFiles/app.dir/build.make:79: CMakeFiles/app.dir/src/main.c.o] Error 1
+ 11 failure Error: make[1]: *** [CMakeFiles/Makefile2:122: CMakeFiles/app.dir/all] Error 2
+ 12 failure Error: make: *** [Makefile:91: all] Error 2
