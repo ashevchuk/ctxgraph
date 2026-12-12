@@ -161,7 +161,7 @@ fn hook(project: Option<PathBuf>, host: &str, event: HookEvent) {
     let announced = (host == CLAUDE_CODE_HOST)
         .then(|| std::env::var_os(CLAUDE_PROJECT_DIR).map(PathBuf::from))
         .flatten();
-    let setup = match catch_unwind(AssertUnwindSafe(|| load(project, announced.clone()))) {
+    let setup = match catch_unwind(AssertUnwindSafe(|| load(project, announced))) {
         Ok(Ok(setup)) => setup,
         Ok(Err(err)) => {
             default_log.record(&format!("{label}: {err:#}"));
@@ -176,8 +176,10 @@ fn hook(project: Option<PathBuf>, host: &str, event: HookEvent) {
     let sink = FileErrorLog::new(setup.error_log_path());
     let deadline = Duration::from_millis(setup.resolved.config.hook.deadline_ms);
     let host = host.to_owned();
+    // The root as `Setup` resolved it (canonical), so stored outputs match
+    // what `purge --this-project` and other commands compute.
     let context = HookContext {
-        project_dir: announced,
+        project_dir: Some(setup.project_root.clone()),
     };
     let output = run_fail_open(&label, deadline, &sink, move || {
         let engine = setup.engine(&host, &Registries::with_builtins())?;

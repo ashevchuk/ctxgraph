@@ -284,3 +284,25 @@ fn doctor_passes_on_a_healthy_setup_and_fails_on_broken_configuration() {
         "{out}"
     );
 }
+
+/// The hook and the CLI must agree on the project root when it is reached
+/// through a symlink (macOS temp dirs, Windows verbatim paths behave alike).
+#[cfg(unix)]
+#[test]
+fn project_root_through_a_symlink_is_the_same_project() {
+    let env = Env::new();
+    let link = env.home.with_file_name("project-link");
+    std::os::unix::fs::symlink(&env.project, &link).unwrap();
+    let out = env
+        .cmd()
+        .env("CLAUDE_PROJECT_DIR", &link)
+        .args(["hook", "claude-code", "post-tool-use"])
+        .write_stdin(large_bash("cargo test"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert!(!out.is_empty());
+    assert!(env.run(&["purge", "--this-project"]).contains("removed 1"));
+}
