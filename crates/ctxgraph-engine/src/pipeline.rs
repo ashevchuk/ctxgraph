@@ -63,6 +63,14 @@ pub struct Engine {
     classifiers: OnceCell<ClassifierChain>,
     store_factory: StoreFactory,
     store: OnceCell<Box<dyn OutputStore>>,
+    session_start: Option<Box<dyn SessionStartAction>>,
+}
+
+/// Runs when an agent session starts and `graph.index_on_session_start` is
+/// set; the CLI uses it to start a background index. It must return
+/// quickly.
+pub trait SessionStartAction: Send + Sync {
+    fn run(&self, event: &HookEvent) -> Result<()>;
 }
 
 impl std::fmt::Debug for Engine {
@@ -151,7 +159,14 @@ impl Engine {
             classifiers: OnceCell::new(),
             store_factory,
             store: OnceCell::new(),
+            session_start: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_session_start(mut self, action: Box<dyn SessionStartAction>) -> Self {
+        self.session_start = Some(action);
+        self
     }
 
     /// Builds the parts that are otherwise built on the first trim, so
@@ -252,6 +267,14 @@ impl Engine {
     }
 
     fn decide(&self, event: &HookEvent) -> Result<Decision> {
+        if event.kind == HookKind::SessionStart {
+            if self.config.graph.index_on_session_start
+                && let Some(start) = &self.session_start
+            {
+                start.run(event)?;
+            }
+            return Ok(Decision::Allow);
+        }
         let mut action = Action::Pass;
         for policy in &self.policies {
             if let Some(chosen) = policy.evaluate(event)? {

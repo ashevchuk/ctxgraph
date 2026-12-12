@@ -2,15 +2,20 @@
 //! factories the same way; configuration picks them by name.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use ctxgraph_core::config::Config;
-use ctxgraph_core::traits::{Chunker, Host, ManifestRenderer, Policy, Selector, SignalClassifier};
+use ctxgraph_core::traits::{
+    Chunker, Extractor, Host, ManifestRenderer, Policy, Selector, SignalClassifier,
+};
 use ctxgraph_core::{Error, Result};
+use ctxgraph_graph::{BUILTIN_LANGUAGES, QueryExtractor, builtin_spec};
 use ctxgraph_host_claude::ClaudeCodeHost;
 use ctxgraph_output::chunker::LineChunker;
 use ctxgraph_output::classify::{BUILTIN_NAMES, builtin};
 use ctxgraph_output::manifest::DefaultManifestRenderer;
 use ctxgraph_output::select::DefaultSelector;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use toml::Table;
 
@@ -97,6 +102,41 @@ pub struct Registries {
     pub selectors: Registry<dyn Selector>,
     pub renderers: Registry<dyn ManifestRenderer>,
     pub policies: Registry<dyn Policy>,
+    pub extractors: Registry<dyn Extractor>,
+}
+
+/// Settings for a built-in extractor, read from `[components.extractor.<language>]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExtractorOptions {
+    /// Tags query to use instead of the built-in one.
+    pub query_file: Option<PathBuf>,
+    /// Tags query appended to the built-in (or replacing) one.
+    pub extra_query_file: Option<PathBuf>,
+}
+
+fn read_query(language: &str, path: &Path) -> Result<String> {
+    std::fs::read_to_string(path).map_err(|err| Error::Config {
+        origin: format!("[components.extractor.{language}]"),
+        message: format!("{}: {err}", path.display()),
+    })
+}
+
+/// The built-in extractor for `language` with its query adjusted by
+/// `options`.
+pub fn build_extractor(language: &str, options: &ExtractorOptions) -> Result<QueryExtractor> {
+    let (spec, mut query) = builtin_spec(language).ok_or_else(|| Error::Config {
+        origin: "graph.languages".to_owned(),
+        message: format!("no built-in extractor for {language:?}"),
+    })?;
+    if let Some(path) = &options.query_file {
+        query = read_query(language, path)?;
+    }
+    if let Some(path) = &options.extra_query_file {
+        query.push('\n');
+        query.push_str(&read_query(language, path)?);
+    }
+    QueryExtractor::new(spec, &query)
 }
 
 impl Registries {
@@ -108,6 +148,7 @@ impl Registries {
             selectors: Registry::new("selector"),
             renderers: Registry::new("renderer"),
             policies: Registry::new("policy"),
+            extractors: Registry::new("extractor"),
         }
     }
 
@@ -169,6 +210,16 @@ impl Registries {
                 )?)))
             }),
         );
+        for language in BUILTIN_LANGUAGES {
+            r.extractors.register(
+                *language,
+                Box::new(move |_, table| {
+                    let extractor_options: ExtractorOptions =
+                        options("extractor", language, table)?;
+                    Ok(Box::new(build_extractor(language, &extractor_options)?))
+                }),
+            );
+        }
         r.policies.register(
             RulePolicy::NAME,
             Box::new(|config, _| Ok(Box::new(RulePolicy::from_config(config)?))),

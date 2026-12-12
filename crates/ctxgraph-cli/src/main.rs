@@ -10,11 +10,38 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ctxgraph_core::event::HookKind;
 use ctxgraph_core::output::{LineRange, PurgeScope, SearchMode, SearchQuery, SourceId};
-use ctxgraph_core::traits::OutputStore;
+use ctxgraph_core::traits::{GraphStore, OutputStore};
 use ctxgraph_engine::setup::{HOME_ENV, env_vars, project_root};
 use ctxgraph_engine::{
-    ErrorSink, FileErrorLog, HookContext, Paths, Registries, Setup, run_fail_open,
+    ErrorSink, FileErrorLog, HookContext, IndexRun, Paths, Registries, SessionStartAction, Setup,
+    run_fail_open,
 };
+
+/// Starts `ctxgraph index` as a detached process unless an indexer is
+/// already running; the hook returns without waiting for it.
+struct SpawnIndexer {
+    project_root: PathBuf,
+    lock_files: ctxgraph_graph::lock::LockFiles,
+}
+
+impl SessionStartAction for SpawnIndexer {
+    fn run(&self, _: &ctxgraph_core::event::HookEvent) -> ctxgraph_core::Result<()> {
+        if self.lock_files.status()?.is_some() {
+            return Ok(());
+        }
+        let exe = std::env::current_exe().map_err(|e| ctxgraph_core::Error::Other(e.into()))?;
+        std::process::Command::new(exe)
+            .arg("--project")
+            .arg(&self.project_root)
+            .arg("index")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| ctxgraph_core::Error::Other(e.into()))
+    }
+}
 
 /// Claude Code tells hooks the project root through this variable.
 const CLAUDE_PROJECT_DIR: &str = "CLAUDE_PROJECT_DIR";
@@ -75,6 +102,9 @@ enum Command {
     },
     /// Show what the project's database holds.
     Stats,
+    /// Index the project's source files into the code graph. Unchanged
+    /// files are skipped; does nothing while another indexer runs.
+    Index,
     /// Delete stored outputs.
     Purge(PurgeArgs),
     /// Inspect configuration.
@@ -227,7 +257,12 @@ fn hook(project: Option<PathBuf>, host: &str, event: HookEvent) {
         project_dir: Some(setup.project_root.clone()),
     };
     let output = run_fail_open(&label, deadline, &sink, move || {
-        let engine = setup.engine(&host, Registries::with_builtins())?;
+        let engine = setup
+            .engine(&host, Registries::with_builtins())?
+            .with_session_start(Box::new(SpawnIndexer {
+                project_root: setup.project_root.clone(),
+                lock_files: setup.lock_files(),
+            }));
         engine.handle(event.into(), &payload, &context)
     });
     if let Some(output) = output {
@@ -300,13 +335,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 }
             }
         }
-        Command::Stats => {
-            let stats = setup.open_store()?.stats()?;
-            println!("database: {}", setup.database_path().display());
-            println!("sources:  {}", stats.sources);
-            println!("chunks:   {}", stats.chunks);
-            println!("bytes:    {}", stats.stored_bytes);
-        }
+        Command::Stats => print_stats(&setup)?,
+        Command::Index => index(&setup)?,
         Command::Purge(args) => {
             let scope = if let Some(source) = args.source {
                 PurgeScope::Source(SourceId(source))
@@ -392,6 +422,49 @@ fn setup(project: Option<PathBuf>, args: &SetupArgs) -> Result<()> {
         settings.display(),
         binary.display()
     );
+    Ok(())
+}
+
+fn print_stats(setup: &Setup) -> Result<()> {
+    let stats = setup.open_store()?.stats()?;
+    let graph = setup.open_graph_store()?.stats()?;
+    println!("database: {}", setup.database_path().display());
+    println!("sources:  {}", stats.sources);
+    println!("chunks:   {}", stats.chunks);
+    println!("bytes:    {}", stats.stored_bytes);
+    println!(
+        "graph:    {} files, {} nodes, {} edges, {} references",
+        graph.files, graph.nodes, graph.edges, graph.references
+    );
+    if let Some(progress) = setup.lock_files().status()? {
+        println!("indexing: {} of {} files", progress.done, progress.total);
+    }
+    Ok(())
+}
+
+fn index(setup: &Setup) -> Result<()> {
+    match setup.index(&Registries::with_builtins())? {
+        IndexRun::Finished(report) => {
+            println!(
+                "Indexed {}: {} files scanned, {} extracted, {} unchanged, {} removed, {} skipped.",
+                setup.project_root.display(),
+                report.scanned,
+                report.extracted,
+                report.unchanged,
+                report.removed,
+                report.skipped
+            );
+            for (path, error) in &report.errors {
+                println!("error: {}: {error}", path.display());
+            }
+        }
+        IndexRun::AlreadyRunning(progress) => println!(
+            "An indexer is already running for {}: {} of {} files.",
+            setup.project_root.display(),
+            progress.done,
+            progress.total
+        ),
+    }
     Ok(())
 }
 

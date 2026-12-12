@@ -3,9 +3,13 @@
 use std::path::{Path, PathBuf};
 
 use ctxgraph_core::config::{ConfigLayer, ConfigSource, ResolvedConfig, resolve};
-use ctxgraph_core::traits::OutputStore;
+use std::time::Duration;
+
+use ctxgraph_core::traits::{Extractor, OutputStore};
 use ctxgraph_core::{Error, Result};
-use ctxgraph_store::{SqliteOutputStore, StoreOptions};
+use ctxgraph_graph::index::{IndexOptions, IndexReport, Indexer, index_project};
+use ctxgraph_graph::lock::{LockFiles, Progress};
+use ctxgraph_store::{SqliteGraphStore, SqliteOutputStore, StoreOptions};
 
 use crate::pipeline::Engine;
 use crate::registry::{Registries, options};
@@ -107,6 +111,14 @@ pub fn env_vars() -> Vec<(String, String)> {
         .collect()
 }
 
+/// Outcome of [`Setup::index`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexRun {
+    Finished(IndexReport),
+    /// Another indexer holds the lock; its progress.
+    AlreadyRunning(Progress),
+}
+
 /// A configuration file that was looked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigFile {
@@ -188,16 +200,66 @@ impl Setup {
             .unwrap_or_else(|| self.paths.default_error_log())
     }
 
-    pub fn open_store(&self) -> Result<SqliteOutputStore> {
-        let config = &self.resolved.config;
+    fn store_options(&self) -> Result<StoreOptions> {
         let empty = toml::Table::new();
-        let table = config
+        let table = self
+            .resolved
+            .config
             .components
             .get("store")
             .and_then(|by_name| by_name.get("sqlite"))
             .unwrap_or(&empty);
-        let store_options: StoreOptions = options("store", "sqlite", table)?;
-        SqliteOutputStore::open(&self.database_path(), &store_options)
+        options("store", "sqlite", table)
+    }
+
+    pub fn open_store(&self) -> Result<SqliteOutputStore> {
+        SqliteOutputStore::open(&self.database_path(), &self.store_options()?)
+    }
+
+    pub fn open_graph_store(&self) -> Result<SqliteGraphStore> {
+        SqliteGraphStore::open(&self.database_path(), &self.store_options()?)
+    }
+
+    /// The index lock and edit queue of this project's database.
+    pub fn lock_files(&self) -> LockFiles {
+        LockFiles::beside(
+            &self.database_path(),
+            Duration::from_secs(self.resolved.config.graph.stale_lock_secs),
+        )
+    }
+
+    /// Extractors for `graph.languages`, in that order.
+    pub fn extractors(&self, registries: &Registries) -> Result<Vec<Box<dyn Extractor>>> {
+        let config = &self.resolved.config;
+        config
+            .graph
+            .languages
+            .iter()
+            .map(|language| registries.extractors.build(language, config))
+            .collect()
+    }
+
+    /// Indexes the project unless another indexer is running.
+    pub fn index(&self, registries: &Registries) -> Result<IndexRun> {
+        let files = self.lock_files();
+        if let Some(progress) = files.status()? {
+            return Ok(IndexRun::AlreadyRunning(progress));
+        }
+        let store = self.open_graph_store()?;
+        let indexer = Indexer::new(
+            &self.project_root,
+            &store,
+            self.extractors(registries)?,
+            IndexOptions {
+                max_file_bytes: self.resolved.config.graph.max_file_bytes,
+            },
+        );
+        Ok(match index_project(&indexer, &files)? {
+            Some(report) => IndexRun::Finished(report),
+            None => {
+                IndexRun::AlreadyRunning(files.status()?.unwrap_or(Progress { done: 0, total: 0 }))
+            }
+        })
     }
 
     /// The pipeline for `host`; the database is opened on the first trim.

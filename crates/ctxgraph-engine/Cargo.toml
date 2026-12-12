@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 blake3.workspace = true
 ctxgraph-core.workspace = true
+ctxgraph-graph.workspace = true
 ctxgraph-host-claude.workspace = true
 ctxgraph-output.workspace = true
 ctxgraph-store.workspace = true

@@ -129,6 +129,7 @@ Options for one implementation, passed to it unchanged.
 | `components.selector.default` | `head_lines` (10), `tail_lines` (10), `context_before` (0), `context_after` (2), `min_query_word_chars` (4), `fill_gap_lines` (1) |
 | `components.renderer.default` | `max_graph_links` (5), `max_text_chars` (160) |
 | `components.store.sqlite` | `busy_timeout_ms` (1000), `cache_size_kib` (8192), `index_on_write` (false: outputs are indexed for search by the next search) |
+| `components.extractor.<language>` | `query_file` (tree-sitter tags query used instead of the built-in one), `extra_query_file` (query appended to it). Relative paths resolve against the working directory. A changed query re-extracts that language's files. |
 | `components.host.claude-code` | `text_fields` (tool name to JSON pointers of its output text), `drop_on_replace`, `persisted_path_field`, `persisted_size_field`, `mcp_prefix`; see `docs/claude-code-hooks.md` |
 
 ### `[storage]` and `[log]`
@@ -141,8 +142,8 @@ Options for one implementation, passed to it unchanged.
 
 ### `[graph]`
 
-The code graph is being built in phase 3; these keys are accepted and
-validated, and take effect as the indexer lands.
+`ctxgraph index` builds the code graph; agent sessions start it in the
+background.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -163,7 +164,8 @@ validated, and take effect as the indexer lands.
 | `ctxgraph hook <host> <event>` | Answers a hook call; the payload is read from stdin. Hosts: `claude-code`. Events: `post-tool-use`, `pre-tool-use`, `session-start`. Always exits 0; failures go to the error log and the tool output passes unchanged. |
 | `ctxgraph search <text> [--source ID] [--session ID] [--mode auto\|words\|substring] [--limit N]` | Searches stored outputs. Prints `source:line  snippet`. |
 | `ctxgraph show <source> [--lines A-B] [--raw]` | Prints lines of a stored output, numbered unless `--raw`. |
-| `ctxgraph stats` | Database path and how many outputs, chunks and bytes it holds. |
+| `ctxgraph stats` | Database path; how many outputs, chunks and bytes it holds; graph files, nodes, edges and references; indexing progress while an indexer runs. |
+| `ctxgraph index` | Indexes the project's source files into the code graph. Files whose content and extractor are unchanged are skipped; files that disappeared leave the graph. Reports and does nothing while another indexer runs. Agent sessions start it in the background (`graph.index_on_session_start`). |
 | `ctxgraph purge --source ID \| --session ID \| --this-project \| --all` | Deletes stored outputs. |
 | `ctxgraph config show` | Effective configuration with the source of each value. |
 | `ctxgraph doctor` | Checks configuration, database and pipeline; exits 1 on a failure. |

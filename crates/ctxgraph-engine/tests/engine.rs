@@ -520,3 +520,116 @@ fn unknown_classifier_is_reported_at_assembly() {
     .to_string();
     assert!(err.contains("unknown classifier \"nope\""), "{err}");
 }
+
+struct CountingStart(Arc<Mutex<u32>>);
+
+impl ctxgraph_engine::SessionStartAction for CountingStart {
+    fn run(&self, event: &HookEvent) -> Result<()> {
+        assert_eq!(event.kind, HookKind::SessionStart);
+        *self.0.lock().unwrap() += 1;
+        Ok(())
+    }
+}
+
+fn session_start_payload() -> Vec<u8> {
+    json!({"session_id": "s-1", "cwd": "/work", "hook_event_name": "SessionStart", "source": "startup"})
+        .to_string()
+        .into_bytes()
+}
+
+#[test]
+fn session_start_runs_the_action_only_when_enabled() {
+    for (enabled, expected) in [(true, 1), (false, 0)] {
+        let setup = Setup::new();
+        let mut config = Config::default();
+        config.graph.index_on_session_start = enabled;
+        let runs = Arc::new(Mutex::new(0));
+        let engine = Engine::assemble(
+            &config,
+            Registries::with_builtins(),
+            "claude-code",
+            setup.store(),
+        )
+        .unwrap()
+        .with_session_start(Box::new(CountingStart(runs.clone())));
+        let out = engine
+            .handle(
+                HookKind::SessionStart,
+                &session_start_payload(),
+                &HookContext::default(),
+            )
+            .unwrap();
+        assert_eq!(out, None);
+        assert_eq!(*runs.lock().unwrap(), expected, "enabled = {enabled}");
+    }
+}
+
+fn extract_rust(config: &Config, source: &str) -> Result<Vec<(String, String)>> {
+    let extractor = Registries::with_builtins()
+        .extractors
+        .build("rust", config)?;
+    let graph = extractor.extract(Path::new("src/a.rs"), source.as_bytes())?;
+    Ok(graph
+        .nodes
+        .into_iter()
+        .skip(1)
+        .map(|n| (n.kind.to_string(), n.qualified_name))
+        .collect())
+}
+
+fn with_extractor_option(key: &str, path: &Path) -> Config {
+    let mut config = Config::default();
+    let mut table = toml::Table::new();
+    table.insert(
+        key.into(),
+        toml::Value::String(path.to_string_lossy().into_owned()),
+    );
+    config
+        .components
+        .entry("extractor".into())
+        .or_default()
+        .insert("rust".into(), table);
+    config
+}
+
+#[test]
+fn extractor_queries_can_be_extended_or_replaced_from_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "struct S;\nfn f() { let x = 1; }\n";
+    assert_eq!(
+        extract_rust(&Config::default(), source).unwrap(),
+        vec![("type".into(), "S".into()), ("function".into(), "f".into())]
+    );
+
+    let extra = dir.path().join("extra.scm");
+    std::fs::write(
+        &extra,
+        "(let_declaration pattern: (identifier) @name) @definition.variable\n",
+    )
+    .unwrap();
+    let extended =
+        extract_rust(&with_extractor_option("extra_query_file", &extra), source).unwrap();
+    assert!(
+        extended.contains(&("variable".into(), "f::x".into())),
+        "{extended:?}"
+    );
+
+    let only = dir.path().join("only.scm");
+    std::fs::write(
+        &only,
+        "(function_item name: (identifier) @name) @definition.function\n",
+    )
+    .unwrap();
+    assert_eq!(
+        extract_rust(&with_extractor_option("query_file", &only), source).unwrap(),
+        vec![("function".into(), "f".into())]
+    );
+
+    let err = extract_rust(
+        &with_extractor_option("query_file", &dir.path().join("missing.scm")),
+        source,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("[components.extractor.rust]"), "{err}");
+}

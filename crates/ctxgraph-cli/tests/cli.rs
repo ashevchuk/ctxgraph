@@ -400,3 +400,130 @@ fn every_config_key_and_command_is_documented() {
     );
     assert_eq!(missing, Vec::<String>::new());
 }
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// An environment whose project holds a copy of `fixtures/projects`.
+fn code_env() -> Env {
+    let env = Env::new();
+    copy_tree(&repo_file("fixtures/projects"), &env.project);
+    env
+}
+
+fn graph_line(env: &Env) -> String {
+    env.run(&["stats"])
+        .lines()
+        .find(|l| l.starts_with("graph:"))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[test]
+fn index_extracts_then_skips_unchanged_files() {
+    let env = code_env();
+    let first = env.run(&["index"]);
+    assert!(
+        first.contains("12 files scanned, 12 extracted, 0 unchanged"),
+        "{first}"
+    );
+    let second = env.run(&["index"]);
+    assert!(
+        second.contains("12 files scanned, 0 extracted, 12 unchanged"),
+        "{second}"
+    );
+    assert!(
+        graph_line(&env).starts_with("graph:    12 files,"),
+        "{}",
+        graph_line(&env)
+    );
+}
+
+#[test]
+fn index_reports_an_indexer_that_is_already_running() {
+    let env = code_env();
+    let stats = env.run(&["stats"]);
+    let database = stats
+        .lines()
+        .find_map(|l| l.strip_prefix("database: "))
+        .unwrap()
+        .to_owned();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    std::fs::write(
+        Path::new(&database).with_extension("index-lock"),
+        format!("{now} 3 10\n"),
+    )
+    .unwrap();
+    let out = env.run(&["index"]);
+    assert!(
+        out.contains("already running") && out.contains("3 of 10 files"),
+        "{out}"
+    );
+    assert!(env.run(&["stats"]).contains("indexing: 3 of 10 files"));
+}
+
+fn session_start(env: &Env, extra_env: &[(&str, &str)]) {
+    let payload = serde_json::json!({
+        "session_id": "s-1",
+        "cwd": env.project,
+        "hook_event_name": "SessionStart",
+        "source": "startup"
+    });
+    let mut cmd = env.cmd();
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    let out = cmd
+        .args(["hook", "claude-code", "session-start"])
+        .write_stdin(payload.to_string())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(out, Vec::<u8>::new());
+}
+
+#[test]
+fn session_start_indexes_in_the_background() {
+    let env = code_env();
+    session_start(&env, &[]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let line = graph_line(&env);
+        if line.starts_with("graph:    12 files,") && !env.run(&["stats"]).contains("indexing:") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background index did not finish: {line}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(env.error_log(), Vec::<String>::new());
+}
+
+#[test]
+fn session_start_does_not_index_when_disabled() {
+    let env = code_env();
+    session_start(&env, &[("CTXGRAPH_GRAPH__INDEX_ON_SESSION_START", "false")]);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(
+        graph_line(&env).starts_with("graph:    0 files,"),
+        "{}",
+        graph_line(&env)
+    );
+}

@@ -8,6 +8,6 @@ pub mod rules;
 pub mod setup;
 
 pub use failopen::{ErrorSink, FileErrorLog, run_fail_open};
-pub use pipeline::{Engine, HookContext, StoreFactory};
+pub use pipeline::{Engine, HookContext, SessionStartAction, StoreFactory};
 pub use registry::{Registries, Registry};
-pub use setup::{Paths, Setup};
+pub use setup::{IndexRun, Paths, Setup};
