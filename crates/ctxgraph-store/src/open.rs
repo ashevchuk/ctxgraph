@@ -43,9 +43,7 @@ pub fn open_database(path: &Path, options: &StoreOptions) -> ctxgraph_core::Resu
     let mut conn = Connection::open(path).map_err(storage_error)?;
     conn.busy_timeout(Duration::from_millis(options.busy_timeout_ms))
         .map_err(storage_error)?;
-    let mode: String = conn
-        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
-        .map_err(storage_error)?;
+    let mode = enable_wal(&conn, Duration::from_millis(options.busy_timeout_ms))?;
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(storage_error(format!(
             "cannot enable WAL, journal mode is {mode}"
@@ -58,6 +56,39 @@ pub fn open_database(path: &Path, options: &StoreOptions) -> ctxgraph_core::Resu
     .map_err(storage_error)?;
     migrate(&mut conn)?;
     Ok(conn)
+}
+
+/// Pause between attempts to switch a busy new database to WAL.
+const WAL_RETRY_PAUSE: Duration = Duration::from_millis(5);
+
+/// Switches to WAL unless the file already is in WAL mode (the mode is
+/// stored in the file). Switching needs exclusive access and SQLite does not
+/// wait for it with the busy handler, so processes opening a new database
+/// together retry here within the busy timeout.
+fn enable_wal(conn: &Connection, timeout: Duration) -> ctxgraph_core::Result<String> {
+    let started = std::time::Instant::now();
+    loop {
+        let current: rusqlite::Result<String> =
+            conn.query_row("PRAGMA journal_mode", [], |row| row.get(0));
+        let attempt = match current {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => Ok(mode),
+            Ok(_) => conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0)),
+            Err(err) => Err(err),
+        };
+        match attempt {
+            Err(err) if is_busy(&err) && started.elapsed() < timeout => {
+                std::thread::sleep(WAL_RETRY_PAUSE);
+            }
+            other => return other.map_err(storage_error),
+        }
+    }
+}
+
+fn is_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
 }
 
 /// Creates missing directories as owner-only. Existing directories keep

@@ -1,7 +1,7 @@
 //! Schema migrations. Each entry moves the schema one version up; the
 //! version is kept in `PRAGMA user_version`.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::storage_error;
 
@@ -137,24 +137,31 @@ CREATE INDEX refs_file ON refs(file_id);
 /// Schema version this build writes.
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
 
+/// Applies the migrations this database lacks. Several processes may open
+/// a new database at once, so each step reads the version inside a write
+/// transaction (`BEGIN IMMEDIATE`) and applies only what is still missing.
 pub fn migrate(conn: &mut Connection) -> ctxgraph_core::Result<()> {
-    let current: usize = conn
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(storage_error)?;
-    if current > SCHEMA_VERSION {
-        return Err(storage_error(format!(
-            "database schema version {current} is newer than this build supports \
-             ({SCHEMA_VERSION}); upgrade ctxgraph"
-        )));
-    }
-    for (index, sql) in MIGRATIONS.iter().enumerate().skip(current) {
-        let tx = conn.transaction().map_err(storage_error)?;
+    loop {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        let current: usize = tx
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(storage_error)?;
+        if current > SCHEMA_VERSION {
+            return Err(storage_error(format!(
+                "database schema version {current} is newer than this build supports \
+                 ({SCHEMA_VERSION}); upgrade ctxgraph"
+            )));
+        }
+        let Some(sql) = MIGRATIONS.get(current) else {
+            return tx.commit().map_err(storage_error);
+        };
         tx.execute_batch(sql).map_err(storage_error)?;
-        tx.pragma_update(None, "user_version", index + 1)
+        tx.pragma_update(None, "user_version", current + 1)
             .map_err(storage_error)?;
         tx.commit().map_err(storage_error)?;
     }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -467,3 +467,27 @@ fn signals_are_stored_grouped_by_kind_and_severity() {
         ]
     );
 }
+
+/// Hooks for parallel tool calls can open a new database at the same time;
+/// each must see the schema migrated exactly once.
+#[test]
+fn concurrent_first_opens_migrate_once() {
+    for _ in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db/output.sqlite");
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        SqliteOutputStore::open(&path, &StoreOptions::default()).map(|_| ())
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap().unwrap();
+            }
+        });
+    }
+}
