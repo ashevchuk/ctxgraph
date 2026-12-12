@@ -30,6 +30,7 @@ lang-rust = ["dep:tree-sitter-rust"]
 
 [dev-dependencies]
 insta.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

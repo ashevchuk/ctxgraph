@@ -15,6 +15,8 @@ const DEFAULT_SELECTION_BUDGET_BYTES: usize = 6 * 1024;
 const DEFAULT_MANIFEST_BUDGET_BYTES: usize = 2 * 1024;
 const DEFAULT_CHUNK_LINES: usize = 40;
 const DEFAULT_PARALLEL_MIN_LINES: usize = 4096;
+const DEFAULT_MAX_INDEXED_FILE_BYTES: u64 = 1024 * 1024;
+const DEFAULT_STALE_LOCK_SECS: u64 = 120;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -254,15 +256,33 @@ impl Default for LogConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GraphConfig {
+    /// Extractors by name; files of other languages are not indexed.
     pub languages: Vec<String>,
+    /// Larger files (generated or minified code) are not indexed.
+    pub max_file_bytes: u64,
+    /// Start a background index when an agent session starts.
+    pub index_on_session_start: bool,
+    /// An index lock not updated for this long belongs to a crashed indexer.
+    pub stale_lock_secs: u64,
 }
 
 impl Default for GraphConfig {
     fn default() -> Self {
         Self {
-            languages: ["c", "cpp", "python", "typescript", "javascript", "rust"]
-                .map(str::to_owned)
-                .to_vec(),
+            languages: [
+                "c",
+                "cpp",
+                "python",
+                "typescript",
+                "tsx",
+                "javascript",
+                "rust",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            max_file_bytes: DEFAULT_MAX_INDEXED_FILE_BYTES,
+            index_on_session_start: true,
+            stale_lock_secs: DEFAULT_STALE_LOCK_SECS,
         }
     }
 }

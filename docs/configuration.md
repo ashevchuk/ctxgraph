@@ -139,11 +139,22 @@ Options for one implementation, passed to it unchanged.
 | `log.level` | `"warn"` | Log level. |
 | `log.path` | unset | Error log file instead of the default. |
 
+### `[graph]`
+
+The code graph is being built in phase 3; these keys are accepted and
+validated, and take effect as the indexer lands.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `graph.languages` | `c`, `cpp`, `python`, `typescript`, `tsx`, `javascript`, `rust` | Extractors by name; files of other languages are not indexed. |
+| `graph.max_file_bytes` | `1048576` | Larger files (generated or minified code) are not indexed. |
+| `graph.index_on_session_start` | `true` | Start a background index when an agent session starts. |
+| `graph.stale_lock_secs` | `120` | An index lock not updated for this long belongs to a crashed indexer and is taken over. |
+
 ### Reserved for later phases
 
-`graph.languages` (code graph, phase 3) and `[[plugins]]` with `name`,
-`path`, `capabilities`, `enabled` and `options` (plugins, phases 4 and 5)
-are accepted and validated but not used yet.
+`[[plugins]]` with `name`, `path`, `capabilities`, `enabled` and `options`
+(plugins, phases 4 and 5) is accepted and validated but not used yet.
 
 ## Commands
 

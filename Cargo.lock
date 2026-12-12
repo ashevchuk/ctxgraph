@@ -457,6 +457,7 @@ dependencies = [
  "blake3",
  "ctxgraph-core",
  "insta",
+ "tempfile",
  "tree-sitter",
  "tree-sitter-c",
  "tree-sitter-cpp",

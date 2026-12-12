@@ -219,6 +219,13 @@ interchangeable.
   return what is indexed so far and state explicitly that indexing is in
   progress with its progress count, so partial results are never presented
   as complete.
+  The lock file is created atomically and holds the indexer's progress,
+  rewritten as it goes; a lock not rewritten for `graph.stale_lock_secs` is
+  taken to belong to a crashed indexer and is taken over. To lose no queued
+  path, the indexer looks at the queue again after releasing the lock, and
+  an edit hook that queued a path looks at the lock again after queueing.
+  A file is re-extracted only when its content hash or its extractor's
+  version changed.
 - MCP server (`ctxgraph mcp`) and CLI expose retrieval and graph queries.
 
 Every hook path is wrapped so that any error yields `Allow` and one line in
