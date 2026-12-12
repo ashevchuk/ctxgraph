@@ -1,1 +1,11 @@
-//! Composition root: registries, configuration loading and wiring.
+//! Composition root: registries, policy evaluation and the hook pipeline.
+
+pub mod failopen;
+pub mod glob;
+pub mod pipeline;
+pub mod registry;
+pub mod rules;
+
+pub use failopen::{ErrorSink, FileErrorLog, run_fail_open};
+pub use pipeline::{Engine, HookContext};
+pub use registry::{Registries, Registry};

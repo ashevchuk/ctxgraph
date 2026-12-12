@@ -263,6 +263,13 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   settings without a change to the core schema, and implementations of
   different kinds may share a name. A plugin entry carries its own
   `options` table the same way.
+- Hook behavior: the ordered list of policies to ask (`hook.policies`, the
+  built-in `rules` policy evaluates `[[policy]]`), and the commands and tool
+  names exempt from trimming (`hook.exempt_commands` regexes,
+  `hook.exempt_tools` globs) so ctxgraph's own retrieval output is never
+  trimmed (A7).
+- Retrieval hints: `[[output.retrieval]]` label and call templates with a
+  `{source}` placeholder, rendered into every manifest.
 - Declarative classifiers: `[[classifier]]` entries (name, regular
   expression, optional tool and command filters, signal kind, severity)
   become `SignalClassifier`s under their name and are ordered in

@@ -8,5 +8,5 @@ mod model;
 pub use layers::{ConfigLayer, ConfigSource, ENV_PREFIX, ResolvedConfig, resolve};
 pub use model::{
     ActionSpec, ClassifierRule, Config, GraphConfig, HookConfig, LogConfig, OutputConfig,
-    PluginSpec, PolicyRule, StorageConfig,
+    PluginSpec, PolicyRule, RetrievalTemplate, StorageConfig,
 };

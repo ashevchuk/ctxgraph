@@ -38,7 +38,8 @@ impl Default for DefaultSelectorOptions {
     }
 }
 
-/// Picks lines by priority until the byte budget is spent:
+/// Shows everything when the whole output fits the budget. Otherwise picks
+/// lines by priority until the byte budget is spent:
 /// 1. the first and last line of every signal kind, most severe kinds
 ///    first, so each kind is represented whatever the budget; then their
 ///    context;
@@ -65,8 +66,17 @@ impl Selector for DefaultSelector {
     }
 
     fn select(&self, input: &SelectionInput<'_>) -> Selection {
-        let mut picker = Picker::new(input.lines, input.budget_bytes);
         let total = input.lines.len();
+        let total_bytes: usize = input.lines.iter().map(|l| l.len() + 1).sum();
+        if total > 0 && total_bytes <= input.budget_bytes {
+            return Selection {
+                shown: vec![LineRange {
+                    first: 1,
+                    last: total as u64,
+                }],
+            };
+        }
+        let mut picker = Picker::new(input.lines, input.budget_bytes);
         let o = &self.options;
 
         let representatives = first_and_last_per_kind(input.signals);
@@ -246,13 +256,21 @@ mod tests {
     fn everything_fits_when_the_budget_is_large() {
         let owned = numbered(30);
         let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        // No signals, no query: only the fit check can show the middle.
         let selection = DefaultSelector::default().select(&SelectionInput {
             lines: &lines,
             signals: &[],
-            budget_bytes: 10_000,
-            query: Some("line"),
+            budget_bytes: 30 * 9,
+            query: None,
         });
         assert_eq!(selection.shown, vec![LineRange { first: 1, last: 30 }]);
+        let one_short = DefaultSelector::default().select(&SelectionInput {
+            lines: &lines,
+            signals: &[],
+            budget_bytes: 30 * 9 - 1,
+            query: None,
+        });
+        assert_ne!(one_short.shown, vec![LineRange { first: 1, last: 30 }]);
     }
 
     #[test]
@@ -294,10 +312,12 @@ mod tests {
             min_query_word_chars: 4,
             fill_gap_lines: 0,
         };
+        // Below the output's 543 bytes, so lines are picked, but enough for
+        // every pick.
         let selection = DefaultSelector::new(options).select(&SelectionInput {
             lines: &lines,
             signals: &signals,
-            budget_bytes: 10_000,
+            budget_bytes: 100,
             query: Some("find the needle"),
         });
         assert_eq!(shown_lines(&selection), vec![1, 2, 19, 20, 21, 30, 59, 60]);
@@ -349,7 +369,8 @@ mod tests {
                 signal(5, SignalKind::Error, Severity::Error),
                 signal(9, SignalKind::Error, Severity::Error),
             ],
-            budget_bytes: 10_000,
+            // Below the output's 180 bytes, enough for every pick.
+            budget_bytes: 100,
             query: None,
         });
         // Line 4 (one-line gap) is filled; lines 6-8 stay hidden.

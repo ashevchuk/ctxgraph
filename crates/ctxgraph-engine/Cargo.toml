@@ -7,5 +7,18 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+ctxgraph-core.workspace = true
+ctxgraph-host-claude.workspace = true
+ctxgraph-output.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+ctxgraph-store.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true

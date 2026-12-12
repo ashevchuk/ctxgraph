@@ -65,12 +65,24 @@ impl Default for Config {
 pub struct HookConfig {
     /// After this long the hook gives up and lets the host proceed unchanged.
     pub deadline_ms: u64,
+    /// Policies by name, asked in order; the first with an opinion decides.
+    pub policies: Vec<String>,
+    /// Regular expressions for shell commands whose output is never trimmed.
+    pub exempt_commands: Vec<String>,
+    /// Tool name globs whose output is never trimmed.
+    pub exempt_tools: Vec<String>,
 }
 
 impl Default for HookConfig {
     fn default() -> Self {
         Self {
             deadline_ms: DEFAULT_HOOK_DEADLINE_MS,
+            policies: vec!["rules".to_owned()],
+            exempt_commands: vec![r"^\s*(\S*/)?ctxgraph(\.exe)?(\s|$)".to_owned()],
+            exempt_tools: vec![
+                "mcp__ctxgraph__*".to_owned(),
+                "mcp__*_ctxgraph__*".to_owned(),
+            ],
         }
     }
 }
@@ -88,6 +100,16 @@ pub struct OutputConfig {
     pub classifiers: Vec<String>,
     pub selector: String,
     pub renderer: String,
+    /// Ways to fetch hidden lines, shown in every manifest.
+    pub retrieval: Vec<RetrievalTemplate>,
+}
+
+/// A retrieval hint; `{source}` in `call` is replaced by the source id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetrievalTemplate {
+    pub label: String,
+    pub call: String,
 }
 
 impl OutputConfig {
@@ -115,6 +137,16 @@ impl Default for OutputConfig {
             .to_vec(),
             selector: "default".to_owned(),
             renderer: "default".to_owned(),
+            retrieval: vec![
+                RetrievalTemplate {
+                    label: "Lines".to_owned(),
+                    call: "ctxgraph show {source} --lines A-B".to_owned(),
+                },
+                RetrievalTemplate {
+                    label: "Search".to_owned(),
+                    call: "ctxgraph search \"<text>\" --source {source}".to_owned(),
+                },
+            ],
         }
     }
 }

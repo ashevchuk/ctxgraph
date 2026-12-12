@@ -1,0 +1,457 @@
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ctxgraph_core::config::{ActionSpec, ClassifierRule, Config, PolicyRule};
+use ctxgraph_core::event::{Action, HookEvent, HookKind};
+use ctxgraph_core::output::{
+    LineRange, NewSource, PurgeScope, SearchHit, SearchQuery, SourceId, SourceMeta, StoreStats,
+};
+use ctxgraph_core::signal::Severity;
+use ctxgraph_core::traits::{OutputStore, Policy};
+use ctxgraph_core::{Error, Result};
+use ctxgraph_engine::{Engine, ErrorSink, HookContext, Registries, run_fail_open};
+use ctxgraph_store::{SqliteOutputStore, StoreOptions};
+use serde_json::{Value, json};
+
+fn big_output() -> String {
+    let mut out = String::new();
+    for i in 1..=400 {
+        match i {
+            50 | 150 | 250 => writeln!(out, "error[E0308]: mismatched types #{i}").unwrap(),
+            120 => out.push_str("warning: unused variable: `x`\n"),
+            300 => out.push_str("LINT[W7] trailing comma\n"),
+            _ => writeln!(out, "   Compiling crate{i} v0.1.0").unwrap(),
+        }
+    }
+    out
+}
+
+fn bash(command: &str, stdout: &str) -> Vec<u8> {
+    json!({
+        "session_id": "s-1",
+        "transcript_path": "/nonexistent/s-1.jsonl",
+        "cwd": "/work",
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": command, "description": "Build the workspace"},
+        "tool_response": {
+            "stdout": stdout, "stderr": "", "interrupted": false,
+            "isImage": false, "noOutputExpected": false
+        },
+        "tool_use_id": "toolu_1"
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn mcp(tool: &str, text: &str) -> Vec<u8> {
+    json!({
+        "session_id": "s-1", "cwd": "/work", "tool_name": tool,
+        "tool_input": {}, "tool_response": [{"type": "text", "text": text}]
+    })
+    .to_string()
+    .into_bytes()
+}
+
+struct Setup {
+    _dir: tempfile::TempDir,
+    db: PathBuf,
+}
+
+impl Setup {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("output.sqlite");
+        Self { _dir: dir, db }
+    }
+
+    fn store(&self) -> Box<dyn OutputStore> {
+        Box::new(SqliteOutputStore::open(&self.db, &StoreOptions::default()).unwrap())
+    }
+
+    fn engine(&self, config: &Config) -> Engine {
+        Engine::assemble(
+            config,
+            &Registries::with_builtins(),
+            "claude-code",
+            self.store(),
+        )
+        .unwrap()
+    }
+
+    fn stored_sources(&self) -> u64 {
+        SqliteOutputStore::open(&self.db, &StoreOptions::default())
+            .unwrap()
+            .stats()
+            .unwrap()
+            .sources
+    }
+}
+
+fn post(engine: &Engine, payload: &[u8]) -> Option<Value> {
+    engine
+        .handle(HookKind::PostToolUse, payload, &HookContext::default())
+        .unwrap()
+        .map(|out| serde_json::from_str(&out).unwrap())
+}
+
+fn rule(tools: &[&str], command: Option<&str>, action: ActionSpec) -> PolicyRule {
+    PolicyRule {
+        name: None,
+        tools: tools.iter().map(|t| (*t).to_owned()).collect(),
+        command: command.map(str::to_owned),
+        paths: Vec::new(),
+        min_output_bytes: None,
+        action,
+    }
+}
+
+#[test]
+fn large_output_is_trimmed_stored_and_replaced_with_a_manifest() {
+    let setup = Setup::new();
+    let engine = setup.engine(&Config::default());
+    let answer = post(&engine, &bash("cargo build", &big_output())).expect("a replacement");
+
+    let stdout = answer["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+        .as_str()
+        .unwrap();
+    assert!(stdout.contains("[ctxgraph] Output trimmed"), "{stdout}");
+    assert!(stdout.contains("ctxgraph show 1 --lines A-B"), "{stdout}");
+    assert!(
+        stdout.contains("error[E0308]: mismatched types #50"),
+        "{stdout}"
+    );
+    assert!(stdout.len() < big_output().len() / 2);
+    assert_eq!(setup.stored_sources(), 1);
+}
+
+#[test]
+fn output_below_the_threshold_passes_untouched_and_is_not_stored() {
+    let setup = Setup::new();
+    let engine = setup.engine(&Config::default());
+    assert_eq!(post(&engine, &bash("ls", "a\nb\n")), None);
+    assert_eq!(setup.stored_sources(), 0);
+}
+
+#[test]
+fn pass_rule_lets_large_output_through() {
+    let setup = Setup::new();
+    let mut config = Config::default();
+    config
+        .policy
+        .insert(0, rule(&["Bash"], Some("^cargo "), ActionSpec::Pass));
+    let engine = setup.engine(&config);
+    assert_eq!(post(&engine, &bash("cargo build", &big_output())), None);
+    // A command the rule does not match falls through to the trim rule.
+    assert!(post(&engine, &bash("make", &big_output())).is_some());
+}
+
+#[test]
+fn deny_redirect_denies_pre_tool_use_only() {
+    let setup = Setup::new();
+    let config = Config {
+        policy: vec![rule(
+            &["Bash"],
+            Some("^find "),
+            ActionSpec::DenyRedirect {
+                message: "use ctxgraph search".into(),
+            },
+        )],
+        ..Config::default()
+    };
+    let engine = setup.engine(&config);
+    let payload = bash("find / -name x", "");
+    let answer: Value = serde_json::from_str(
+        &engine
+            .handle(HookKind::PreToolUse, &payload, &HookContext::default())
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert_eq!(
+        answer["hookSpecificOutput"]["permissionDecisionReason"],
+        "use ctxgraph search"
+    );
+    assert_eq!(post(&engine, &payload), None);
+}
+
+#[test]
+fn outline_action_allows_until_the_graph_exists() {
+    let setup = Setup::new();
+    let config = Config {
+        policy: vec![rule(&["Bash"], None, ActionSpec::Outline)],
+        ..Config::default()
+    };
+    let engine = setup.engine(&config);
+    assert_eq!(post(&engine, &bash("cat big.rs", &big_output())), None);
+}
+
+#[test]
+fn ctxgraph_own_commands_and_tools_are_never_trimmed() {
+    let setup = Setup::new();
+    let engine = setup.engine(&Config::default());
+    for command in [
+        "ctxgraph show 1 --lines 1-400",
+        "  /usr/local/bin/ctxgraph search error",
+    ] {
+        assert_eq!(
+            post(&engine, &bash(command, &big_output())),
+            None,
+            "{command}"
+        );
+    }
+    for tool in [
+        "mcp__ctxgraph__output_show",
+        "mcp__plugin_ctxgraph__output_show",
+    ] {
+        assert_eq!(post(&engine, &mcp(tool, &big_output())), None, "{tool}");
+    }
+    // Mentioning ctxgraph is not enough to be exempt.
+    assert!(
+        post(
+            &engine,
+            &bash("cargo build 2>&1 | grep ctxgraph", &big_output())
+        )
+        .is_some()
+    );
+    assert!(post(&engine, &mcp("mcp__other__fetch", &big_output())).is_some());
+    assert_eq!(setup.stored_sources(), 2);
+}
+
+#[test]
+fn output_that_fits_the_budget_completely_is_allowed() {
+    let setup = Setup::new();
+    let mut config = Config::default();
+    config.output.selection_budget_bytes = 1_000_000;
+    let engine = setup.engine(&config);
+    assert_eq!(post(&engine, &bash("cargo build", &big_output())), None);
+}
+
+#[test]
+fn configured_classifier_signals_reach_the_manifest() {
+    let setup = Setup::new();
+    let mut config = Config::default();
+    config.classifier.push(ClassifierRule {
+        name: "my-lint".into(),
+        pattern: r"^LINT\[".into(),
+        tools: vec!["*".into()],
+        command: None,
+        kind: "lint-finding".into(),
+        severity: Severity::Warning,
+        fallback: false,
+    });
+    config.output.classifiers = vec!["my-lint".into(), "cargo".into()];
+    // No room for any line: every signal must be counted in the manifest.
+    config.output.selection_budget_bytes = 1;
+    let engine = setup.engine(&config);
+    let answer = post(&engine, &bash("cargo build", &big_output())).unwrap();
+    let stdout = answer["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+        .as_str()
+        .unwrap();
+    assert!(
+        stdout.contains("lint-finding: 1 (lines 300-300)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("error: 3 (lines 50-250)"), "{stdout}");
+}
+
+#[derive(Debug)]
+struct AlwaysPass;
+
+impl Policy for AlwaysPass {
+    fn name(&self) -> &'static str {
+        "always-pass"
+    }
+
+    fn evaluate(&self, _: &HookEvent) -> Result<Option<Action>> {
+        Ok(Some(Action::Pass))
+    }
+}
+
+#[test]
+fn registered_policies_run_in_the_configured_order() {
+    let setup = Setup::new();
+    let mut registries = Registries::with_builtins();
+    registries
+        .policies
+        .register("always-pass", Box::new(|_, _| Ok(Box::new(AlwaysPass))));
+    let mut config = Config::default();
+    config.hook.policies = vec!["always-pass".into(), "rules".into()];
+    let engine = Engine::assemble(&config, &registries, "claude-code", setup.store()).unwrap();
+    assert_eq!(post(&engine, &bash("cargo build", &big_output())), None);
+}
+
+#[test]
+fn configuration_mistakes_name_their_place() {
+    let setup = Setup::new();
+    let assemble = |config: &Config| {
+        Engine::assemble(
+            config,
+            &Registries::with_builtins(),
+            "claude-code",
+            setup.store(),
+        )
+        .unwrap_err()
+        .to_string()
+    };
+
+    let mut config = Config::default();
+    config.output.selector = "fancy".into();
+    let err = assemble(&config);
+    assert!(
+        err.contains("unknown selector \"fancy\"") && err.contains("default"),
+        "{err}"
+    );
+
+    let mut config = Config::default();
+    let mut options = toml::Table::new();
+    options.insert("bogus".into(), toml::Value::Integer(1));
+    config
+        .components
+        .entry("selector".into())
+        .or_default()
+        .insert("default".into(), options);
+    let err = assemble(&config);
+    assert!(
+        err.contains("[components.selector.default]") && err.contains("bogus"),
+        "{err}"
+    );
+
+    let config = Config {
+        policy: vec![rule(&["Bash"], Some("("), ActionSpec::Pass)],
+        ..Config::default()
+    };
+    let err = assemble(&config);
+    assert!(err.contains("policy rule #1"), "{err}");
+}
+
+#[test]
+fn component_options_reach_the_implementation() {
+    let setup = Setup::new();
+    let mut config = Config::default();
+    let mut options = toml::Table::new();
+    options.insert("max_text_chars".into(), toml::Value::Integer(5));
+    config
+        .components
+        .entry("renderer".into())
+        .or_default()
+        .insert("default".into(), options);
+    config.output.selection_budget_bytes = 100;
+    let engine = setup.engine(&config);
+    let answer = post(&engine, &bash("cargo build", &big_output())).unwrap();
+    let stdout = answer["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+        .as_str()
+        .unwrap();
+    assert!(stdout.contains("first: error…"), "{stdout}");
+}
+
+#[derive(Default, Clone)]
+struct MemorySink(Arc<Mutex<Vec<String>>>);
+
+impl ErrorSink for MemorySink {
+    fn record(&self, message: &str) {
+        self.0.lock().unwrap().push(message.to_owned());
+    }
+}
+
+impl MemorySink {
+    fn lines(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+enum Fault {
+    Fail,
+    Slow,
+    Panic,
+}
+
+struct FaultyStore(Fault);
+
+impl OutputStore for FaultyStore {
+    fn put(&self, _: &NewSource<'_>) -> Result<SourceId> {
+        match self.0 {
+            Fault::Fail => Err(Error::Storage("disk full".into())),
+            Fault::Slow => {
+                std::thread::sleep(Duration::from_secs(2));
+                Ok(SourceId("1".into()))
+            }
+            Fault::Panic => panic!("store exploded"),
+        }
+    }
+    fn meta(&self, _: &SourceId) -> Result<Option<SourceMeta>> {
+        unreachable!()
+    }
+    fn search(&self, _: &SearchQuery) -> Result<Vec<SearchHit>> {
+        unreachable!()
+    }
+    fn lines(&self, _: &SourceId, _: LineRange) -> Result<Vec<String>> {
+        unreachable!()
+    }
+    fn stats(&self) -> Result<StoreStats> {
+        unreachable!()
+    }
+    fn purge(&self, _: &PurgeScope) -> Result<u64> {
+        unreachable!()
+    }
+}
+
+fn fail_open_with(fault: Fault, deadline: Duration) -> (Option<String>, Vec<String>) {
+    let engine = Engine::assemble(
+        &Config::default(),
+        &Registries::with_builtins(),
+        "claude-code",
+        Box::new(FaultyStore(fault)),
+    )
+    .unwrap();
+    let sink = MemorySink::default();
+    let payload = bash("cargo build", &big_output());
+    let output = run_fail_open("claude-code PostToolUse", deadline, &sink, move || {
+        engine.handle(HookKind::PostToolUse, &payload, &HookContext::default())
+    });
+    (output, sink.lines())
+}
+
+#[test]
+fn store_failure_allows_and_logs_one_line() {
+    let (output, lines) = fail_open_with(Fault::Fail, Duration::from_secs(10));
+    assert_eq!(output, None);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("disk full"), "{lines:?}");
+}
+
+#[test]
+fn missed_deadline_allows_and_logs_one_line() {
+    let (output, lines) = fail_open_with(Fault::Slow, Duration::from_millis(100));
+    assert_eq!(output, None);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("deadline of 100 ms exceeded"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn panic_allows_and_logs_one_line() {
+    let (output, lines) = fail_open_with(Fault::Panic, Duration::from_secs(10));
+    assert_eq!(output, None);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("panic: store exploded"), "{lines:?}");
+}
+
+#[test]
+fn file_error_log_appends_single_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path: &Path = &dir.path().join("logs/errors.log");
+    let log = ctxgraph_engine::FileErrorLog::new(path);
+    log.record("first\nwith newline");
+    log.record("second");
+    let text = std::fs::read_to_string(path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].ends_with("first with newline"));
+    assert!(lines[1].ends_with("second"));
+}

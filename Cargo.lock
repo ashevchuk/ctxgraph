@@ -148,6 +148,17 @@ dependencies = [
 [[package]]
 name = "ctxgraph-engine"
 version = "0.0.0"
+dependencies = [
+ "ctxgraph-core",
+ "ctxgraph-host-claude",
+ "ctxgraph-output",
+ "ctxgraph-store",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
 
 [[package]]
 name = "ctxgraph-graph"
