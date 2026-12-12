@@ -140,7 +140,15 @@ pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
 /// Applies the migrations this database lacks. Several processes may open
 /// a new database at once, so each step reads the version inside a write
 /// transaction (`BEGIN IMMEDIATE`) and applies only what is still missing.
+/// An up-to-date database is recognized without taking the write lock, so
+/// readers do not queue behind a busy writer such as the indexer.
 pub fn migrate(conn: &mut Connection) -> ctxgraph_core::Result<()> {
+    let current: usize = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(storage_error)?;
+    if current == SCHEMA_VERSION {
+        return Ok(());
+    }
     loop {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)

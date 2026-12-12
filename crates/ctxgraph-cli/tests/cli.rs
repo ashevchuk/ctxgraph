@@ -46,7 +46,11 @@ impl Env {
 
     fn cmd(&self) -> assert_cmd::Command {
         let mut cmd = cargo_bin_cmd!("ctxgraph");
-        cmd.env("CTXGRAPH_HOME", &self.home)
+        // These tests check behavior, not speed; a loaded CI runner must not
+        // turn a slow hook into a fail-open pass-through. Deadlines have
+        // their own tests in the engine.
+        cmd.env("CTXGRAPH_HOOK__DEADLINE_MS", "60000")
+            .env("CTXGRAPH_HOME", &self.home)
             .env("CLAUDE_PROJECT_DIR", &self.project)
             .current_dir(&self.project);
         cmd
