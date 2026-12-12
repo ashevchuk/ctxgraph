@@ -1,0 +1,71 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+ctxgraph-core = { path = "crates/ctxgraph-core" }
+ctxgraph-store = { path = "crates/ctxgraph-store" }
+ctxgraph-output = { path = "crates/ctxgraph-output" }
+ctxgraph-graph = { path = "crates/ctxgraph-graph" }
+ctxgraph-plugin-wasm = { path = "crates/ctxgraph-plugin-wasm" }
+ctxgraph-plugin-proc = { path = "crates/ctxgraph-plugin-proc" }
+ctxgraph-host-claude = { path = "crates/ctxgraph-host-claude" }
+ctxgraph-engine = { path = "crates/ctxgraph-engine" }
+
+rusqlite = { version = "0.44", features = ["bundled"] }
+tree-sitter = "0.27"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-python = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-rust = "0.24"
+petgraph = "0.8"
+wasmtime = "51"
+wit-bindgen = "0.64"
+rmcp = "3.13"
+tokio = "1.54"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+clap = { version = "4.6", features = ["derive"] }
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+ignore = "0.4"
+blake3 = "1.8"
+regex = "1.13"
+directories = "6.0"
+
+insta = "1.49"
+proptest = "1.12"
+criterion = "0.8"
+tempfile = "3.27"
+assert_cmd = "2.2"
+
+[workspace.lints.cargo]
+# This table is the catalog of approved dependencies (design section 9) with
+# shared versions; entries are expected to exist before a crate uses them.
+unused_workspace_dependencies = "allow"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+
+[profile.release]
+lto = true
+codegen-units = 1

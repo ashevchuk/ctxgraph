@@ -1,0 +1,15 @@
+[package]
+name = "ctxgraph-cli"
+description = "The ctxgraph command-line tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ctxgraph"
+path = "src/main.rs"
+
+[lints]
+workspace = true

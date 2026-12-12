@@ -1,0 +1,11 @@
+[package]
+name = "ctxgraph-plugin-sdk"
+description = "Guest-side SDK for writing ctxgraph WASM plugins"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
