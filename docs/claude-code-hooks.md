@@ -63,6 +63,15 @@ Text fields that ctxgraph replaces:
 | Edit | none: the output is a short template, pass it through |
 | MCP tool | the whole value (string or content blocks) |
 
+These defaults can be changed without a new build in
+`[components.host.claude-code]`: `text_fields` maps a tool name to JSON
+pointers into `tool_response` (the first receives the replacement, the rest
+are emptied), `drop_on_replace` lists pointers removed from a replacement,
+`persisted_path_field` and `persisted_size_field` locate a persisted output,
+and `mcp_prefix` identifies MCP tools. An MCP result that contains a
+non-text block (an image, a resource) is never replaced, because a text
+replacement would drop it.
+
 ## Persisted output
 
 When Bash output is too large, Claude Code writes it in full to
@@ -106,5 +115,7 @@ sets its own deadline (anti-goal A2).
 
 - Other built-in tools (Write, Glob, WebFetch, Agent, ...): not tested.
 - Whether Read or Grep output is ever persisted like Bash output: not seen.
+- Grep in `files_with_matches` or `count` mode puts its result in
+  `filenames` / counts, not `content`; ctxgraph leaves those outputs alone.
 - Behaviour in interactive sessions and with the `--output-format
   stream-json` transcript: only `claude -p` was tested.

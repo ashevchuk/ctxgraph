@@ -21,6 +21,20 @@ pub trait Host: Send + Sync {
 
     /// Returns the bytes to print, or `None` when the host expects no output.
     fn encode(&self, event: &HookEvent, decision: &Decision) -> Result<Option<String>>;
+
+    /// The complete tool output. Hosts that save large outputs to files
+    /// override this to read them from the locations they trust; the default
+    /// refuses persisted outputs because it cannot check their path.
+    fn read_full_output(&self, event: &HookEvent) -> Result<Option<String>> {
+        match &event.output {
+            None => Ok(None),
+            Some(output) if output.persisted.is_none() => Ok(Some(output.text.clone())),
+            Some(_) => Err(crate::Error::Decode {
+                host: self.name().to_owned(),
+                message: "host cannot read persisted output".to_owned(),
+            }),
+        }
+    }
 }
 
 /// Storage of full tool outputs.
