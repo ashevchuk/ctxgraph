@@ -19,7 +19,7 @@ ctxgraph-plugin-proc = { path = "crates/ctxgraph-plugin-proc" }
 ctxgraph-host-claude = { path = "crates/ctxgraph-host-claude" }
 ctxgraph-engine = { path = "crates/ctxgraph-engine" }
 
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 tree-sitter = "0.27"
 tree-sitter-c = "0.24"
 tree-sitter-cpp = "0.23"

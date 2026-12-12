@@ -51,11 +51,25 @@ pub struct NewSource<'a> {
     pub meta: SourceMeta,
     pub text: &'a str,
     pub chunks: &'a [Chunk],
+    pub signals: &'a [crate::signal::LineSignal],
+}
+
+/// Which full-text index a search uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchMode {
+    /// Word matches first, then substring matches to fill the limit.
+    #[default]
+    Auto,
+    /// Stemmed word matches; every word must occur.
+    Words,
+    /// Substring matches, for paths and identifiers.
+    Substring,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchQuery {
     pub text: String,
+    pub mode: SearchMode,
     pub source: Option<SourceId>,
     pub session_id: Option<String>,
     pub limit: usize,
