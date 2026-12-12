@@ -1,0 +1,433 @@
+# ctxgraph design
+
+Status: approved 2026-12-12.
+
+## 1. Intent
+
+Coding agents degrade in two ways during long sessions:
+
+1. **Context flooding.** Build logs, test runs, large files and command output
+   fill the context window with bytes the agent mostly does not need.
+2. **Lost structure.** The agent does not hold a model of the project (modules,
+   types, call relations) and re-discovers it by reading files, which in turn
+   floods the context.
+
+ctxgraph is a local tool, written in Rust, that addresses both with one store:
+
+- Large tool output is stored in a local index and replaced in the agent's
+  context by a small selection plus a **mandatory manifest** of what was
+  hidden. The agent must never lose information silently: it always learns
+  that output was trimmed, how much, which important signals (errors,
+  warnings, failures) it contained, and how to retrieve the rest.
+- The project is parsed into a structural graph (files, modules, types,
+  functions and their relations) that the agent can query instead of reading
+  whole files.
+- The two halves are linked: file/line and symbol mentions in stored output
+  resolve to graph nodes.
+
+Prior art: `mksglu/context-mode` (output indexing, hook-based replacement,
+FTS5 search) and graphify (knowledge graph with query/path/explain,
+EXTRACTED/INFERRED edge provenance). ctxgraph differs from context-mode by
+never trimming without a manifest and by not providing a command-execution
+tool that bypasses the host's permission rules.
+
+### Project-specific principle: flexibility first
+
+For this project, maximum flexibility and room to grow take priority over
+minimalism. Every major behavior sits behind a trait with built-in
+implementations, is selectable by configuration, and can be extended by
+runtime plugins without rebuilding the binary. Best practices are a
+requirement: layered crates, unit/integration/snapshot/property tests,
+benchmarks, CI, lints.
+
+## 2. Goals, non-goals, anti-goals
+
+### Goals
+
+- G1. Trim large tool output (Bash, Read, Grep, MCP tool results) in the
+  host's post-tool hook, store the full output, return selection + manifest.
+- G2. Full-text search and line-range retrieval over stored output.
+- G3. Structural graph for C, C++, Python, TypeScript, JavaScript and Rust,
+  built deterministically with tree-sitter, updated incrementally when the
+  agent edits files.
+- G4. Graph queries: node lookup, neighbors, shortest path, file outline,
+  project overview.
+- G5. Link stored output to graph nodes (`path:line` and symbol mentions).
+- G6. Configurable output policies, including a context-mode-like
+  deny-and-redirect mode.
+- G7. Runtime plugins: in-process WASM components (first) and out-of-process
+  plugins over JSON-RPC (second), behind one plugin abstraction.
+- G8. Host abstraction; Claude Code is the first implemented host.
+- G9. Access through both MCP tools and a CLI.
+- G10. Tests, benchmarks with stated performance budgets, CI.
+
+### Non-goals for the first release (planned later, see phases)
+
+- LLM-based extraction or INFERRED edges in the core. They arrive as a process
+  plugin (a graphify adapter is the intended first one).
+- Hosts other than Claude Code (Codex, Gemini CLI and others come later as
+  `Host` implementations).
+- Languages beyond the six above (Java, Perl, shell come in a later wave).
+- Community detection and compaction/resume journal (later phase).
+- Visual graph output (HTML/SVG).
+- Fetching URLs.
+
+### Anti-goals: failures even if everything technically works
+
+- A1. **Silent loss.** Any trimmed output delivered without a manifest, or a
+  manifest that omits error-class signals present in the hidden part.
+- A2. **Blocking the agent.** A hook error, timeout or corrupt database must
+  result in the host's "allow unchanged" answer, never a stuck or failed tool
+  call. Errors go to a log file.
+- A3. **Noticeable latency.** The hook runs on every tool call; it must stay
+  within the budgets in section 8.
+- A4. **Permission bypass.** No tool that executes arbitrary code on the
+  agent's behalf. By default the agent runs commands with the host's own
+  tools under the host's permission rules and ctxgraph only processes
+  results. The only exception is the permission-checked runner (section
+  5.9), which exists solely as the fallback for tools whose output the host
+  cannot replace, and which never runs a command the host's rules would not
+  allow without asking.
+- A5. **Unrequested network access or telemetry.** No network calls at all in
+  the core.
+- A6. **Unsandboxed third-party WASM.** A WASM plugin gets no filesystem,
+  network, clock or environment access unless the configuration grants it.
+- A7. **Self-trimming.** ctxgraph's own retrieval output (CLI or MCP) is never
+  trimmed again by its own hook.
+
+## 3. Decisions made by the user
+
+- D1. One tool covering both context flooding and lost structure.
+- D2. Language: Rust.
+- D3. Flexibility over simplicity for this project (section 1).
+- D4. Architecture: Cargo workspace with a trait-based core (A), plus runtime
+  plugins of both kinds: WASM components (W) and external processes (P).
+  WASM is implemented first; process plugins and the daemon follow.
+- D5. First-wave languages: C/C++, Python, TypeScript/JavaScript, Rust.
+- D6. Repository: github.com/ashevchuk/ctxgraph.
+- D7. If the host cannot replace a built-in tool's output, the fallback is a
+  permission-checked runner (section 5.9).
+- D8. All tool output is stored, without exclusions, redaction or automatic
+  expiry. The resulting risks are documented for users (section 5.10).
+- D9. License: dual MIT OR Apache-2.0. Hosted on GitHub. Publishing to
+  crates.io is not planned for now.
+- D10. The dependencies in section 9 are approved. Any crate not listed there
+  needs approval before it is added.
+
+## 4. Approaches considered
+
+| Option | Summary | Trade-off | Outcome |
+|---|---|---|---|
+| A | Workspace, trait core, compile-time extensions only | Clean, testable; extending requires rebuild | Base layer, chosen |
+| B | Single crate with modules and feature flags | Fastest start; boundaries erode over time | Rejected: weak for long-term growth |
+| C/W | Runtime WASM components (wasmtime, WIT) | In-process, sandboxed, any guest language; heavy dependency, compile cache needed | Chosen, implemented first |
+| C/P | External process plugins, JSON-RPC over stdio | Any executable, can wrap graphify; needs a resident daemon, no isolation | Chosen, implemented second |
+
+## 5. Architecture
+
+### 5.1 Workspace layout
+
+```
+ctxgraph/
+  Cargo.toml                 workspace, shared lints and dependency versions
+  wit/                       WIT interfaces for WASM plugins (versioned package)
+  crates/
+    ctxgraph-core/           domain types, traits, config model, errors; no I/O
+    ctxgraph-store/          SQLite implementation of storage traits
+    ctxgraph-output/         chunking, signal classification, selection, manifest
+    ctxgraph-graph/          tree-sitter extractors, indexer, graph algorithms
+    ctxgraph-plugin-wasm/    wasmtime component host
+    ctxgraph-plugin-proc/    process plugin host (phase 5)
+    ctxgraph-plugin-sdk/     guest-side Rust SDK for writing WASM plugins
+    ctxgraph-host-claude/    Claude Code hook protocol adapter
+    ctxgraph-engine/         composition root: registries, config loading, wiring
+    ctxgraph-mcp/            MCP server exposing engine operations
+    ctxgraph-cli/            the `ctxgraph` binary
+  plugins/examples/          example WASM plugins built with the SDK
+  fixtures/                  sample projects and logs for tests and benchmarks
+  packaging/claude-code/     Claude Code plugin (hooks + MCP registration)
+  docs/
+```
+
+Dependency direction: `core` depends on nothing internal. Every other crate
+depends on `core`. Only `engine` knows all implementations. `cli` and `mcp`
+depend on `engine`. Implementation crates never depend on each other except
+through `core` traits.
+
+### 5.2 Core traits (`ctxgraph-core`)
+
+Names are indicative; the builder may refine signatures.
+
+- `Host`: decodes a host hook payload into a canonical `HookEvent`
+  (session, tool name, tool input, tool output or persisted-output path, cwd,
+  project root) and encodes a `Decision` (`Allow`, `Replace{text}`,
+  `Deny{reason}`) back into the host's wire format.
+- `OutputStore`: put source, chunk, search (FTS), get line range, stats,
+  purge.
+- `GraphStore`: upsert/delete nodes and edges per file, queries by id, name,
+  file, neighbors; path queries.
+- `Chunker`: splits text into line-aligned chunks with stable line numbers.
+- `SignalClassifier`: maps a line (with tool context) to zero or more
+  `Signal{kind, severity}` (error, warning, failure, panic, test-summary, ...).
+  Several classifiers run together; built-ins cover cargo/rustc,
+  gcc/clang, CMake/make, pytest, Python tracebacks, tsc, eslint, jest/vitest,
+  node stack traces, and a generic fallback.
+- `Selector`: chooses which lines/chunks to show within a byte budget.
+  Default strategy: head + tail + all signal lines (up to the budget, then
+  first and last per kind) + lines that match the query derived from the
+  tool call (for Bash, the `description` field when present).
+- `ManifestRenderer`: renders the manifest block (section 6).
+- `Policy`: given a `HookEvent`, returns an `Action` (`Pass`, `Trim{budget}`,
+  `DenyRedirect{message}`, `Outline`). Rules are matched from configuration.
+- `Extractor`: language-specific; turns one file's source into nodes and
+  edges with byte/line spans.
+- `MentionResolver`: finds `path:line[:col]` and symbol mentions in output
+  lines and resolves them to graph node ids.
+- `PluginHost`: loads plugins of one kind (WASM or process) and exposes them
+  as implementations of the traits above (`SignalClassifier`, `Extractor`,
+  `Selector`, `Policy`).
+
+Each trait has a registry in `engine`; configuration selects and orders
+implementations by name. Built-in and plugin implementations are
+interchangeable.
+
+### 5.3 Runtime flow (Claude Code, phases 1-3)
+
+- `PostToolUse` hook → `ctxgraph hook claude-code` reads the payload on stdin.
+  - Output below the trim threshold, or tool is ctxgraph's own: `Allow`.
+  - Otherwise: store full output as a new source, classify, select, render
+    manifest, return `Replace` through the host's output-replacement field.
+  - Read of a whole file over the threshold: `Outline` action — return the
+    file's symbol outline from the graph with line ranges, the manifest, and
+    the instruction to read ranges.
+  - Edit/Write/MultiEdit: re-extract the touched file into the graph, then
+    `Allow`.
+- `PreToolUse` hook: used only by `DenyRedirect` policies (off by default).
+- `SessionStart` hook: open/create the project database; if the graph is
+  missing or stale, spawn a detached `ctxgraph index` background process and
+  return immediately (the daemon takes this over in phase 5). Optionally
+  inject a short project overview (configurable, off by default).
+  *My call:* a per-project lock file guarantees one indexer at a time; edit
+  hooks that find the lock held write the touched path to a pending queue
+  that the indexer drains before exiting. Graph queries during indexing
+  return what is indexed so far and state explicitly that indexing is in
+  progress with its progress count, so partial results are never presented
+  as complete.
+- MCP server (`ctxgraph mcp`) and CLI expose retrieval and graph queries.
+
+Every hook path is wrapped so that any error yields `Allow` and one line in
+the error log (anti-goal A2). The hook enforces its own deadline.
+
+### 5.4 Storage
+
+- SQLite via `rusqlite` with bundled SQLite and FTS5. One database per
+  project. WAL mode. Schema migrations versioned in code.
+- Output: `sources`, `chunks`, two FTS5 tables (porter-stemmed words, trigram
+  for paths/identifiers), `signals` (line, kind, severity), `mentions`
+  (chunk line → node id).
+- Graph: `files` (path, content hash, language, extractor version), `nodes`
+  (id, kind, name, qualified name, file, span), `edges` (src, dst, kind,
+  provenance EXTRACTED/INFERRED, confidence, origin plugin).
+- Graph algorithms (paths, neighborhoods, later communities) load the needed
+  subgraph into `petgraph`.
+- *Builder's call:* exact schema, indices, FTS tokenizer options.
+
+### 5.5 Plugins
+
+- **WASM (phase 4):** WebAssembly Component Model via `wasmtime`. WIT package
+  `ctxgraph:plugin@0.1.0` with one world per extension kind:
+  `classifier`, `extractor`, `selector`, `policy`. Data passes by value.
+  No WASI capabilities unless granted per plugin in configuration (A6).
+  Compiled modules are cached on disk keyed by module hash and wasmtime
+  version. Fuel or epoch limits bound execution time.
+- **Process (phase 5):** JSON-RPC 2.0 over stdio, method set mirroring the
+  WIT interfaces (schema generated from the same Rust types). Plugins are
+  long-lived children of a per-user daemon; the hook talks to the daemon over
+  a Unix socket and falls back to built-ins if the daemon is absent.
+  Intended first plugin: a graphify adapter that contributes INFERRED edges.
+- Plugin manifest (`plugin.toml`): name, version, kind (`wasm`/`process`),
+  implemented interfaces, interface version, granted capabilities.
+
+### 5.6 Configuration
+
+- Layered TOML: built-in defaults → `~/.config/ctxgraph/config.toml` →
+  `<project>/.ctxgraph.toml` → environment variables `CTXGRAPH_*`.
+- Contents: policies (rules matching tool name, command patterns, output
+  size, path globs → action and budgets), classifier/selector order,
+  enabled languages, plugin list and capabilities, storage location, log
+  level, hook deadline.
+- `ctxgraph config show` prints the effective merged configuration with the
+  source of each value.
+
+### 5.7 Interfaces
+
+CLI (`ctxgraph`): `hook <host>`, `mcp`, `index [path]`, `search`, `show
+<source> [--lines a-b]`, `graph node|neighbors|path|outline|overview`,
+`stats`, `purge`, `config show`, `plugin list|install|check`, `setup`,
+`doctor`.
+
+MCP tools: `output_search`, `output_show`, `graph_node`, `graph_neighbors`,
+`graph_path`, `graph_outline`, `graph_overview`, `stats`.
+*My call:* MCP via the official Rust SDK `rmcp`.
+
+### 5.8 Packaging
+
+- Claude Code plugin directory in `packaging/claude-code/` declaring hooks and
+  the MCP server, plus `ctxgraph setup` that writes the same into Claude Code
+  settings for users who don't use the plugin system. `ctxgraph setup
+  --remove` undoes it from a saved backup.
+- Single static-as-possible binary; Linux first, macOS and Windows kept
+  buildable in CI.
+
+### 5.9 Permission-checked runner (fallback only)
+
+Built only if the phase 1 spike shows that the host cannot replace the output
+of a built-in tool such as Bash.
+
+- Exposed as `ctxgraph run` and the MCP tool `run`. It runs shell commands
+  only, never code in other languages, and returns the same selection +
+  manifest as the hook path.
+- Before running, it evaluates the command against the host's own permission
+  rules, read from the host's settings files (for Claude Code: user, project
+  and local settings, deny/ask/allow for Bash). A command runs only if an
+  allow rule matches and no deny or ask rule does. Otherwise the runner
+  refuses and tells the agent to use the host's native tool, where the host
+  can ask the user.
+- Compound commands (`&&`, `;`, pipes, subshells, command substitution) are
+  split and every part must pass; anything the parser cannot classify is
+  refused.
+- A `PreToolUse` `DenyRedirect` policy points the agent from the native tool
+  to the runner only for commands the runner would accept, so a refused
+  command always has a working path through the native tool.
+- If any settings file fails to parse, the runner refuses everything and
+  `ctxgraph doctor` names the file.
+
+### 5.10 Data retention and risks
+
+All tool output is stored as-is (decision D8): no excluded paths, no
+redaction, no automatic expiry. Removal is manual through `ctxgraph purge`
+(by source, session or project). The user documentation (`docs/security.md`,
+written in phase 2 and linked from the README) states plainly:
+
+- that outputs containing secrets (environment dumps, `.env` files, keys,
+  tokens in logs) are stored in plain text in the database;
+- where the database lives, its file permissions (created `0600`, directory
+  `0700`), and that backups and sync tools may copy it;
+- how to purge, and how to point storage at an encrypted location;
+- that WASM and process plugins receive output content and what a plugin
+  with granted capabilities could do with it.
+
+## 6. The manifest (core requirement)
+
+Every `Replace` includes a manifest. Required fields:
+
+- Source id and how to retrieve: exact CLI and MCP calls for search and for a
+  line range.
+- Total size: lines and bytes; shown lines and bytes.
+- Hidden signal counts by kind (errors, warnings, failures, panics, ...),
+  each with the first and last occurrence line numbers and, within budget,
+  the first hidden line text.
+- Exit status / summary line when the tool provides one.
+- Graph links: up to N resolved nodes mentioned in hidden signal lines.
+
+The manifest has its own byte budget that the selection budget cannot
+consume. If the manifest itself overflows, counts are kept and texts are
+dropped, never the reverse.
+
+Property tests assert anti-goal A1: for generated outputs, every signal in the
+input is either shown or counted in the manifest.
+
+## 7. Phases
+
+1. **Feasibility spike (throwaway).** Confirm the Claude Code `PostToolUse`
+   output-replacement field for Bash, Read, Grep and MCP tools on the
+   installed Claude Code version, including outputs Claude Code has already
+   persisted to a file. Outcome recorded in `docs/`. If replacement is not
+   available for some tool, that tool is handled by `DenyRedirect` to the
+   permission-checked runner (section 5.9), which then moves into phase 2.
+2. **Output half (MVP).** Workspace skeleton, core traits, SQLite store,
+   chunker, built-in classifiers, selector, manifest, Claude Code host,
+   CLI `hook/search/show/stats/purge/config`, setup and packaging, CI.
+3. **Graph half.** Extractors for the six languages, indexer with content
+   hashing, incremental update on edits, Read outline action, mention
+   resolution, graph CLI and MCP server.
+4. **WASM plugins.** WIT package, wasmtime host, guest SDK, example plugins
+   (a classifier and an extractor), compile cache, capability grants.
+5. **Daemon and process plugins.** Daemon, socket protocol, process plugin
+   host, graphify adapter plugin.
+6. **Later.** Community detection and overview, compaction/resume journal,
+   further hosts (Codex, Gemini CLI), further languages (Java, Perl, shell).
+
+Each phase ends with its tests and benchmarks green. No version bumps, tags
+or releases without an explicit request.
+
+## 8. Quality
+
+- Lints: `clippy` with `-D warnings` and pedantic set selectively at the
+  workspace level, `rustfmt`, `cargo-deny` (licenses, advisories, duplicate
+  crates). `unsafe` forbidden outside crates that need it.
+- Tests: unit tests per crate; integration tests per crate under `tests/`;
+  end-to-end tests that run the `ctxgraph` binary on recorded hook payloads;
+  snapshot tests (`insta`) for manifests, outlines and extractor output on
+  fixtures; property tests (`proptest`) for chunker, selector and manifest
+  completeness.
+- Benchmarks (`criterion`) with budgets, *my call, adjustable*:
+
+  | Operation | Budget |
+  |---|---|
+  | Hook pass-through (small output), process start to exit | p95 ≤ 5 ms |
+  | Trim of a 1 MB log incl. store and manifest | ≤ 30 ms |
+  | Single-file graph update after an edit (≤ 2,000 lines) | ≤ 20 ms |
+  | Full index of a 100k-line repository | ≤ 10 s |
+  | FTS search returning 10 hits | ≤ 5 ms |
+
+  Process-level timings measured with a bench harness that spawns the
+  binary; CI tracks regressions.
+
+  *My call:* the budgets apply with built-ins only. Each enabled WASM plugin
+  has its own measured per-call cost reported by `ctxgraph plugin check`,
+  and plugins with precompiled, cached modules are expected to add well
+  under a millisecond each. If phase 4 benchmarks show the hook cannot stay
+  within 2x the built-in budget with typical plugins enabled, the daemon
+  moves ahead of phase 4 and the hook delegates plugin calls to it.
+- CI: GitHub Actions, Linux required, macOS/Windows build and test.
+- MSRV: the current stable at project start (1.100), recorded in
+  `rust-version`.
+
+## 9. Dependencies (approved, D10)
+
+| Crate | Purpose |
+|---|---|
+| `rusqlite` (bundled, FTS5) | storage |
+| `tree-sitter` + `tree-sitter-{c,cpp,python,typescript,javascript,rust}` | parsing |
+| `petgraph` | graph algorithms |
+| `wasmtime` (component model), `wit-bindgen` (SDK) | WASM plugins |
+| `rmcp` | MCP server |
+| `tokio` | MCP server, daemon, process plugins |
+| `serde`, `serde_json`, `toml` | hook payloads, config |
+| `clap` | CLI |
+| `thiserror`, `anyhow` | errors (libraries / binary) |
+| `tracing`, `tracing-subscriber` | logging |
+| `ignore` | gitignore-aware file walking |
+| `blake3` | content hashing for incremental indexing |
+| `regex` | classifiers, mention resolution |
+| `directories` | XDG paths |
+| dev: `insta`, `proptest`, `criterion`, `tempfile`, `assert_cmd` | tests and benches |
+
+## 10. My calls (not decided by the user)
+
+- Claude Code only as implemented host at first; others via `Host` later.
+- Default policy `Trim` via `PostToolUse`; `DenyRedirect` available, off.
+- Runner admission rule: allow-match required, any deny/ask match refuses,
+  unparseable commands and settings refuse (section 5.9).
+- Database file permissions `0600`/`0700` (section 5.10).
+- Graph built with tree-sitter, deterministic; LLM enrichment only via plugin.
+- Database location: XDG data dir, one database per project root, overridable.
+- Performance budgets in section 8.
+- Phase order in section 7.
+- MCP through `rmcp`; plugin interfaces through the Component Model.
+
+## 11. Left to the builder
+
+Exact trait signatures, database schema, manifest wording, byte budgets'
+default values, internal module structure of each crate, CLI flag names.

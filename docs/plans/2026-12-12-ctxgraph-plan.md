@@ -1,0 +1,138 @@
+# ctxgraph implementation plan
+
+Source of truth for scope and decisions:
+[2026-12-12-ctxgraph-design.md](2026-12-12-ctxgraph-design.md). Section
+numbers below refer to that document. This plan orders the work; it does not
+change the design. A change of design goes into the design document first.
+
+Each step lists what it produces and the check that marks it done. A step is
+done only when its check has been run and passed.
+
+## Phase 1: feasibility spike (throwaway)
+
+Code lives in `spike/` and is deleted at the end of the phase; only the
+findings document stays.
+
+1. Minimal hook binary or script that logs the full `PostToolUse` payload for
+   Bash, Read, Grep, Edit and one MCP tool to a file.
+   Check: payload samples captured for each tool on the installed Claude Code
+   version (record `claude --version`).
+2. Return a replacement through `hookSpecificOutput.updatedToolOutput` (the
+   field context-mode uses for Claude Code) for each tool, with a marker
+   string.
+   Check: in a live session the model sees the marker instead of the original
+   output, verified per tool. Record which tools accept replacement.
+3. Large output that Claude Code persists to a file under
+   `<claude dir>/projects/<project>/<session>/tool-results/`: find how the
+   payload refers to it and whether replacement still applies.
+   Check: payload sample with a persisted output; replacement result recorded.
+4. Measure process start-to-exit time of a trivial Rust hook binary.
+   Check: p50/p95 over 200 runs recorded.
+5. Write `docs/claude-code-hooks.md`: payload shapes, replacement support per
+   tool, persisted-output handling, measured latency. Delete `spike/`.
+   Check: document exists; if any built-in tool cannot be replaced, the
+   design's section 5.9 runner is added to phase 2 (step 2.12).
+
+## Phase 2: output half (MVP)
+
+1. Workspace skeleton per section 5.1: all crates as empty libraries/binary,
+   shared `[workspace.lints]`, `[workspace.dependencies]`, `rust-version =
+   "1.100"`, `rustfmt.toml`, `deny.toml`, `LICENSE-MIT`, `LICENSE-APACHE`,
+   README with status and links.
+   Check: `cargo build --workspace`, `cargo clippy --workspace -- -D
+   warnings`, `cargo fmt --check`, `cargo deny check` pass.
+2. CI on GitHub Actions: fmt, clippy, test, deny on Linux; build and test on
+   macOS and Windows.
+   Check: workflow passes on a pushed branch (push only when the user asks).
+3. `ctxgraph-core`: domain types, traits from section 5.2, `Decision`,
+   `Action`, config model with layered sources, error types.
+   Check: unit tests for config layering and value provenance.
+4. `ctxgraph-store`: schema and migrations for output tables (section 5.4),
+   WAL, `0600`/`0700` permissions, `OutputStore` implementation.
+   Check: integration tests on a temp database: put, search (both FTS
+   tables), line range, purge by source/session/project, migration from
+   empty.
+5. `ctxgraph-output`: chunker, built-in `SignalClassifier`s (section 5.2
+   list), default `Selector`, `ManifestRenderer` (section 6).
+   Check: snapshot tests on recorded logs in `fixtures/logs/` (one per
+   toolchain); property test: every signal is shown or counted (anti-goal
+   A1); manifest overflow keeps counts and drops texts.
+6. `ctxgraph-host-claude`: decode/encode per `docs/claude-code-hooks.md`,
+   persisted-output reading restricted to the session's tool-results dir.
+   Check: round-trip tests on the payload samples from phase 1.
+7. `ctxgraph-engine`: registries, policy evaluation, fail-open wrapper with
+   deadline and error log (anti-goal A2), self-trim exemption (A7).
+   Check: tests for each policy action; injected store failure and timeout
+   both yield `Allow` and one log line.
+8. `ctxgraph-cli`: `hook claude-code`, `search`, `show`, `stats`, `purge`,
+   `config show`, `doctor`.
+   Check: `assert_cmd` end-to-end tests feeding recorded payloads; ctxgraph's
+   own commands are never trimmed.
+9. Benchmarks: hook pass-through, 1 MB trim, FTS search (section 8 budgets),
+   plus a process-spawn harness.
+   Check: all budgets met; results recorded in `docs/benchmarks.md`.
+10. Packaging and setup: `packaging/claude-code/` plugin, `ctxgraph setup`
+    and `setup --remove` with settings backup.
+    Check: setup then remove on a temp home leaves settings byte-identical
+    to the original; a live Claude Code session shows a trimmed output with
+    manifest.
+11. User docs: README usage, `docs/configuration.md`, `docs/security.md`
+    (section 5.10 content).
+    Check: every CLI command and config key is documented; security doc
+    covers each point in section 5.10.
+12. Only if phase 1 requires it: permission-checked runner (section 5.9) and
+    its `DenyRedirect` policy.
+    Check: tests for allow/deny/ask matching against sample settings,
+    compound commands, unparseable commands, unparseable settings file.
+
+## Phase 3: graph half
+
+1. Graph schema and `GraphStore` in `ctxgraph-store` (section 5.4).
+   Check: integration tests for upsert/delete per file and queries.
+2. `Extractor` implementations for C, C++, Python, TypeScript, JavaScript,
+   Rust in `ctxgraph-graph`, each behind a cargo feature.
+   Check: snapshot tests on `fixtures/projects/<lang>/`.
+3. Indexer: gitignore-aware walk, blake3 hashing, extractor versioning,
+   lock file and pending queue, detached background run from `SessionStart`
+   (section 5.3).
+   Check: re-index of an unchanged tree touches no file; concurrent edit
+   during indexing is applied; queries during indexing report progress.
+4. Incremental update on Edit/Write/MultiEdit hooks.
+   Check: edit-then-query test; budget "single-file update" met.
+5. Graph queries with `petgraph`: node, neighbors, path, outline, overview.
+   Check: tests on fixture projects.
+6. Read outline action and `MentionResolver` linking output to nodes.
+   Check: whole-file Read over threshold returns outline + manifest;
+   compiler error lines resolve to the right function nodes.
+7. `ctxgraph-mcp` with the tools from section 5.7, CLI `graph` and `index`
+   subcommands.
+   Check: MCP handshake and each tool tested; live session uses them.
+8. Benchmarks: full index of a 100k-line repo, single-file update.
+   Check: budgets met; `docs/benchmarks.md` updated.
+
+## Phase 4: WASM plugins
+
+1. WIT package `ctxgraph:plugin@0.1.0` in `wit/` (section 5.5).
+2. `ctxgraph-plugin-wasm`: component host, capability grants, fuel/epoch
+   limits, compiled-module cache.
+3. `ctxgraph-plugin-sdk` and two examples in `plugins/examples/`
+   (a classifier and an extractor).
+4. `plugin list|install|check` CLI, per-plugin cost measurement.
+Check for the phase: examples load and run through the engine; a plugin
+without grants cannot read files or the network (test); hook budget rule
+from section 8 evaluated and recorded.
+
+## Phase 5: daemon and process plugins
+
+1. Daemon with Unix socket, hook delegation with built-in fallback.
+2. `ctxgraph-plugin-proc`: JSON-RPC 2.0 over stdio, schema from shared types.
+3. graphify adapter plugin contributing INFERRED edges.
+Check for the phase: hook works with and without the daemon; a crashed
+plugin is restarted and never blocks a hook; INFERRED edges appear with
+provenance.
+
+## Phase 6: later
+
+Community detection and overview, compaction/resume journal, hosts Codex and
+Gemini CLI, languages Java, Perl, shell. Each gets its own design update
+before work starts.
