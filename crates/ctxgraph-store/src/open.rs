@@ -17,6 +17,10 @@ pub struct StoreOptions {
     pub busy_timeout_ms: u64,
     /// Page cache size per connection.
     pub cache_size_kib: u32,
+    /// Index outputs for full-text search when they are stored. Off by
+    /// default: indexing a large output takes hundreds of milliseconds, so
+    /// it is left to the next search.
+    pub index_on_write: bool,
 }
 
 impl Default for StoreOptions {
@@ -24,6 +28,7 @@ impl Default for StoreOptions {
         Self {
             busy_timeout_ms: 1_000,
             cache_size_kib: 8 * 1024,
+            index_on_write: false,
         }
     }
 }

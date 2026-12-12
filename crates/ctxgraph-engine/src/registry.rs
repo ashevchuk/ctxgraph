@@ -51,6 +51,10 @@ impl<T: ?Sized> Registry<T> {
         self.kind
     }
 
+    pub fn contains(&self, name: &str) -> bool {
+        self.factories.contains_key(name)
+    }
+
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.factories.keys().map(String::as_str)
     }

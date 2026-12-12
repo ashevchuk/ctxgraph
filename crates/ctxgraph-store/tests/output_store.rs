@@ -354,3 +354,116 @@ fn existing_directory_permissions_are_left_alone() {
     let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o755);
 }
+
+fn fts_integrity_ok(db: &Path) -> bool {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    ["chunks_words", "chunks_trigram"].iter().all(|table| {
+        conn.execute(
+            &format!("INSERT INTO {table} ({table}, rank) VALUES ('integrity-check', 1)"),
+            [],
+        )
+        .is_ok()
+    })
+}
+
+#[test]
+fn purging_unindexed_outputs_keeps_the_indexes_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db/output.sqlite");
+    let store = open(dir.path());
+    let indexed = put(&store, LOG, "s1", "/p");
+    store
+        .search(&query("mismatched", SearchMode::Auto))
+        .unwrap();
+    let unindexed = put(&store, LOG, "s2", "/p");
+
+    assert_eq!(store.purge(&PurgeScope::Source(unindexed)).unwrap(), 1);
+    assert!(fts_integrity_ok(&db));
+    let hits = store
+        .search(&query("mismatched", SearchMode::Auto))
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].source, indexed);
+    assert!(fts_integrity_ok(&db));
+}
+
+#[test]
+fn outputs_are_indexed_by_the_next_search_unless_configured_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    let deferred = open(dir.path());
+    put(&deferred, LOG, "s1", "/p");
+    assert_eq!(deferred.index_pending().unwrap(), 3);
+    assert_eq!(deferred.index_pending().unwrap(), 0);
+
+    let eager_dir = tempfile::tempdir().unwrap();
+    let eager = SqliteOutputStore::open(
+        &eager_dir.path().join("db.sqlite"),
+        &StoreOptions {
+            index_on_write: true,
+            ..StoreOptions::default()
+        },
+    )
+    .unwrap();
+    put(&eager, LOG, "s1", "/p");
+    assert_eq!(eager.index_pending().unwrap(), 0);
+    assert_eq!(
+        eager
+            .search(&query("mismatched", SearchMode::Words))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn substring_search_returns_the_newest_output_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    put(&store, LOG, "s1", "/p");
+    let newest = put(&store, LOG, "s2", "/p");
+    let hits = store
+        .search(&query("parser/tokeniz", SearchMode::Substring))
+        .unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].source, newest);
+}
+
+#[test]
+fn signals_are_stored_grouped_by_kind_and_severity() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    let chunks = chunks(LOG, 3);
+    let signal = |line, kind, severity| LineSignal {
+        line,
+        signal: Signal { kind, severity },
+    };
+    let signals = [
+        signal(6, SignalKind::Error, Severity::Error),
+        signal(4, SignalKind::Error, Severity::Error),
+        signal(2, SignalKind::Warning, Severity::Warning),
+    ];
+    store
+        .put(&NewSource {
+            meta: meta("s1", "/p"),
+            text: LOG,
+            chunks: &chunks,
+            signals: &signals,
+        })
+        .unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(dir.path().join("db/output.sqlite")).unwrap();
+    let rows: Vec<(String, String, String, i64)> = conn
+        .prepare("SELECT kind, severity, lines, count FROM signal_lines ORDER BY kind")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("error".into(), "error".into(), "4,6".into(), 2),
+            ("warning".into(), "warning".into(), "2".into(), 1),
+        ]
+    );
+}

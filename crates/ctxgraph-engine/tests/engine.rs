@@ -11,7 +11,7 @@ use ctxgraph_core::output::{
 use ctxgraph_core::signal::Severity;
 use ctxgraph_core::traits::{OutputStore, Policy};
 use ctxgraph_core::{Error, Result};
-use ctxgraph_engine::{Engine, ErrorSink, HookContext, Registries, run_fail_open};
+use ctxgraph_engine::{Engine, ErrorSink, HookContext, Registries, StoreFactory, run_fail_open};
 use ctxgraph_store::{SqliteOutputStore, StoreOptions};
 use serde_json::{Value, json};
 
@@ -67,14 +67,20 @@ impl Setup {
         Self { _dir: dir, db }
     }
 
-    fn store(&self) -> Box<dyn OutputStore> {
-        Box::new(SqliteOutputStore::open(&self.db, &StoreOptions::default()).unwrap())
+    fn store(&self) -> StoreFactory {
+        let db = self.db.clone();
+        Box::new(move || {
+            Ok(
+                Box::new(SqliteOutputStore::open(&db, &StoreOptions::default())?)
+                    as Box<dyn OutputStore>,
+            )
+        })
     }
 
     fn engine(&self, config: &Config) -> Engine {
         Engine::assemble(
             config,
-            &Registries::with_builtins(),
+            Registries::with_builtins(),
             "claude-code",
             self.store(),
         )
@@ -280,7 +286,7 @@ fn registered_policies_run_in_the_configured_order() {
         .register("always-pass", Box::new(|_, _| Ok(Box::new(AlwaysPass))));
     let mut config = Config::default();
     config.hook.policies = vec!["always-pass".into(), "rules".into()];
-    let engine = Engine::assemble(&config, &registries, "claude-code", setup.store()).unwrap();
+    let engine = Engine::assemble(&config, registries, "claude-code", setup.store()).unwrap();
     assert_eq!(post(&engine, &bash("cargo build", &big_output())), None);
 }
 
@@ -290,7 +296,7 @@ fn configuration_mistakes_name_their_place() {
     let assemble = |config: &Config| {
         Engine::assemble(
             config,
-            &Registries::with_builtins(),
+            Registries::with_builtins(),
             "claude-code",
             setup.store(),
         )
@@ -363,6 +369,7 @@ impl MemorySink {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Fault {
     Fail,
     Slow,
@@ -402,9 +409,9 @@ impl OutputStore for FaultyStore {
 fn fail_open_with(fault: Fault, deadline: Duration) -> (Option<String>, Vec<String>) {
     let engine = Engine::assemble(
         &Config::default(),
-        &Registries::with_builtins(),
+        Registries::with_builtins(),
         "claude-code",
-        Box::new(FaultyStore(fault)),
+        Box::new(move || Ok(Box::new(FaultyStore(fault)) as Box<dyn OutputStore>)),
     )
     .unwrap();
     let sink = MemorySink::default();
@@ -454,4 +461,62 @@ fn file_error_log_appends_single_lines() {
     assert_eq!(lines.len(), 2);
     assert!(lines[0].ends_with("first with newline"));
     assert!(lines[1].ends_with("second"));
+}
+
+fn counting_factory(opened: Arc<Mutex<u32>>, fails: bool) -> StoreFactory {
+    Box::new(move || {
+        *opened.lock().unwrap() += 1;
+        if fails {
+            Err(Error::Storage("cannot open database".into()))
+        } else {
+            Ok(Box::new(FaultyStore(Fault::Fail)) as Box<dyn OutputStore>)
+        }
+    })
+}
+
+#[test]
+fn small_outputs_never_open_the_store() {
+    let opened = Arc::new(Mutex::new(0));
+    let engine = Engine::assemble(
+        &Config::default(),
+        Registries::with_builtins(),
+        "claude-code",
+        counting_factory(opened.clone(), false),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        assert_eq!(post(&engine, &bash("ls", "a\nb\n")), None);
+    }
+    assert_eq!(*opened.lock().unwrap(), 0);
+}
+
+#[test]
+fn prepare_builds_lazy_parts_and_reports_their_errors() {
+    let opened = Arc::new(Mutex::new(0));
+    let engine = Engine::assemble(
+        &Config::default(),
+        Registries::with_builtins(),
+        "claude-code",
+        counting_factory(opened.clone(), true),
+    )
+    .unwrap();
+    let err = engine.prepare().unwrap_err();
+    assert!(err.to_string().contains("cannot open database"), "{err}");
+    assert_eq!(*opened.lock().unwrap(), 1);
+}
+
+#[test]
+fn unknown_classifier_is_reported_at_assembly() {
+    let setup = Setup::new();
+    let mut config = Config::default();
+    config.output.classifiers = vec!["cargo".into(), "nope".into()];
+    let err = Engine::assemble(
+        &config,
+        Registries::with_builtins(),
+        "claude-code",
+        setup.store(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("unknown classifier \"nope\""), "{err}");
 }

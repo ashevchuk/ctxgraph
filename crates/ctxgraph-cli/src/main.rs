@@ -182,7 +182,7 @@ fn hook(project: Option<PathBuf>, host: &str, event: HookEvent) {
         project_dir: Some(setup.project_root.clone()),
     };
     let output = run_fail_open(&label, deadline, &sink, move || {
-        let engine = setup.engine(&host, &Registries::with_builtins())?;
+        let engine = setup.engine(&host, Registries::with_builtins())?;
         engine.handle(event.into(), &payload, &context)
     });
     if let Some(output) = output {
@@ -350,8 +350,8 @@ fn doctor(project: Option<PathBuf>) -> ExitCode {
             report(
                 "pipeline",
                 setup
-                    .engine(CLAUDE_CODE_HOST, &Registries::with_builtins())
-                    .map(|engine| format!("{engine:?}"))
+                    .engine(CLAUDE_CODE_HOST, Registries::with_builtins())
+                    .and_then(|engine| engine.prepare().map(|()| format!("{engine:?}")))
                     .map_err(Into::into),
             );
         }

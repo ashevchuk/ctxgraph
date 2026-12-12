@@ -22,5 +22,9 @@ assert_cmd.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 
+[[bench]]
+name = "hook_process"
+harness = false
+
 [lints]
 workspace = true

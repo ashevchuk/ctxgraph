@@ -14,6 +14,7 @@ const DEFAULT_TRIM_THRESHOLD_BYTES: usize = 8 * 1024;
 const DEFAULT_SELECTION_BUDGET_BYTES: usize = 6 * 1024;
 const DEFAULT_MANIFEST_BUDGET_BYTES: usize = 2 * 1024;
 const DEFAULT_CHUNK_LINES: usize = 40;
+const DEFAULT_PARALLEL_MIN_LINES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -95,6 +96,11 @@ pub struct OutputConfig {
     pub selection_budget_bytes: usize,
     pub manifest_budget_bytes: usize,
     pub chunk_lines: usize,
+    /// Outputs with at least this many lines are classified on several
+    /// threads.
+    pub parallel_min_lines: usize,
+    /// Most threads used to classify one output; 0 means one per CPU.
+    pub max_threads: usize,
     pub chunker: String,
     /// Classifiers by name, in the order they run.
     pub classifiers: Vec<String>,
@@ -128,6 +134,8 @@ impl Default for OutputConfig {
             selection_budget_bytes: DEFAULT_SELECTION_BUDGET_BYTES,
             manifest_budget_bytes: DEFAULT_MANIFEST_BUDGET_BYTES,
             chunk_lines: DEFAULT_CHUNK_LINES,
+            parallel_min_lines: DEFAULT_PARALLEL_MIN_LINES,
+            max_threads: 0,
             chunker: "lines".to_owned(),
             classifiers: [
                 "cargo", "gcc", "cmake", "pytest", "python", "tsc", "eslint", "jest", "node",

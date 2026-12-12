@@ -225,6 +225,15 @@ the error log (anti-goal A2). The hook enforces its own deadline.
 - Output: `sources`, `chunks`, two FTS5 tables (porter-stemmed words, trigram
   for paths/identifiers), `signals` (line, kind, severity), `mentions`
   (chunk line → node id).
+- Full-text indexing is deferred: the hook stores chunks only, because
+  indexing a large output into both FTS5 tables costs hundreds of
+  milliseconds; a search first indexes the chunks stored since the last
+  one. `index_on_write` in `[components.store.sqlite]` indexes on store
+  instead. Word searches rank by bm25; substring searches return the most
+  recent matches first.
+- Signals are stored one row per output, kind and severity with the list of
+  their line numbers: a large output has thousands of signal lines but only
+  a few kinds, and a row per line made storing it several times slower.
 - Graph: `files` (path, content hash, language, extractor version), `nodes`
   (id, kind, name, qualified name, file, span), `edges` (src, dst, kind,
   provenance EXTRACTED/INFERRED, confidence, origin plugin).

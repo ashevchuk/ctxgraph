@@ -1,5 +1,6 @@
 //! [`OutputStore`] on SQLite.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ctxgraph_core::output::{
@@ -39,13 +40,35 @@ impl FtsTable {
 #[derive(Debug)]
 pub struct SqliteOutputStore {
     conn: Connection,
+    index_on_write: bool,
 }
 
 impl SqliteOutputStore {
     pub fn open(path: &Path, options: &StoreOptions) -> ctxgraph_core::Result<Self> {
         Ok(Self {
             conn: open_database(path, options)?,
+            index_on_write: options.index_on_write,
         })
+    }
+
+    /// Adds chunks stored since the last call to the full-text indexes and
+    /// returns how many there were.
+    pub fn index_pending(&self) -> ctxgraph_core::Result<u64> {
+        let pending: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM chunks WHERE indexed = 0)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        if !pending {
+            return Ok(0);
+        }
+        let tx = self.conn.unchecked_transaction().map_err(storage_error)?;
+        let indexed = index_unindexed(&tx)?;
+        tx.commit().map_err(storage_error)?;
+        Ok(indexed)
     }
 
     fn fts_search(
@@ -56,17 +79,25 @@ impl SqliteOutputStore {
         limit: usize,
     ) -> ctxgraph_core::Result<Vec<(i64, SearchHit)>> {
         let name = table.name();
+        // Words rank by bm25 (`rank`, lower is better); substrings return
+        // the newest matches. Both orders are produced by FTS5 itself, so no
+        // sorter runs, the scan stops at the limit, and highlight() and
+        // snippet() run for the returned rows only.
+        let (order, score) = match table {
+            FtsTable::Words => (format!("{name}.rank"), format!("-{name}.rank")),
+            FtsTable::Trigram => (format!("{name}.rowid DESC"), format!("{name}.rowid")),
+        };
         let sql = format!(
             "SELECT c.id, c.source_id, c.first_line,
                     highlight({name}, 0, char(1), ''),
-                    snippet({name}, 0, '', '', '…', {SNIPPET_TOKENS}), bm25({name})
+                    snippet({name}, 0, '', '', '…', {SNIPPET_TOKENS}), {score}
              FROM {name}
              JOIN chunks c ON c.id = {name}.rowid
              JOIN sources s ON s.id = c.source_id
              WHERE {name} MATCH ?1
                AND (?2 IS NULL OR c.source_id = ?2)
                AND (?3 IS NULL OR s.session_id = ?3)
-             ORDER BY bm25({name})
+             ORDER BY {order}
              LIMIT ?4"
         );
         let source = query.source.as_ref().map(parse_source_id).transpose()?;
@@ -79,12 +110,12 @@ impl SqliteOutputStore {
                 let first_line: u64 = row.get(2)?;
                 let text: String = row.get(3)?;
                 let snippet: String = row.get(4)?;
-                let rank: f64 = row.get(5)?;
-                Ok((chunk_id, source_id, first_line, text, snippet, rank))
+                let score: f64 = row.get(5)?;
+                Ok((chunk_id, source_id, first_line, text, snippet, score))
             })
             .map_err(storage_error)?;
         rows.map(|row| {
-            let (chunk_id, source_id, first_line, highlighted, snippet, rank) =
+            let (chunk_id, source_id, first_line, highlighted, snippet, score) =
                 row.map_err(storage_error)?;
             let line = first_matching_line(&highlighted, first_line);
             Ok((
@@ -96,8 +127,7 @@ impl SqliteOutputStore {
                         last: line,
                     },
                     snippet,
-                    // bm25 ranks better matches lower.
-                    score: -rank,
+                    score,
                 },
             ))
         })
@@ -130,8 +160,8 @@ impl OutputStore for SqliteOutputStore {
         {
             let mut insert_chunk = tx
                 .prepare_cached(
-                    "INSERT INTO chunks (source_id, idx, first_line, last_line, text)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO chunks (source_id, idx, first_line, last_line, text, indexed)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0)",
                 )
                 .map_err(storage_error)?;
             for chunk in source.chunks {
@@ -152,24 +182,38 @@ impl OutputStore for SqliteOutputStore {
                     .map_err(storage_error)?;
             }
 
-            let mut insert_signal = tx
-                .prepare_cached(
-                    "INSERT INTO signals (source_id, line, kind, severity)
-                     VALUES (?1, ?2, ?3, ?4)",
-                )
-                .map_err(storage_error)?;
+            let mut groups: BTreeMap<(String, &'static str), Vec<u64>> = BTreeMap::new();
             for signal in source.signals {
-                insert_signal
-                    .execute(params![
-                        id,
-                        signal.line,
+                groups
+                    .entry((
                         signal.signal.kind.to_string(),
                         severity_name(signal.signal.severity),
-                    ])
+                    ))
+                    .or_default()
+                    .push(signal.line);
+            }
+            let mut insert_group = tx
+                .prepare_cached(
+                    "INSERT INTO signal_lines (source_id, kind, severity, lines, count)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(storage_error)?;
+            for ((kind, severity), mut lines) in groups {
+                lines.sort_unstable();
+                let list = lines
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                insert_group
+                    .execute(params![id, kind, severity, list, lines.len()])
                     .map_err(storage_error)?;
             }
         }
 
+        if self.index_on_write {
+            index_unindexed(&tx)?;
+        }
         tx.commit().map_err(storage_error)?;
         Ok(SourceId(id.to_string()))
     }
@@ -197,6 +241,7 @@ impl OutputStore for SqliteOutputStore {
     }
 
     fn search(&self, query: &SearchQuery) -> ctxgraph_core::Result<Vec<SearchHit>> {
+        self.index_pending()?;
         let words = words_query(&query.text);
         let substring = substring_query(&query.text);
         let mut hits: Vec<(i64, SearchHit)> = Vec::new();
@@ -287,6 +332,19 @@ impl OutputStore for SqliteOutputStore {
         .map_err(storage_error)?;
         Ok(removed as u64)
     }
+}
+
+/// Indexes every unindexed chunk; the caller holds the transaction.
+fn index_unindexed(conn: &Connection) -> ctxgraph_core::Result<u64> {
+    conn.execute_batch(
+        "INSERT INTO chunks_words (rowid, text) SELECT id, text FROM chunks WHERE indexed = 0;
+         INSERT INTO chunks_trigram (rowid, text) SELECT id, text FROM chunks WHERE indexed = 0;",
+    )
+    .map_err(storage_error)?;
+    let updated = conn
+        .execute("UPDATE chunks SET indexed = 1 WHERE indexed = 0", [])
+        .map_err(storage_error)?;
+    Ok(updated as u64)
 }
 
 fn parse_source_id(source: &SourceId) -> ctxgraph_core::Result<i64> {

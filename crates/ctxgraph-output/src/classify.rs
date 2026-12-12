@@ -6,31 +6,36 @@
 use ctxgraph_core::config::ClassifierRule;
 use ctxgraph_core::signal::{ClassifyContext, LineSignal, Severity, Signal, SignalKind};
 use ctxgraph_core::traits::SignalClassifier;
-use regex::Regex;
+use regex::{Regex, RegexSet};
 
-/// One pattern and the signal it produces.
+/// One pattern and the signal it produces. The pattern is compiled, and
+/// checked, by [`RegexClassifier::new`].
 #[derive(Debug, Clone)]
 pub struct PatternRule {
-    pattern: Regex,
+    pattern: String,
     kind: SignalKind,
     severity: Severity,
 }
 
 impl PatternRule {
-    pub fn new(pattern: &str, kind: SignalKind, severity: Severity) -> Result<Self, regex::Error> {
-        Ok(Self {
-            pattern: Regex::new(pattern)?,
+    pub fn new(pattern: &str, kind: SignalKind, severity: Severity) -> Self {
+        Self {
+            pattern: pattern.to_owned(),
             kind,
             severity,
-        })
+        }
     }
 }
 
 /// A classifier made of pattern rules. Every matching rule adds a signal.
+/// The patterns form one `RegexSet`, so a line costs one scan however many
+/// rules there are, and most lines, which match nothing, are rejected at
+/// once.
 #[derive(Debug, Clone)]
 pub struct RegexClassifier {
     name: String,
     rules: Vec<PatternRule>,
+    set: RegexSet,
     /// Tool names this classifier applies to; `*` matches any.
     tools: Vec<String>,
     command: Option<Regex>,
@@ -38,14 +43,16 @@ pub struct RegexClassifier {
 }
 
 impl RegexClassifier {
-    pub fn new(name: impl Into<String>, rules: Vec<PatternRule>) -> Self {
-        Self {
+    pub fn new(name: impl Into<String>, rules: Vec<PatternRule>) -> Result<Self, regex::Error> {
+        let set = RegexSet::new(rules.iter().map(|r| r.pattern.as_str()))?;
+        Ok(Self {
             name: name.into(),
             rules,
+            set,
             tools: vec!["*".to_owned()],
             command: None,
             fallback: false,
-        }
+        })
     }
 
     #[must_use]
@@ -72,9 +79,9 @@ impl RegexClassifier {
             &rule.pattern,
             SignalKind::from_name(&rule.kind),
             rule.severity,
-        )?;
+        );
         let mut classifier =
-            Self::new(rule.name.clone(), vec![pattern]).with_tools(rule.tools.clone());
+            Self::new(rule.name.clone(), vec![pattern])?.with_tools(rule.tools.clone());
         if let Some(command) = &rule.command {
             classifier = classifier.with_command(Regex::new(command)?);
         }
@@ -106,13 +113,12 @@ impl SignalClassifier for RegexClassifier {
         if !self.applies_to(context) {
             return;
         }
-        for rule in &self.rules {
-            if rule.pattern.is_match(line) {
-                signals.push(Signal {
-                    kind: rule.kind.clone(),
-                    severity: rule.severity,
-                });
-            }
+        for index in &self.set.matches(line) {
+            let rule = &self.rules[index];
+            signals.push(Signal {
+                kind: rule.kind.clone(),
+                severity: rule.severity,
+            });
         }
     }
 
@@ -124,6 +130,27 @@ impl SignalClassifier for RegexClassifier {
 /// Runs classifiers in order over every line of an output.
 pub struct ClassifierChain {
     classifiers: Vec<Box<dyn SignalClassifier>>,
+    parallelism: Parallelism,
+}
+
+/// When and how widely classification runs on several threads. Lines are
+/// independent, so large outputs are split into contiguous parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Parallelism {
+    /// Outputs with fewer lines run on the calling thread; starting threads
+    /// costs more than it saves on small outputs.
+    pub min_lines: usize,
+    /// Upper limit on threads; 0 means one per available CPU.
+    pub max_threads: usize,
+}
+
+impl Default for Parallelism {
+    fn default() -> Self {
+        Self {
+            min_lines: 4096,
+            max_threads: 0,
+        }
+    }
 }
 
 impl std::fmt::Debug for ClassifierChain {
@@ -136,7 +163,30 @@ impl std::fmt::Debug for ClassifierChain {
 
 impl ClassifierChain {
     pub fn new(classifiers: Vec<Box<dyn SignalClassifier>>) -> Self {
-        Self { classifiers }
+        Self {
+            classifiers,
+            parallelism: Parallelism::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_parallelism(mut self, parallelism: Parallelism) -> Self {
+        self.parallelism = parallelism;
+        self
+    }
+
+    fn threads_for(&self, lines: usize) -> usize {
+        if lines < self.parallelism.min_lines {
+            return 1;
+        }
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let limit = match self.parallelism.max_threads {
+            0 => cpus,
+            n => n.min(cpus),
+        };
+        limit
+            .min(lines.div_ceil(self.parallelism.min_lines.max(1)))
+            .max(1)
     }
 
     /// Signals for each line, numbered from 1. A line gets at most one signal
@@ -159,9 +209,40 @@ impl ClassifierChain {
         lines: &[&str],
         fallback: bool,
     ) -> Vec<LineSignal> {
+        let threads = self.threads_for(lines.len());
+        if threads <= 1 {
+            return self.run_part(context, lines, 1, fallback);
+        }
+        let part_len = lines.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            let parts: Vec<_> = lines
+                .chunks(part_len)
+                .zip((1u64..).step_by(part_len))
+                .map(|(part, first)| {
+                    scope.spawn(move || self.run_part(context, part, first, fallback))
+                })
+                .collect();
+            parts
+                .into_iter()
+                .flat_map(|part| {
+                    part.join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        })
+    }
+
+    /// Classifies `lines`, the first of which has number `first`.
+    fn run_part(
+        &self,
+        context: &ClassifyContext<'_>,
+        lines: &[&str],
+        first: u64,
+        fallback: bool,
+    ) -> Vec<LineSignal> {
         let mut out = Vec::new();
         let mut found = Vec::new();
-        for (number, line) in (1u64..).zip(lines) {
+        for (number, line) in (first..).zip(lines) {
             found.clear();
             for classifier in self
                 .classifiers
@@ -186,7 +267,13 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "cargo", "gcc", "cmake", "pytest", "python", "tsc", "eslint", "jest", "node", "generic",
 ];
 
+const BUILTINS_VALID: &str = "built-in patterns compile; every_builtin_name_resolves checks them";
+
 /// The built-in classifier registered under `name`.
+///
+/// # Panics
+///
+/// Only if a built-in pattern is invalid, which a unit test rules out.
 pub fn builtin(name: &str) -> Option<RegexClassifier> {
     use Severity::{Error, Fatal, Info, Warning};
     use SignalKind as K;
@@ -281,20 +368,19 @@ pub fn builtin(name: &str) -> Option<RegexClassifier> {
                         (r"(?i)\bpanic(ked)?\b", K::Panic, Fatal),
                     ]),
                 )
+                .expect(BUILTINS_VALID)
                 .as_fallback(),
             );
         }
         _ => return None,
     };
-    Some(RegexClassifier::new(name, rules(table)))
+    Some(RegexClassifier::new(name, rules(table)).expect(BUILTINS_VALID))
 }
 
 fn rules(table: &[(&str, SignalKind, Severity)]) -> Vec<PatternRule> {
     table
         .iter()
-        .map(|(pattern, kind, severity)| {
-            PatternRule::new(pattern, kind.clone(), *severity).expect("built-in patterns are valid")
-        })
+        .map(|(pattern, kind, severity)| PatternRule::new(pattern, kind.clone(), *severity))
         .collect()
 }
 
@@ -314,6 +400,42 @@ mod tests {
                 .map(|n| Box::new(builtin(n).unwrap()) as Box<dyn SignalClassifier>)
                 .collect(),
         )
+    }
+
+    #[test]
+    fn parallel_classification_matches_sequential() {
+        let lines: Vec<String> = (0..10_000)
+            .map(|i| match i % 7 {
+                0 => format!("error[E0{i}]: broken"),
+                3 => format!("warning: unused {i}"),
+                5 => format!("test t{i} ... FAILED"),
+                _ => format!("   Compiling crate{i}"),
+            })
+            .collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let sequential = chain(&["cargo", "generic"]).with_parallelism(Parallelism {
+            min_lines: usize::MAX,
+            max_threads: 1,
+        });
+        let parallel = chain(&["cargo", "generic"]).with_parallelism(Parallelism {
+            min_lines: 100,
+            max_threads: 4,
+        });
+        assert!(
+            parallel.threads_for(lines.len()) > 1
+                || std::thread::available_parallelism().map_or(1, std::num::NonZero::get) == 1
+        );
+        let expected = sequential.classify(&BASH, &lines);
+        let signal_lines = (0..10_000).filter(|i| [0, 3, 5].contains(&(i % 7))).count();
+        assert_eq!(expected.len(), signal_lines);
+        assert_eq!(parallel.classify(&BASH, &lines), expected);
+    }
+
+    #[test]
+    fn small_outputs_stay_on_one_thread() {
+        let chain = chain(&["cargo"]);
+        assert_eq!(chain.threads_for(10), 1);
+        assert_eq!(chain.threads_for(0), 1);
     }
 
     #[test]
@@ -350,12 +472,14 @@ mod tests {
     fn one_signal_per_kind_per_line_with_highest_severity() {
         let low = RegexClassifier::new(
             "low",
-            vec![PatternRule::new("x", SignalKind::Error, Severity::Warning).unwrap()],
-        );
+            vec![PatternRule::new("x", SignalKind::Error, Severity::Warning)],
+        )
+        .unwrap();
         let high = RegexClassifier::new(
             "high",
-            vec![PatternRule::new("x", SignalKind::Error, Severity::Fatal).unwrap()],
-        );
+            vec![PatternRule::new("x", SignalKind::Error, Severity::Fatal)],
+        )
+        .unwrap();
         let chain = ClassifierChain::new(vec![Box::new(low), Box::new(high)]);
         let signals = chain.classify(&BASH, &["x"]);
         assert_eq!(signals.len(), 1);

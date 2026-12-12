@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use ctxgraph_core::config::{ConfigLayer, ConfigSource, ResolvedConfig, resolve};
+use ctxgraph_core::traits::OutputStore;
 use ctxgraph_core::{Error, Result};
 use ctxgraph_store::{SqliteOutputStore, StoreOptions};
 
@@ -199,12 +200,14 @@ impl Setup {
         SqliteOutputStore::open(&self.database_path(), &store_options)
     }
 
-    pub fn engine(&self, host: &str, registries: &Registries) -> Result<Engine> {
+    /// The pipeline for `host`; the database is opened on the first trim.
+    pub fn engine(&self, host: &str, registries: Registries) -> Result<Engine> {
+        let setup = self.clone();
         Engine::assemble(
             &self.resolved.config,
             registries,
             host,
-            Box::new(self.open_store()?),
+            Box::new(move || Ok(Box::new(setup.open_store()?) as Box<dyn OutputStore>)),
         )
     }
 }

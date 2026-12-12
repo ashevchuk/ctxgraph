@@ -5,7 +5,8 @@ use rusqlite::Connection;
 
 use crate::storage_error;
 
-const MIGRATIONS: &[&str] = &[r"
+const MIGRATIONS: &[&str] = &[
+    r"
 CREATE TABLE sources (
     id INTEGER PRIMARY KEY,
     host TEXT NOT NULL,
@@ -54,7 +55,38 @@ CREATE TRIGGER chunks_after_delete AFTER DELETE ON chunks BEGIN
     INSERT INTO chunks_words(chunks_words, rowid, text) VALUES ('delete', old.id, old.text);
     INSERT INTO chunks_trigram(chunks_trigram, rowid, text) VALUES ('delete', old.id, old.text);
 END;
-"];
+",
+    // Deferred indexing: chunks are indexed in bulk before a search. A
+    // 'delete' for a row the index never received would corrupt its token
+    // counts, so the delete trigger skips unindexed rows.
+    r"
+ALTER TABLE chunks ADD COLUMN indexed INTEGER NOT NULL DEFAULT 1;
+CREATE INDEX chunks_pending ON chunks(id) WHERE indexed = 0;
+DROP TRIGGER chunks_after_insert;
+DROP TRIGGER chunks_after_delete;
+CREATE TRIGGER chunks_after_delete AFTER DELETE ON chunks WHEN old.indexed = 1 BEGIN
+    INSERT INTO chunks_words(chunks_words, rowid, text) VALUES ('delete', old.id, old.text);
+    INSERT INTO chunks_trigram(chunks_trigram, rowid, text) VALUES ('delete', old.id, old.text);
+END;
+",
+    // Signals grouped per output, kind and severity: `lines` holds the line
+    // numbers, comma-separated and ascending.
+    r"
+CREATE TABLE signal_lines (
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    lines TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    PRIMARY KEY (source_id, kind, severity)
+) WITHOUT ROWID;
+INSERT INTO signal_lines (source_id, kind, severity, lines, count)
+    SELECT source_id, kind, severity, group_concat(line, ','), count(*)
+    FROM (SELECT * FROM signals ORDER BY source_id, kind, severity, line)
+    GROUP BY source_id, kind, severity;
+DROP TABLE signals;
+",
+];
 
 /// Schema version this build writes.
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
@@ -77,4 +109,92 @@ pub fn migrate(conn: &mut Connection) -> ctxgraph_core::Result<()> {
         tx.commit().map_err(storage_error)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn integrity_ok(conn: &Connection) -> bool {
+        ["chunks_words", "chunks_trigram"].iter().all(|table| {
+            conn.execute(
+                &format!("INSERT INTO {table} ({table}, rank) VALUES ('integrity-check', 1)"),
+                [],
+            )
+            .is_ok()
+        })
+    }
+
+    #[test]
+    fn version_one_data_stays_searchable_and_deletable_after_upgrade() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute_batch(
+            "INSERT INTO sources VALUES (1, 'h', 's', NULL, 'Bash', '{}', 0, 1, 12);
+             INSERT INTO chunks (source_id, idx, first_line, last_line, text)
+             VALUES (1, 0, 1, 1, 'legacy error');",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        let version: usize = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let indexed: i64 = conn
+            .query_row("SELECT indexed FROM chunks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            indexed, 1,
+            "rows indexed by the old trigger count as indexed"
+        );
+        let hits: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM chunks_words WHERE chunks_words MATCH 'legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1);
+
+        conn.execute("DELETE FROM sources", []).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON; DELETE FROM chunks;")
+            .unwrap();
+        assert!(integrity_ok(&conn));
+    }
+}
+
+#[cfg(test)]
+mod signal_migration_tests {
+    use super::*;
+
+    #[test]
+    fn version_two_signals_are_grouped_on_upgrade() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.execute_batch(MIGRATIONS[1]).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        conn.execute_batch(
+            "INSERT INTO sources VALUES (1, 'h', 's', NULL, 'Bash', '{}', 0, 9, 90);
+             INSERT INTO signals VALUES (1, 7, 'error', 'error'), (1, 3, 'error', 'error'),
+                                        (1, 5, 'warning', 'warning');",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let rows: Vec<(String, String, i64)> = conn
+            .prepare("SELECT kind, lines, count FROM signal_lines ORDER BY kind")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("error".into(), "3,7".into(), 2),
+                ("warning".into(), "5".into(), 1)
+            ]
+        );
+    }
 }
