@@ -457,6 +457,7 @@ name = "ctxgraph-graph"
 version = "0.0.0"
 dependencies = [
  "blake3",
+ "criterion",
  "ctxgraph-core",
  "ctxgraph-store",
  "ignore",
