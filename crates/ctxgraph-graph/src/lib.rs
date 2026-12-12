@@ -1,6 +1,7 @@
 //! Tree-sitter extractors, indexer and graph algorithms.
 
 pub mod extract;
+pub mod index;
 pub mod languages;
 pub mod lock;
 

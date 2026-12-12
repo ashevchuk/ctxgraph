@@ -101,6 +101,10 @@ impl LockFiles {
         writeln!(file, "{}", path.to_string_lossy()).map_err(|e| io_error(&self.pending, &e))
     }
 
+    pub fn has_queued(&self) -> bool {
+        self.pending.exists()
+    }
+
     /// Takes every queued path, emptying the queue. Paths queued while this
     /// runs land in a fresh queue file and are taken next time.
     pub fn take_queued(&self) -> Result<Vec<PathBuf>> {
