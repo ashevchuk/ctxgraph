@@ -4,6 +4,7 @@ pub mod extract;
 pub mod index;
 pub mod languages;
 pub mod lock;
+pub mod query;
 
 pub use extract::{LanguageSpec, QueryExtractor};
 pub use languages::{BUILTIN_LANGUAGES, builtin, builtin_spec};

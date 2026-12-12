@@ -267,6 +267,9 @@ pub struct GraphConfig {
     /// Tools whose successful call changed a file; the file is re-extracted
     /// after the call.
     pub update_tools: Vec<String>,
+    /// Languages whose code calls each other; a reference resolves only to
+    /// nodes of its own family. A language in no family is its own.
+    pub language_families: Vec<Vec<String>>,
 }
 
 impl Default for GraphConfig {
@@ -289,6 +292,14 @@ impl Default for GraphConfig {
             update_tools: ["Edit", "Write", "MultiEdit", "NotebookEdit"]
                 .map(str::to_owned)
                 .to_vec(),
+            language_families: vec![
+                vec!["c".to_owned(), "cpp".to_owned()],
+                vec![
+                    "javascript".to_owned(),
+                    "typescript".to_owned(),
+                    "tsx".to_owned(),
+                ],
+            ],
         }
     }
 }

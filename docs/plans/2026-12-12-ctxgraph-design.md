@@ -258,7 +258,10 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   name, kind, line). An extractor sees one file, so a call or import of
   something defined elsewhere is stored as a reference by name and
   resolved against `nodes` when queried, as an INFERRED edge. Updating a
-  file then touches only that file's rows.
+  file then touches only that file's rows. A reference resolves only to nodes
+  of its own language family (`graph.language_families`; by default C with
+  C++ and JavaScript with TypeScript and TSX, every other language on its
+  own), so a Rust call does not land on a Python function of the same name.
 - Graph algorithms (paths, neighborhoods, later communities) load the needed
   subgraph into `petgraph`.
 - *Builder's call:* exact schema, indices, FTS tokenizer options.

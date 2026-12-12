@@ -11,6 +11,7 @@ publish.workspace = true
 blake3.workspace = true
 ctxgraph-core.workspace = true
 ignore.workspace = true
+petgraph.workspace = true
 tree-sitter.workspace = true
 tree-sitter-c = { workspace = true, optional = true }
 tree-sitter-cpp = { workspace = true, optional = true }

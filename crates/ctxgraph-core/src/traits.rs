@@ -7,7 +7,8 @@ use crate::Result;
 use crate::config::PluginSpec;
 use crate::event::{Action, Decision, HookEvent, HookKind};
 use crate::graph::{
-    Direction, Edge, EdgeKind, FileGraph, FileRecord, GraphStats, Mention, Node, NodeId,
+    Direction, Edge, EdgeKind, FileGraph, FileRecord, GraphOverview, GraphStats, Mention, Node,
+    NodeId,
 };
 use crate::output::{
     Chunk, LineRange, Manifest, NewSource, PurgeScope, SearchHit, SearchQuery, Selection,
@@ -85,6 +86,9 @@ pub trait GraphStore: Send {
     ) -> Result<Vec<(Edge, Node)>>;
 
     fn stats(&self) -> Result<GraphStats>;
+
+    /// A summary with at most `limit` entries per list.
+    fn overview(&self, limit: usize) -> Result<GraphOverview>;
 }
 
 /// Splits text into line-aligned chunks with stable line numbers.

@@ -1,0 +1,233 @@
+//! Graph queries on the indexed fixture projects.
+
+use std::path::{Path, PathBuf};
+
+use ctxgraph_core::config::GraphConfig;
+use ctxgraph_core::graph::{Direction, EdgeKind, NodeId, NodeKind};
+use ctxgraph_core::traits::Extractor;
+use ctxgraph_graph::index::{IndexOptions, Indexer};
+use ctxgraph_graph::query::{GraphQueries, PathOptions};
+use ctxgraph_graph::{BUILTIN_LANGUAGES, builtin};
+use ctxgraph_store::{SqliteGraphStore, StoreOptions};
+
+struct Indexed {
+    _dir: tempfile::TempDir,
+    store: SqliteGraphStore,
+}
+
+fn indexed() -> Indexed {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteGraphStore::open(&dir.path().join("graph.sqlite"), &StoreOptions::default())
+        .unwrap()
+        .with_language_families(&GraphConfig::default().language_families);
+    let extractors: Vec<Box<dyn Extractor>> = BUILTIN_LANGUAGES
+        .iter()
+        .map(|l| Box::new(builtin(l).unwrap().unwrap()) as Box<dyn Extractor>)
+        .collect();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects");
+    let report = Indexer::new(
+        &root,
+        &store,
+        extractors,
+        IndexOptions {
+            max_file_bytes: 1 << 20,
+        },
+    )
+    .run(&mut |_| {})
+    .unwrap();
+    assert_eq!(report.errors, Vec::new());
+    Indexed { _dir: dir, store }
+}
+
+fn id(text: &str) -> NodeId {
+    NodeId(text.to_owned())
+}
+
+fn ids(nodes: impl IntoIterator<Item = NodeId>) -> Vec<String> {
+    let mut ids: Vec<String> = nodes.into_iter().map(|n| n.0).collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn find_by_name_across_languages() {
+    let graph = indexed();
+    let queries = GraphQueries::new(&graph.store);
+    let parsers = ids(queries
+        .find("Parser", 20)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.id));
+    assert_eq!(
+        parsers,
+        [
+            "cpp/parser.cpp#text::Parser",
+            "javascript/parser.js#Parser",
+            "python/parser.py#Parser",
+            "rust/src/parser.rs#Parser",
+            "typescript/parser.ts#Parser",
+        ]
+    );
+    let qualified = queries.find("text::Parser", 5).unwrap();
+    assert_eq!(qualified.len(), 1);
+    assert_eq!(qualified[0].path, PathBuf::from("cpp/parser.cpp"));
+}
+
+#[test]
+fn outline_shows_members_under_their_type() {
+    let graph = indexed();
+    let outline: Vec<(usize, String, NodeKind)> = GraphQueries::new(&graph.store)
+        .outline(Path::new("rust/src/parser.rs"))
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.depth, e.node.qualified_name, e.node.kind))
+        .collect();
+    assert_eq!(
+        outline,
+        vec![
+            (0, "Parser".into(), NodeKind::Type),
+            (1, "Parser::new".into(), NodeKind::Method),
+            (1, "Parser::parse".into(), NodeKind::Method),
+            (1, "Parser::advance".into(), NodeKind::Method),
+            (0, "Visit".into(), NodeKind::Type),
+            (1, "Parser::visit".into(), NodeKind::Method),
+            (0, "helpers".into(), NodeKind::Module),
+            (1, "helpers::helper".into(), NodeKind::Function),
+        ]
+    );
+    let cpp: Vec<usize> = GraphQueries::new(&graph.store)
+        .outline(Path::new("cpp/parser.cpp"))
+        .unwrap()
+        .into_iter()
+        .map(|e| e.depth)
+        .collect();
+    assert_eq!(cpp, [0, 1, 1, 2, 2, 2]);
+}
+
+#[test]
+fn references_resolve_within_their_language_family() {
+    let graph = indexed();
+    let queries = GraphQueries::new(&graph.store);
+    let callees = |node: &str| {
+        ids(queries
+            .neighbors(&id(node), Direction::Outgoing, &[EdgeKind::Calls])
+            .unwrap()
+            .into_iter()
+            .map(|(_, n)| n.id))
+    };
+    // Python, JavaScript, TypeScript and C also define tokenize.
+    assert_eq!(
+        callees("rust/src/parser.rs#Parser::parse"),
+        [
+            "rust/src/parser.rs#Parser::advance",
+            "rust/src/tok.rs#tokenize"
+        ]
+    );
+    assert_eq!(
+        callees("javascript/parser.js#Parser.parse"),
+        // Name-based within the JavaScript family: both advance methods match.
+        [
+            "javascript/parser.js#Parser.advance",
+            "javascript/tok.js#tokenize",
+            "typescript/parser.ts#Parser.advance",
+            "typescript/tok.ts#tokenize"
+        ]
+    );
+    assert_eq!(
+        callees("c/parser.c#parse"),
+        // C and C++ form one family.
+        [
+            "c/parser.c#advance",
+            "c/tok.h#tokenize",
+            "cpp/parser.cpp#text::Parser::advance",
+            "cpp/tok.hpp#text::tokenize"
+        ]
+    );
+
+    let incoming = ids(queries
+        .neighbors(
+            &id("rust/src/tok.rs#tokenize"),
+            Direction::Incoming,
+            &[EdgeKind::Calls],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|(_, n)| n.id));
+    assert_eq!(incoming, ["rust/src/parser.rs#Parser::parse"]);
+}
+
+#[test]
+fn shortest_paths_follow_the_requested_edges() {
+    let graph = indexed();
+    let queries = GraphQueries::new(&graph.store);
+    let from = id("rust/src/parser.rs#");
+    let to = id("rust/src/tok.rs#tokenize");
+
+    let any = queries
+        .path(&from, &to, &PathOptions::default())
+        .unwrap()
+        .unwrap();
+    let route: Vec<(String, Option<String>)> = any
+        .iter()
+        .map(|s| {
+            (
+                s.node.qualified_name.clone(),
+                s.via.as_ref().map(|e| e.kind.to_string()),
+            )
+        })
+        .collect();
+    // The file imports tokenize directly.
+    assert_eq!(
+        route,
+        vec![
+            ("rust/src/parser.rs".into(), None),
+            ("tokenize".into(), Some("imports".into())),
+        ]
+    );
+
+    let structural = PathOptions {
+        kinds: vec![EdgeKind::Contains, EdgeKind::Calls],
+        ..PathOptions::default()
+    };
+    let via_calls: Vec<String> = queries
+        .path(&from, &to, &structural)
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.node.qualified_name)
+        .collect();
+    assert_eq!(
+        via_calls,
+        ["rust/src/parser.rs", "Parser", "Parser::parse", "tokenize"]
+    );
+
+    let too_short = PathOptions {
+        max_depth: 2,
+        ..structural.clone()
+    };
+    assert_eq!(queries.path(&from, &to, &too_short).unwrap(), None);
+    // Calls point one way.
+    assert_eq!(queries.path(&to, &from, &structural).unwrap(), None);
+    assert_eq!(queries.path(&id("nope"), &to, &structural).unwrap(), None);
+}
+
+#[test]
+fn overview_summarizes_the_project() {
+    let graph = indexed();
+    let overview = GraphQueries::new(&graph.store).overview(5).unwrap();
+    assert_eq!(overview.stats.files, 12);
+    assert_eq!(overview.languages.len(), 5);
+    assert!(
+        overview.languages.iter().all(|(_, files)| *files == 2),
+        "{:?}",
+        overview.languages
+    );
+    assert!(overview.kinds.iter().any(|(k, _)| *k == NodeKind::Method));
+    assert_eq!(overview.largest_files.len(), 5);
+    assert!(overview.largest_files.windows(2).all(|w| w[0].1 >= w[1].1));
+    let uses: Vec<u64> = overview.most_referenced.iter().map(|(_, n)| *n).collect();
+    assert!(
+        !uses.is_empty() && uses.windows(2).all(|w| w[0] >= w[1]),
+        "{uses:?}"
+    );
+}

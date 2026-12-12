@@ -185,6 +185,20 @@ pub struct GraphStats {
     pub references: u64,
 }
 
+/// A summary of the whole graph.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GraphOverview {
+    pub stats: GraphStats,
+    /// Indexed files per language, most first.
+    pub languages: Vec<(String, u64)>,
+    /// Nodes per kind, most first (file nodes excluded).
+    pub kinds: Vec<(NodeKind, u64)>,
+    /// Files with the most nodes.
+    pub largest_files: Vec<(PathBuf, u64)>,
+    /// Nodes with the most incoming references and non-containment edges.
+    pub most_referenced: Vec<(Node, u64)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Outgoing,

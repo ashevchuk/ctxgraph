@@ -220,7 +220,10 @@ impl Setup {
     }
 
     pub fn open_graph_store(&self) -> Result<SqliteGraphStore> {
-        SqliteGraphStore::open(&self.database_path(), &self.store_options()?)
+        Ok(
+            SqliteGraphStore::open(&self.database_path(), &self.store_options()?)?
+                .with_language_families(&self.resolved.config.graph.language_families),
+        )
     }
 
     /// The index lock and edit queue of this project's database.

@@ -20,6 +20,16 @@ wildcards = "deny"
 # Workspace crates refer to each other by path without a version.
 allow-wildcard-paths = true
 
+# petgraph 0.8 depends on hashbrown 0.15 (and its foldhash 0.1) while the
+# rest of the tree uses hashbrown 0.17; both come from approved crates.
+[[bans.skip]]
+crate = "hashbrown@0.15"
+reason = "pulled in by petgraph 0.8"
+
+[[bans.skip]]
+crate = "foldhash@0.1"
+reason = "pulled in by hashbrown 0.15 for petgraph 0.8"
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

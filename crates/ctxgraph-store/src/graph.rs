@@ -1,11 +1,12 @@
 //! [`GraphStore`] on SQLite, in the same database file as the outputs.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use ctxgraph_core::graph::{
-    Confidence, Direction, Edge, EdgeKind, FileGraph, FileRecord, GraphStats, Node, NodeId,
-    NodeKind, Span,
+    Confidence, Direction, Edge, EdgeKind, FileGraph, FileRecord, GraphOverview, GraphStats, Node,
+    NodeId, NodeKind, Span,
 };
 use ctxgraph_core::traits::GraphStore;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -20,13 +21,40 @@ const NODE_COLUMNS: &str = "n.id, n.kind, n.name, n.qualified_name, f.path, \
 #[derive(Debug)]
 pub struct SqliteGraphStore {
     conn: Connection,
+    /// SQL template mapping `{file}.language` to its family key.
+    family_sql: String,
 }
 
 impl SqliteGraphStore {
+    /// Every language is its own family until [`Self::with_language_families`].
     pub fn open(path: &Path, options: &StoreOptions) -> ctxgraph_core::Result<Self> {
         Ok(Self {
             conn: open_database(path, options)?,
+            family_sql: "{file}.language".to_owned(),
         })
+    }
+
+    /// References resolve only to nodes whose file's language is in the
+    /// same family as the referring file's.
+    #[must_use]
+    pub fn with_language_families(mut self, families: &[Vec<String>]) -> Self {
+        let quote = |text: &str| format!("'{}'", text.replace('\'', "''"));
+        let mut cases = String::new();
+        for family in families {
+            let key = quote(&family.join("|"));
+            for language in family {
+                let _ = write!(cases, " WHEN {} THEN {key}", quote(language));
+            }
+        }
+        if !cases.is_empty() {
+            self.family_sql = format!("(CASE {{file}}.language{cases} ELSE {{file}}.language END)");
+        }
+        self
+    }
+
+    /// The family key of the file aliased `alias` in a query.
+    fn family(&self, alias: &str) -> String {
+        self.family_sql.replace("{file}", alias)
     }
 
     fn query_nodes(
@@ -52,8 +80,13 @@ impl SqliteGraphStore {
                 ),
                 format!(
                     "SELECT DISTINCT {NODE_COLUMNS}, r.kind
-                     FROM refs r JOIN nodes n ON n.name = r.name JOIN files f ON f.id = n.file_id
-                     WHERE r.src = ?1"
+                     FROM refs r
+                     JOIN files rf ON rf.id = r.file_id
+                     JOIN nodes n ON n.name = r.name
+                     JOIN files f ON f.id = n.file_id
+                     WHERE r.src = ?1 AND {} = {}",
+                    self.family("f"),
+                    self.family("rf")
                 ),
             )
         } else {
@@ -65,8 +98,14 @@ impl SqliteGraphStore {
                 ),
                 format!(
                     "SELECT DISTINCT {NODE_COLUMNS}, r.kind
-                     FROM refs r JOIN nodes n ON n.id = r.src JOIN files f ON f.id = n.file_id
-                     WHERE r.name = (SELECT name FROM nodes WHERE id = ?1)"
+                     FROM nodes t
+                     JOIN files tf ON tf.id = t.file_id
+                     JOIN refs r ON r.name = t.name
+                     JOIN nodes n ON n.id = r.src
+                     JOIN files f ON f.id = n.file_id
+                     WHERE t.id = ?1 AND {} = {}",
+                    self.family("f"),
+                    self.family("tf")
                 ),
             )
         };
@@ -292,6 +331,69 @@ impl GraphStore for SqliteGraphStore {
             seen.insert((edge.from.clone(), edge.to.clone(), edge.kind.to_string()))
         });
         Ok(found)
+    }
+
+    fn overview(&self, limit: usize) -> ctxgraph_core::Result<GraphOverview> {
+        let pairs = |sql: &str| -> ctxgraph_core::Result<Vec<(String, u64)>> {
+            let mut stmt = self.conn.prepare(sql).map_err(storage_error)?;
+            let rows = stmt
+                .query_map([limit], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                })
+                .map_err(storage_error)?;
+            rows.collect::<Result<_, _>>().map_err(storage_error)
+        };
+        let languages = pairs(
+            "SELECT language, count(*) FROM files GROUP BY language
+             ORDER BY 2 DESC, 1 LIMIT ?1",
+        )?;
+        let kinds = pairs(
+            "SELECT kind, count(*) FROM nodes WHERE kind != 'file' GROUP BY kind
+             ORDER BY 2 DESC, 1 LIMIT ?1",
+        )?
+        .into_iter()
+        .map(|(kind, count)| (NodeKind::from_name(&kind), count))
+        .collect();
+        let largest_files = pairs(
+            "SELECT f.path, count(*) FROM nodes n JOIN files f ON f.id = n.file_id
+             WHERE n.kind != 'file' GROUP BY f.id ORDER BY 2 DESC, 1 LIMIT ?1",
+        )?
+        .into_iter()
+        .map(|(path, count)| (PathBuf::from(path), count))
+        .collect();
+
+        let sql = format!(
+            "SELECT {NODE_COLUMNS},
+                    (SELECT count(*) FROM refs r JOIN files rf ON rf.id = r.file_id
+                     WHERE r.name = n.name AND {} = {})
+                  + (SELECT count(*) FROM edges e WHERE e.dst = n.id AND e.kind != 'contains')
+                    AS uses
+             FROM nodes n JOIN files f ON f.id = n.file_id
+             WHERE n.kind != 'file'
+             ORDER BY uses DESC, n.qualified_name
+             LIMIT ?1",
+            self.family("rf"),
+            self.family("f")
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(storage_error)?;
+        let rows = stmt
+            .query_map([limit], |row| {
+                Ok((node_from_row(row)?, row.get::<_, u64>(9)?))
+            })
+            .map_err(storage_error)?;
+        let most_referenced = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage_error)?
+            .into_iter()
+            .filter(|(_, uses)| *uses > 0)
+            .collect();
+        Ok(GraphOverview {
+            stats: self.stats()?,
+            languages,
+            kinds,
+            largest_files,
+            most_referenced,
+        })
     }
 
     fn stats(&self) -> ctxgraph_core::Result<GraphStats> {
