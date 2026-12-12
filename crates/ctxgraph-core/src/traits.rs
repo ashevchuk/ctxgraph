@@ -1,0 +1,149 @@
+//! Extension points. Each trait has a registry in the engine; configuration
+//! selects and orders implementations by name.
+
+use std::path::Path;
+
+use crate::Result;
+use crate::config::PluginSpec;
+use crate::event::{Action, Decision, HookEvent, HookKind};
+use crate::graph::{Direction, Edge, EdgeKind, FileGraph, Mention, Node, NodeId};
+use crate::output::{
+    Chunk, LineRange, Manifest, NewSource, PurgeScope, SearchHit, SearchQuery, Selection,
+    SelectionInput, SourceId, SourceMeta, StoreStats,
+};
+use crate::signal::{ClassifyContext, Signal};
+
+/// Translates between a host's hook wire format and canonical events.
+pub trait Host: Send + Sync {
+    fn name(&self) -> &str;
+
+    fn decode(&self, kind: HookKind, payload: &[u8]) -> Result<HookEvent>;
+
+    /// Returns the bytes to print, or `None` when the host expects no output.
+    fn encode(&self, event: &HookEvent, decision: &Decision) -> Result<Option<String>>;
+}
+
+/// Storage of full tool outputs.
+pub trait OutputStore: Send {
+    fn put(&self, source: &NewSource<'_>) -> Result<SourceId>;
+
+    fn meta(&self, source: &SourceId) -> Result<Option<SourceMeta>>;
+
+    fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>>;
+
+    /// Lines of a stored output; the range is clamped to the output's length.
+    fn lines(&self, source: &SourceId, range: LineRange) -> Result<Vec<String>>;
+
+    fn stats(&self) -> Result<StoreStats>;
+
+    /// Returns the number of sources removed.
+    fn purge(&self, scope: &PurgeScope) -> Result<u64>;
+}
+
+/// Storage of the code graph.
+pub trait GraphStore: Send {
+    /// Replaces everything previously extracted from `path`.
+    fn replace_file(&self, path: &Path, graph: &FileGraph) -> Result<()>;
+
+    fn remove_file(&self, path: &Path) -> Result<()>;
+
+    fn node(&self, id: &NodeId) -> Result<Option<Node>>;
+
+    fn find_by_name(&self, name: &str, limit: usize) -> Result<Vec<Node>>;
+
+    fn nodes_in_file(&self, path: &Path) -> Result<Vec<Node>>;
+
+    fn neighbors(
+        &self,
+        id: &NodeId,
+        direction: Direction,
+        kinds: &[EdgeKind],
+    ) -> Result<Vec<(Edge, Node)>>;
+
+    /// Shortest path from `from` to `to`, at most `max_depth` edges long.
+    fn path(&self, from: &NodeId, to: &NodeId, max_depth: usize) -> Result<Option<Vec<NodeId>>>;
+}
+
+/// Splits text into line-aligned chunks with stable line numbers.
+pub trait Chunker: Send + Sync {
+    fn name(&self) -> &str;
+
+    fn chunk(&self, text: &str) -> Vec<Chunk>;
+}
+
+/// Recognizes signal lines. Several classifiers run on each line.
+pub trait SignalClassifier: Send + Sync {
+    fn name(&self) -> &str;
+
+    fn classify(&self, context: &ClassifyContext<'_>, line: &str, signals: &mut Vec<Signal>);
+}
+
+/// Chooses which lines to show within a byte budget.
+pub trait Selector: Send + Sync {
+    fn name(&self) -> &str;
+
+    fn select(&self, input: &SelectionInput<'_>) -> Selection;
+}
+
+/// Renders the manifest of hidden content.
+pub trait ManifestRenderer: Send + Sync {
+    fn name(&self) -> &str;
+
+    /// Renders within `budget_bytes`. When the budget is too small, texts are
+    /// dropped before counts.
+    fn render(&self, manifest: &Manifest, budget_bytes: usize) -> String;
+}
+
+/// Decides what to do with an event.
+pub trait Policy: Send + Sync {
+    fn name(&self) -> &str;
+
+    /// `None` means no opinion; the next policy is asked.
+    fn evaluate(&self, event: &HookEvent) -> Result<Option<Action>>;
+}
+
+/// Turns one source file into graph nodes and edges.
+pub trait Extractor: Send + Sync {
+    fn language(&self) -> &str;
+
+    fn extensions(&self) -> &[&str];
+
+    fn extract(&self, path: &Path, source: &[u8]) -> Result<FileGraph>;
+}
+
+/// Finds references to code in output lines and resolves them to nodes.
+pub trait MentionResolver: Send + Sync {
+    fn name(&self) -> &str;
+
+    fn find_mentions(&self, line: &str) -> Vec<Mention>;
+
+    fn resolve(&self, mention: &Mention, graph: &dyn GraphStore) -> Result<Option<NodeId>>;
+}
+
+/// Implementations a plugin contributes.
+#[derive(Default)]
+pub struct LoadedPlugin {
+    pub classifiers: Vec<Box<dyn SignalClassifier>>,
+    pub extractors: Vec<Box<dyn Extractor>>,
+    pub selectors: Vec<Box<dyn Selector>>,
+    pub policies: Vec<Box<dyn Policy>>,
+}
+
+impl std::fmt::Debug for LoadedPlugin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedPlugin")
+            .field("classifiers", &self.classifiers.len())
+            .field("extractors", &self.extractors.len())
+            .field("selectors", &self.selectors.len())
+            .field("policies", &self.policies.len())
+            .finish()
+    }
+}
+
+/// Loads plugins of one kind (WASM or process).
+pub trait PluginHost: Send + Sync {
+    /// The plugin kind this host loads, as written in `plugin.toml`.
+    fn kind(&self) -> &str;
+
+    fn load(&self, spec: &PluginSpec) -> Result<LoadedPlugin>;
+}

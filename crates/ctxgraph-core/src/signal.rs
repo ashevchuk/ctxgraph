@@ -1,0 +1,58 @@
+//! Signals: lines that matter in tool output, such as errors and test summaries.
+
+use std::fmt;
+
+/// What a signal line reports.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SignalKind {
+    Error,
+    Warning,
+    Failure,
+    Panic,
+    TestSummary,
+    /// A kind contributed by a plugin.
+    Custom(String),
+}
+
+impl fmt::Display for SignalKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Error => f.write_str("error"),
+            Self::Warning => f.write_str("warning"),
+            Self::Failure => f.write_str("failure"),
+            Self::Panic => f.write_str("panic"),
+            Self::TestSummary => f.write_str("test-summary"),
+            Self::Custom(name) => f.write_str(name),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Severity {
+    Info,
+    Warning,
+    Error,
+    Fatal,
+}
+
+/// One classification of a line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signal {
+    pub kind: SignalKind,
+    pub severity: Severity,
+}
+
+/// A signal attached to a 1-based line number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineSignal {
+    pub line: u64,
+    pub signal: Signal,
+}
+
+/// What a classifier knows about the tool call that produced a line.
+#[derive(Debug, Clone, Copy)]
+pub struct ClassifyContext<'a> {
+    pub tool_name: &'a str,
+    /// The shell command, for tools that run one.
+    pub command: Option<&'a str>,
+}

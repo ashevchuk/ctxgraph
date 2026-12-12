@@ -1,0 +1,235 @@
+//! Typed configuration. Every field has a built-in default.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::event::{Action, Budget};
+
+const DEFAULT_HOOK_DEADLINE_MS: u64 = 2_000;
+const DEFAULT_TRIM_THRESHOLD_BYTES: usize = 8 * 1024;
+const DEFAULT_SELECTION_BUDGET_BYTES: usize = 6 * 1024;
+const DEFAULT_MANIFEST_BUDGET_BYTES: usize = 2 * 1024;
+const DEFAULT_CHUNK_LINES: usize = 40;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub hook: HookConfig,
+    pub output: OutputConfig,
+    /// Rules in priority order; the first matching rule wins.
+    pub policy: Vec<PolicyRule>,
+    pub storage: StorageConfig,
+    pub log: LogConfig,
+    pub graph: GraphConfig,
+    pub plugins: Vec<PluginSpec>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            hook: HookConfig::default(),
+            output: OutputConfig::default(),
+            policy: vec![PolicyRule {
+                name: Some("trim-large-output".to_owned()),
+                tools: vec!["*".to_owned()],
+                command: None,
+                paths: Vec::new(),
+                min_output_bytes: None,
+                action: ActionSpec::Trim {
+                    selection_budget_bytes: None,
+                    manifest_budget_bytes: None,
+                },
+            }],
+            storage: StorageConfig::default(),
+            log: LogConfig::default(),
+            graph: GraphConfig::default(),
+            plugins: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HookConfig {
+    /// After this long the hook gives up and lets the host proceed unchanged.
+    pub deadline_ms: u64,
+}
+
+impl Default for HookConfig {
+    fn default() -> Self {
+        Self {
+            deadline_ms: DEFAULT_HOOK_DEADLINE_MS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OutputConfig {
+    /// Outputs up to this size pass through untouched.
+    pub trim_threshold_bytes: usize,
+    pub selection_budget_bytes: usize,
+    pub manifest_budget_bytes: usize,
+    pub chunk_lines: usize,
+    pub chunker: String,
+    /// Classifiers by name, in the order they run.
+    pub classifiers: Vec<String>,
+    pub selector: String,
+    pub renderer: String,
+}
+
+impl OutputConfig {
+    pub fn default_budget(&self) -> Budget {
+        Budget {
+            selection_bytes: self.selection_budget_bytes,
+            manifest_bytes: self.manifest_budget_bytes,
+        }
+    }
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        Self {
+            trim_threshold_bytes: DEFAULT_TRIM_THRESHOLD_BYTES,
+            selection_budget_bytes: DEFAULT_SELECTION_BUDGET_BYTES,
+            manifest_budget_bytes: DEFAULT_MANIFEST_BUDGET_BYTES,
+            chunk_lines: DEFAULT_CHUNK_LINES,
+            chunker: "lines".to_owned(),
+            classifiers: [
+                "cargo", "gcc", "cmake", "pytest", "python", "tsc", "eslint", "jest", "node",
+                "generic",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            selector: "default".to_owned(),
+            renderer: "default".to_owned(),
+        }
+    }
+}
+
+/// One policy rule. All given conditions must match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Tool names; `*` matches any tool.
+    #[serde(default = "any_tool")]
+    pub tools: Vec<String>,
+    /// Regular expression matched against the shell command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Glob patterns matched against file paths in the tool input.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Overrides `output.trim_threshold_bytes` for this rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_output_bytes: Option<usize>,
+    pub action: ActionSpec,
+}
+
+fn any_tool() -> Vec<String> {
+    vec!["*".to_owned()]
+}
+
+/// The configured form of an [`Action`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ActionSpec {
+    Pass,
+    Trim {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection_budget_bytes: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manifest_budget_bytes: Option<usize>,
+    },
+    DenyRedirect {
+        message: String,
+    },
+    Outline,
+}
+
+impl ActionSpec {
+    /// Resolves budgets that the rule leaves unset from `output`.
+    pub fn to_action(&self, output: &OutputConfig) -> Action {
+        match self {
+            Self::Pass => Action::Pass,
+            Self::Trim {
+                selection_budget_bytes,
+                manifest_budget_bytes,
+            } => Action::Trim {
+                budget: Budget {
+                    selection_bytes: selection_budget_bytes
+                        .unwrap_or(output.selection_budget_bytes),
+                    manifest_bytes: manifest_budget_bytes.unwrap_or(output.manifest_budget_bytes),
+                },
+            },
+            Self::DenyRedirect { message } => Action::DenyRedirect {
+                message: message.clone(),
+            },
+            Self::Outline => Action::Outline,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StorageConfig {
+    /// Database location; unset means one database per project under the XDG
+    /// data directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LogConfig {
+    pub level: String,
+    /// Error log location; unset means the XDG state directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            level: "warn".to_owned(),
+            path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GraphConfig {
+    pub languages: Vec<String>,
+}
+
+impl Default for GraphConfig {
+    fn default() -> Self {
+        Self {
+            languages: ["c", "cpp", "python", "typescript", "javascript", "rust"]
+                .map(str::to_owned)
+                .to_vec(),
+        }
+    }
+}
+
+/// A plugin to load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSpec {
+    pub name: String,
+    /// Directory holding the plugin and its `plugin.toml`.
+    pub path: PathBuf,
+    /// Capabilities granted to the plugin; none by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+}
+
+fn enabled() -> bool {
+    true
+}

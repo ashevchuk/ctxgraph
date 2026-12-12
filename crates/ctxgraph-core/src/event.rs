@@ -1,0 +1,71 @@
+//! Host-independent hook events and the answers returned to the host.
+
+use std::path::PathBuf;
+
+/// Hook points ctxgraph handles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookKind {
+    PreToolUse,
+    PostToolUse,
+    SessionStart,
+}
+
+/// A hook payload decoded by a [`crate::traits::Host`].
+#[derive(Debug, Clone)]
+pub struct HookEvent {
+    pub host: String,
+    pub kind: HookKind,
+    pub session_id: String,
+    pub tool_use_id: Option<String>,
+    pub tool_name: Option<String>,
+    pub tool_input: serde_json::Value,
+    pub output: Option<ToolOutput>,
+    pub cwd: PathBuf,
+    pub project_root: Option<PathBuf>,
+    /// The undecoded payload; hosts need it to answer in the tool's own shape.
+    pub raw: serde_json::Value,
+}
+
+/// A tool's output as the model would see it, flattened to text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutput {
+    pub text: String,
+    /// Set when the host saved the full output to a file and `text` holds only
+    /// part of it.
+    pub persisted: Option<PersistedOutput>,
+}
+
+/// Full output the host saved to disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedOutput {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+}
+
+/// The answer to a hook event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Let the host proceed unchanged.
+    Allow,
+    /// Show `text` to the model instead of the tool's output.
+    Replace { text: String },
+    /// Refuse the tool call and tell the model why.
+    Deny { reason: String },
+}
+
+/// What a [`crate::traits::Policy`] wants done with an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Pass,
+    Trim { budget: Budget },
+    DenyRedirect { message: String },
+    Outline,
+}
+
+/// Byte budgets for a trimmed output. The manifest budget is separate so the
+/// selection can never crowd out the manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    pub selection_bytes: usize,
+    pub manifest_bytes: usize,
+}
