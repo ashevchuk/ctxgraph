@@ -421,3 +421,26 @@ fn edits_apply_directly_when_no_indexer_runs_and_a_held_lock_blocks_indexing() {
     let report = index_project(&indexer, &locks).unwrap().unwrap();
     assert_eq!(report.extracted, FIXTURE_FILES - 1);
 }
+
+/// Agents name files the way the user sees them, which may go through a
+/// symlink (macOS temporary directories) while the root is canonical.
+#[cfg(unix)]
+#[test]
+fn paths_through_a_symlink_to_the_root_are_inside_it() {
+    let project = Project::new();
+    let root = std::fs::canonicalize(&project.root).unwrap();
+    let link = project.root.with_file_name("link");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    let store = project.store();
+    let indexer = Indexer::new(&root, &store, extractors(), OPTIONS);
+    assert_eq!(
+        indexer.update_file(&link.join("c/parser.c")).unwrap(),
+        FileOutcome::Extracted
+    );
+    assert!(store.file(Path::new("c/parser.c")).unwrap().is_some());
+    std::fs::remove_file(root.join("c/parser.c")).unwrap();
+    assert_eq!(
+        indexer.update_file(&link.join("c/parser.c")).unwrap(),
+        FileOutcome::Removed
+    );
+}

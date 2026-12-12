@@ -116,8 +116,16 @@ impl<'a> Indexer<'a> {
     /// `path` relative to the root with `/` separators, as the graph stores
     /// it; `None` for a path outside the root.
     pub fn relative(&self, path: &Path) -> Option<PathBuf> {
+        let canonical;
         let relative = if path.is_absolute() {
-            path.strip_prefix(&self.root).ok()?
+            if let Ok(relative) = path.strip_prefix(&self.root) {
+                relative
+            } else {
+                // Named through a symlink or a non-canonical form (macOS
+                // `/var`, Windows without `\\?\`): compare canonical paths.
+                canonical = canonical_path(path)?;
+                canonical.strip_prefix(&self.root).ok()?
+            }
         } else {
             path
         };
@@ -314,6 +322,15 @@ pub fn update_or_queue(
     files.queue(&queued)?;
     drain_after_release(indexer, files, &mut report)?;
     Ok(EditOutcome::Queued)
+}
+
+/// The canonical form of `path`; for a file that no longer exists, its
+/// canonical directory joined with its name.
+fn canonical_path(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok().or_else(|| {
+        let parent = std::fs::canonicalize(path.parent()?).ok()?;
+        Some(parent.join(path.file_name()?))
+    })
 }
 
 fn io_error(path: &Path, err: &std::io::Error) -> Error {
