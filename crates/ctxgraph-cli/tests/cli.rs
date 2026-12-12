@@ -303,6 +303,6 @@ fn project_root_through_a_symlink_is_the_same_project() {
         .get_output()
         .stdout
         .clone();
-    assert!(!out.is_empty());
+    assert_ne!(out, Vec::<u8>::new());
     assert!(env.run(&["purge", "--this-project"]).contains("removed 1"));
 }
