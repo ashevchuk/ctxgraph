@@ -1,0 +1,82 @@
+# Security and stored data
+
+ctxgraph keeps a copy of every tool output it trims. This page says what is
+stored, where, who can read it, and how to remove it.
+
+## What is stored
+
+Every output above the trim threshold is stored as it is, in plain text:
+no paths are excluded, nothing is redacted and nothing expires (design
+decision D8). If a tool printed an environment dump, a `.env` file, a
+private key or a token in a log line, that text is in the database.
+
+Each stored output also records the session id, the project root, the tool
+name, the tool input (for Bash, the command line) and the time.
+
+## Where it is and who can read it
+
+The database is one SQLite file per project root, by default under
+`~/.local/share/ctxgraph/projects/` on Linux (platform data directory
+elsewhere; `CTXGRAPH_HOME` or `storage.path` move it). `ctxgraph stats`
+prints the exact path.
+
+ctxgraph creates the database file with mode `0600` and the directories it
+creates with mode `0700`, so only your user can read them. Directories that
+already exist keep their permissions. The SQLite journal files next to the
+database (`-wal`, `-shm`) get the same mode as the database. Windows uses
+the default permissions of your profile directory.
+
+Anything that copies your home directory copies the database too: backups,
+file sync clients, dotfile repositories, container images built from it.
+
+## Removing data
+
+```sh
+ctxgraph purge --source 42        # one stored output
+ctxgraph purge --session <id>     # one agent session
+ctxgraph purge --this-project     # everything for this project root
+ctxgraph purge --all              # everything in this project's database
+```
+
+Deleting the database file removes everything for that project. SQLite
+may leave freed pages in the file until it is rewritten; to be sure deleted
+text is gone from disk, delete the file (and its `-wal` and `-shm`
+companions).
+
+## Keeping it encrypted
+
+ctxgraph does not encrypt the database. To keep it on encrypted storage,
+point it there:
+
+```toml
+# ~/.config/ctxgraph/config.toml
+[storage]
+path = "/mnt/encrypted/ctxgraph/output.sqlite"
+```
+
+or set `CTXGRAPH_STORAGE__PATH`, or put everything under an encrypted
+directory with `CTXGRAPH_HOME`. Full-disk encryption covers the default
+location as well.
+
+## Plugins
+
+Plugins (phases 4 and 5) receive output content: a classifier sees every
+line it classifies, a selector sees the lines it chooses from. WASM plugins
+get no filesystem, network, clock or environment access unless the
+configuration grants it in their `capabilities`. A plugin granted network
+access could send the output it receives anywhere; one granted filesystem
+access could read or write files within what it was granted. Grant only
+what a plugin needs, and only to plugins you trust. Process plugins run as
+your user with your permissions.
+
+## Network
+
+ctxgraph makes no network connections. The Claude Code plugin declares no
+network hosts.
+
+## Settings changes
+
+`ctxgraph setup` edits a Claude Code settings file and saves a backup of
+the original next to ctxgraph's state
+(`~/.local/state/ctxgraph/claude-code-backups/` on Linux). The backup holds
+the settings file's full content, including anything else you keep there.

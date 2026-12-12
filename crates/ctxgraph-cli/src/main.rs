@@ -41,22 +41,30 @@ enum Command {
     Hook {
         /// Host whose protocol to speak, e.g. claude-code.
         host: String,
+        /// Hook point the host is calling.
         event: HookEvent,
     },
     /// Search stored outputs.
     Search {
+        /// Words to find, or a path or identifier fragment.
         text: String,
+        /// Only this stored output.
         #[arg(long)]
         source: Option<String>,
+        /// Only outputs from this agent session.
         #[arg(long)]
         session: Option<String>,
+        /// words: stemmed words, all must occur; substring: fragments of 3+
+        /// characters; auto: words, then substrings to fill the limit.
         #[arg(long, value_enum, default_value_t = Mode::Auto)]
         mode: Mode,
+        /// Most hits to print.
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
     /// Print lines of a stored output.
     Show {
+        /// Id of the stored output, as named in the manifest.
         source: String,
         /// Line range such as 40-80, or a single line.
         #[arg(long)]
@@ -137,13 +145,16 @@ enum Mode {
 #[derive(Debug, Args)]
 #[group(required = true, multiple = false)]
 struct PurgeArgs {
+    /// One stored output.
     #[arg(long)]
     source: Option<String>,
+    /// Everything stored from one agent session.
     #[arg(long)]
     session: Option<String>,
     /// Everything stored for the project root.
     #[arg(long)]
     this_project: bool,
+    /// Everything in the project's database.
     #[arg(long)]
     all: bool,
 }

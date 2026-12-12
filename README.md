@@ -13,11 +13,54 @@ manifest), and `search`, `show`, `stats`, `purge`, `config show` and
 and a Claude Code plugin in `packaging/claude-code/`. Not yet: the code
 graph, plugins.
 
+## Usage
+
+Build and install the binary, then add the hook to Claude Code:
+
+```sh
+cargo install --path crates/ctxgraph-cli
+ctxgraph setup            # user settings; --scope project|local for others
+ctxgraph doctor           # checks configuration, database and pipeline
+```
+
+or load the plugin instead: `claude --plugin-dir packaging/claude-code`
+(with `ctxgraph` on `PATH`). `ctxgraph setup --remove` takes the hook out
+and restores the settings file.
+
+When a tool prints more than 8 KiB, the model sees the most useful lines
+(every kind of error, warning and failure, the head and tail) followed by a
+manifest of what was hidden:
+
+```
+[ctxgraph] Output trimmed: showing 126 of 420 lines (6144 of 15189 bytes). Full output stored as source 1.
+Hidden signals:
+  error: 6 (lines 168-378), first: error: test failed, to rerun pass `--bin demo`
+  failure: 11 (lines 184-394), first: test parser::tests::rejects_garbage ... FAILED
+Summary: test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Retrieve hidden lines:
+  Lines: ctxgraph show 1 --lines A-B
+  Search: ctxgraph search "<text>" --source 1
+```
+
+The full output stays searchable:
+
+```sh
+ctxgraph search "rejects_garbage" --source 1
+ctxgraph show 1 --lines 180-200
+ctxgraph purge --this-project
+```
+
+Stored outputs are kept in plain text until purged; read
+[docs/security.md](docs/security.md) before use.
+
 ## Documents
 
 - [Design](docs/plans/2026-12-12-ctxgraph-design.md)
 - [Implementation plan](docs/plans/2026-12-12-ctxgraph-plan.md)
 - [Claude Code hook behavior](docs/claude-code-hooks.md)
+- [Configuration and commands](docs/configuration.md)
+- [Security and stored data](docs/security.md)
+- [Benchmarks](docs/benchmarks.md)
 
 ## License
 

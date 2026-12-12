@@ -357,3 +357,46 @@ fn setup_into_a_missing_settings_file_and_remove_deletes_it() {
     env.run(&["setup", "--scope", "local", "--remove"]);
     assert!(!settings.exists());
 }
+
+/// Every configuration key and command is documented in
+/// docs/configuration.md; this keeps the document from drifting.
+#[test]
+fn every_config_key_and_command_is_documented() {
+    let doc = std::fs::read_to_string(repo_file("docs/configuration.md")).unwrap();
+    let env = Env::new();
+
+    let config = env.run(&["config", "show"]);
+    let keys: Vec<&str> = config
+        .lines()
+        .map(|line| line.split(" = ").next().unwrap())
+        .collect();
+    assert!(keys.len() > 15, "{config}");
+    let mut missing: Vec<String> = keys
+        .iter()
+        .filter(|key| !doc.contains(&format!("`{key}`")) && !doc.contains(&format!("[[{key}]]")))
+        .map(|key| (*key).to_owned())
+        .collect();
+    for unset_by_default in ["storage.path", "log.path"] {
+        if !doc.contains(&format!("`{unset_by_default}`")) {
+            missing.push(unset_by_default.to_owned());
+        }
+    }
+
+    let help = env.run(&["--help"]);
+    let commands: Vec<&str> = help
+        .lines()
+        .skip_while(|line| !line.starts_with("Commands:"))
+        .skip(1)
+        .take_while(|line| line.starts_with("  "))
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| *name != "help")
+        .collect();
+    assert!(commands.len() >= 8, "{help}");
+    missing.extend(
+        commands
+            .iter()
+            .filter(|name| !doc.contains(&format!("`ctxgraph {name}")))
+            .map(|name| format!("command {name}")),
+    );
+    assert_eq!(missing, Vec::<String>::new());
+}
