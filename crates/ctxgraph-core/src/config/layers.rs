@@ -452,6 +452,69 @@ mod tests {
     }
 
     #[test]
+    fn component_options_merge_across_layers_with_provenance() {
+        let resolved = resolve([
+            user("[components.default]\nhead_lines = 20\ntail_lines = 30\n"),
+            project("[components.default]\ntail_lines = 50\n"),
+        ])
+        .unwrap();
+        let options = &resolved.config.components["default"];
+        assert_eq!(options["head_lines"].as_integer(), Some(20));
+        assert_eq!(options["tail_lines"].as_integer(), Some(50));
+        assert!(matches!(
+            resolved.source_of("components.default.head_lines"),
+            Some(ConfigSource::UserFile(_))
+        ));
+        assert!(matches!(
+            resolved.source_of("components.default.tail_lines"),
+            Some(ConfigSource::ProjectFile(_))
+        ));
+    }
+
+    #[test]
+    fn component_options_can_be_set_from_env() {
+        let resolved = resolve(env(&[("CTXGRAPH_COMPONENTS__DEFAULT__HEAD_LINES", "5")])).unwrap();
+        assert_eq!(
+            resolved.config.components["default"]["head_lines"].as_integer(),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn declarative_classifier_and_plugin_options_parse() {
+        let resolved = resolve([project(
+            r#"
+[output]
+classifiers = ["my-lint", "generic"]
+
+[[classifier]]
+name = "my-lint"
+pattern = '^LINT\[(E|W)\d+\]'
+command = "^my-lint"
+kind = "lint-finding"
+severity = "warning"
+
+[[plugins]]
+name = "graphify"
+path = "/plugins/graphify"
+options = { min_confidence = 0.5 }
+"#,
+        )])
+        .unwrap();
+        let rule = &resolved.config.classifier[0];
+        assert_eq!(rule.name, "my-lint");
+        assert_eq!(rule.tools, vec!["*"]);
+        assert_eq!(rule.severity, crate::signal::Severity::Warning);
+        assert_eq!(
+            crate::signal::SignalKind::from_name(&rule.kind),
+            crate::signal::SignalKind::Custom("lint-finding".into())
+        );
+        let plugin = &resolved.config.plugins[0];
+        assert!(plugin.enabled);
+        assert_eq!(plugin.options["min_confidence"].as_float(), Some(0.5));
+    }
+
+    #[test]
     fn trim_action_takes_unset_budgets_from_output_config() {
         let config = Config::default();
         let action = ActionSpec::Trim {

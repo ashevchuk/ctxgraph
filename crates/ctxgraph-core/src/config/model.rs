@@ -1,10 +1,13 @@
 //! Typed configuration. Every field has a built-in default.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use toml::Table;
 
 use crate::event::{Action, Budget};
+use crate::signal::Severity;
 
 const DEFAULT_HOOK_DEADLINE_MS: u64 = 2_000;
 const DEFAULT_TRIM_THRESHOLD_BYTES: usize = 8 * 1024;
@@ -12,7 +15,7 @@ const DEFAULT_SELECTION_BUDGET_BYTES: usize = 6 * 1024;
 const DEFAULT_MANIFEST_BUDGET_BYTES: usize = 2 * 1024;
 const DEFAULT_CHUNK_LINES: usize = 40;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub hook: HookConfig,
@@ -23,6 +26,11 @@ pub struct Config {
     pub log: LogConfig,
     pub graph: GraphConfig,
     pub plugins: Vec<PluginSpec>,
+    /// Options for implementations, keyed by the name they are registered
+    /// under. Each table is passed to that implementation unchanged.
+    pub components: BTreeMap<String, Table>,
+    /// Classifiers defined by regular expressions.
+    pub classifier: Vec<ClassifierRule>,
 }
 
 impl Default for Config {
@@ -45,6 +53,8 @@ impl Default for Config {
             log: LogConfig::default(),
             graph: GraphConfig::default(),
             plugins: Vec::new(),
+            components: BTreeMap::new(),
+            classifier: Vec::new(),
         }
     }
 }
@@ -217,7 +227,7 @@ impl Default for GraphConfig {
 }
 
 /// A plugin to load.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginSpec {
     pub name: String,
@@ -228,8 +238,31 @@ pub struct PluginSpec {
     pub capabilities: Vec<String>,
     #[serde(default = "enabled")]
     pub enabled: bool,
+    /// Passed to the plugin unchanged.
+    #[serde(default, skip_serializing_if = "Table::is_empty")]
+    pub options: Table,
 }
 
 fn enabled() -> bool {
     true
+}
+
+/// A classifier defined in configuration: lines matching `pattern` get one
+/// signal. It runs only where it is listed in `output.classifiers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassifierRule {
+    pub name: String,
+    /// Regular expression matched against each output line.
+    pub pattern: String,
+    /// Tool names; `*` matches any tool.
+    #[serde(default = "any_tool")]
+    pub tools: Vec<String>,
+    /// Regular expression matched against the shell command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// A built-in kind (`error`, `warning`, `failure`, `panic`,
+    /// `test-summary`) or any other name for a custom kind.
+    pub kind: String,
+    pub severity: Severity,
 }

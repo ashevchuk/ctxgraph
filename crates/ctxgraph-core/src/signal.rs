@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// What a signal line reports.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SignalKind {
@@ -12,6 +14,20 @@ pub enum SignalKind {
     TestSummary,
     /// A kind contributed by a plugin.
     Custom(String),
+}
+
+impl SignalKind {
+    /// Parses a kind name; names that are not built in become `Custom`.
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "error" => Self::Error,
+            "warning" => Self::Warning,
+            "failure" => Self::Failure,
+            "panic" => Self::Panic,
+            "test-summary" => Self::TestSummary,
+            other => Self::Custom(other.to_owned()),
+        }
+    }
 }
 
 impl fmt::Display for SignalKind {
@@ -27,7 +43,8 @@ impl fmt::Display for SignalKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Severity {
     Info,
     Warning,
