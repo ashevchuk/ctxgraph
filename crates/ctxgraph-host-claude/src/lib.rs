@@ -1,6 +1,8 @@
 //! Claude Code hook protocol adapter. The wire format is described in
 //! `docs/claude-code-hooks.md`.
 
+pub mod settings;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

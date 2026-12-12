@@ -16,6 +16,8 @@ anyhow.workspace = true
 clap.workspace = true
 ctxgraph-core.workspace = true
 ctxgraph-engine.workspace = true
+ctxgraph-host-claude.workspace = true
+directories.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true

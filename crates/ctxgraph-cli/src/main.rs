@@ -74,6 +74,40 @@ enum Command {
     Config(ConfigCommand),
     /// Check paths, configuration, database and pipeline.
     Doctor,
+    /// Install ctxgraph's hook into Claude Code settings, or remove it.
+    Setup(SetupArgs),
+}
+
+// Doc comments here are `--help` text, where backticks would be printed.
+#[allow(clippy::doc_markdown)]
+#[derive(Debug, Args)]
+struct SetupArgs {
+    /// Which Claude Code settings file to edit.
+    #[arg(long, value_enum, default_value_t = Scope::User)]
+    scope: Scope,
+    /// Edit this settings file instead of the scope's.
+    #[arg(long)]
+    settings: Option<PathBuf>,
+    /// Binary the hook runs; defaults to this executable.
+    #[arg(long)]
+    binary: Option<PathBuf>,
+    /// Also install the PreToolUse hook, needed only by deny-redirect policies.
+    #[arg(long)]
+    pre_tool_use: bool,
+    /// Remove ctxgraph's hooks, restoring the original file when unchanged.
+    #[arg(long)]
+    remove: bool,
+}
+
+#[allow(clippy::doc_markdown)]
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Scope {
+    /// ~/.claude/settings.json (or under CLAUDE_CONFIG_DIR).
+    User,
+    /// <project>/.claude/settings.json, shared with the team.
+    Project,
+    /// <project>/.claude/settings.local.json, this machine only.
+    Local,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -194,12 +228,16 @@ fn hook(project: Option<PathBuf>, host: &str, event: HookEvent) {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
-    if let Command::Doctor = cli.command {
-        return Ok(doctor(cli.project));
+    match &cli.command {
+        Command::Doctor => return Ok(doctor(cli.project)),
+        Command::Setup(args) => return setup(cli.project, args).map(|()| ExitCode::SUCCESS),
+        _ => {}
     }
     let setup = load(cli.project, None)?;
     match cli.command {
-        Command::Hook { .. } | Command::Doctor => unreachable!("handled before"),
+        Command::Hook { .. } | Command::Doctor | Command::Setup(_) => {
+            unreachable!("handled before")
+        }
         Command::Search {
             text,
             source,
@@ -278,6 +316,72 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Claude Code keeps user settings here unless `CLAUDE_CONFIG_DIR` moves them.
+const CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
+
+fn settings_path(scope: Scope, project: Option<PathBuf>) -> Result<PathBuf> {
+    if let Scope::User = scope {
+        let dir = match std::env::var_os(CLAUDE_CONFIG_DIR) {
+            Some(dir) => PathBuf::from(dir),
+            None => directories::BaseDirs::new()
+                .context("cannot determine the home directory")?
+                .home_dir()
+                .join(".claude"),
+        };
+        return Ok(dir.join("settings.json"));
+    }
+    let cwd = std::env::current_dir().context("cannot read the working directory")?;
+    let root = project_root(project, None, cwd);
+    let file = match scope {
+        Scope::Project => "settings.json",
+        Scope::Local | Scope::User => "settings.local.json",
+    };
+    Ok(root.join(".claude").join(file))
+}
+
+fn setup(project: Option<PathBuf>, args: &SetupArgs) -> Result<()> {
+    use ctxgraph_host_claude::settings::{Backups, Event, Removal, install, uninstall};
+
+    let settings = match &args.settings {
+        Some(path) => path.clone(),
+        None => settings_path(args.scope, project)?,
+    };
+    let backups = Backups::new(paths()?.state_dir.join("claude-code-backups"));
+    if args.remove {
+        match uninstall(&settings, &backups)? {
+            Removal::Restored => println!(
+                "Removed ctxgraph from {}; the file is back to its original content.",
+                settings.display()
+            ),
+            Removal::EntriesRemoved { backup } => println!(
+                "Removed ctxgraph's hooks from {}. The file changed after setup, so the \
+                 original was not restored; its backup is at {}.",
+                settings.display(),
+                backup.display()
+            ),
+            Removal::NothingToDo => println!("No ctxgraph hooks in {}.", settings.display()),
+        }
+        return Ok(());
+    }
+    let binary = match &args.binary {
+        Some(path) => path.clone(),
+        None => std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .context("cannot locate the ctxgraph executable; pass --binary")?,
+    };
+    let mut events = vec![Event::PostToolUse];
+    if args.pre_tool_use {
+        events.push(Event::PreToolUse);
+    }
+    install(&settings, &backups, &binary, &events)?;
+    println!(
+        "Installed the ctxgraph hook into {} (runs {}).",
+        settings.display(),
+        binary.display()
+    );
+    Ok(())
 }
 
 fn parse_range(text: &str) -> Result<LineRange> {

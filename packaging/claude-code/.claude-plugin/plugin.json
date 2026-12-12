@@ -1,0 +1,19 @@
+{
+  "name": "ctxgraph",
+  "displayName": "ctxgraph",
+  "version": "0.0.0",
+  "description": "Trims large tool output into a local index with a manifest of what was hidden",
+  "author": {
+    "name": "Andrew Shevchuk"
+  },
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/ashevchuk/ctxgraph",
+  "keywords": [
+    "context",
+    "tool-output",
+    "hooks"
+  ],
+  "network": {
+    "hosts": []
+  }
+}

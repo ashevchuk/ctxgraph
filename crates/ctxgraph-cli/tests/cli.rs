@@ -306,3 +306,54 @@ fn project_root_through_a_symlink_is_the_same_project() {
     assert_ne!(out, Vec::<u8>::new());
     assert!(env.run(&["purge", "--this-project"]).contains("removed 1"));
 }
+
+#[test]
+fn setup_then_remove_leaves_user_settings_byte_identical() {
+    let env = Env::new();
+    let claude_dir = env.home.with_file_name("claude-config");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    let settings = claude_dir.join("settings.json");
+    let original =
+        b"{\n  \"model\": \"opus\",\n    \"permissions\": {\"allow\": [\"Bash(ls:*)\"]}\n}\n";
+    std::fs::write(&settings, original).unwrap();
+
+    let setup = |args: &[&str]| {
+        let out = env
+            .cmd()
+            .env("CLAUDE_CONFIG_DIR", &claude_dir)
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(out).unwrap()
+    };
+    assert!(setup(&["setup"]).contains("Installed the ctxgraph hook"));
+    let installed: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    let command = installed["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(
+        command.ends_with(" hook claude-code post-tool-use"),
+        "{command}"
+    );
+    assert_eq!(installed["model"], "opus");
+
+    assert!(setup(&["setup", "--remove"]).contains("back to its original content"));
+    assert_eq!(std::fs::read(&settings).unwrap(), original);
+}
+
+#[test]
+fn setup_into_a_missing_settings_file_and_remove_deletes_it() {
+    let env = Env::new();
+    let settings = env.project.join(".claude/settings.local.json");
+    env.run(&["setup", "--scope", "local", "--binary", "/opt/bin/ctxgraph"]);
+    let installed: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(
+        installed["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+        "\"/opt/bin/ctxgraph\" hook claude-code post-tool-use"
+    );
+    env.run(&["setup", "--scope", "local", "--remove"]);
+    assert!(!settings.exists());
+}
