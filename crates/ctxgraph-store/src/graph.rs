@@ -1,12 +1,13 @@
 //! [`GraphStore`] on SQLite, in the same database file as the outputs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use ctxgraph_core::graph::{
-    Confidence, Direction, Edge, EdgeKind, FileGraph, FileRecord, GraphOverview, GraphStats, Node,
-    NodeId, NodeKind, Span,
+    AmbiguousReference, Confidence, Direction, Edge, EdgeKind, FileGraph, FileRecord,
+    GraphOverview, GraphStats, Node, NodeId, NodeKind, ReferenceRules, Resolution, Span,
+    resolve_reference,
 };
 use ctxgraph_core::traits::GraphStore;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -17,12 +18,16 @@ use crate::{sql_int, storage_error};
 const NODE_COLUMNS: &str = "n.id, n.kind, n.name, n.qualified_name, f.path, \
      n.start_byte, n.end_byte, n.start_line, n.end_line";
 
+/// A neighbor and the edge leading to it.
+type Neighbor = (Edge, Node);
+
 /// Code graph storage in one SQLite database file.
 #[derive(Debug)]
 pub struct SqliteGraphStore {
     conn: Connection,
     /// SQL template mapping `{file}.language` to its family key.
     family_sql: String,
+    rules: ReferenceRules,
 }
 
 impl SqliteGraphStore {
@@ -31,7 +36,15 @@ impl SqliteGraphStore {
         Ok(Self {
             conn: open_database(path, options)?,
             family_sql: "{file}.language".to_owned(),
+            rules: ReferenceRules::default(),
         })
+    }
+
+    /// How references resolve to definitions (design D13).
+    #[must_use]
+    pub fn with_reference_rules(mut self, rules: ReferenceRules) -> Self {
+        self.rules = rules;
+        self
     }
 
     /// References resolve only to nodes whose file's language is in the
@@ -69,61 +82,150 @@ impl SqliteGraphStore {
         rows.collect::<Result<_, _>>().map_err(storage_error)
     }
 
+    /// Definitions named `name` in files of language family `family`.
+    fn candidates(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<Node>> {
+        self.query_nodes(
+            &format!(
+                "SELECT {NODE_COLUMNS} FROM nodes n JOIN files f ON f.id = n.file_id
+                 WHERE n.name = ?1 AND n.kind != 'file' AND {} = ?2
+                 ORDER BY f.path, n.start_line, n.qualified_name",
+                self.family("f")
+            ),
+            params![name, family],
+        )
+    }
+
+    /// Edges from the references `id` makes, and the references too
+    /// ambiguous to become edges.
+    fn outgoing_references(
+        &self,
+        id: &NodeId,
+    ) -> ctxgraph_core::Result<(Vec<Neighbor>, Vec<AmbiguousReference>)> {
+        let sql = format!(
+            "SELECT DISTINCT r.name, r.kind, rf.path, {}
+             FROM refs r JOIN files rf ON rf.id = r.file_id
+             WHERE r.src = ?1
+             ORDER BY r.name, r.kind",
+            self.family("rf")
+        );
+        let references: Vec<(String, String, String, String)> = {
+            let mut stmt = self.conn.prepare_cached(&sql).map_err(storage_error)?;
+            let rows = stmt
+                .query_map([&id.0], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .map_err(storage_error)?;
+            rows.collect::<Result<_, _>>().map_err(storage_error)?
+        };
+        let mut candidates: HashMap<(String, String), Vec<Node>> = HashMap::new();
+        let mut edges = Vec::new();
+        let mut ambiguous = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (name, kind, path, family) in references {
+            let key = (name, family);
+            if !candidates.contains_key(&key) {
+                let found = self.candidates(&key.0, &key.1)?;
+                candidates.insert(key.clone(), found);
+            }
+            let kind = EdgeKind::from_name(&kind);
+            match resolve_reference(Path::new(&path), &kind, &candidates[&key], &self.rules) {
+                Resolution::Unresolved => {}
+                Resolution::Ambiguous { candidates } => {
+                    if seen.insert((key.0.clone(), kind.to_string())) {
+                        ambiguous.push(AmbiguousReference {
+                            name: key.0.clone(),
+                            kind,
+                            candidates,
+                        });
+                    }
+                }
+                Resolution::Targets(targets) => {
+                    for target in targets {
+                        if target.id != *id && seen.insert((target.id.0.clone(), kind.to_string()))
+                        {
+                            edges.push((
+                                inferred_edge(id, &target.id, kind.clone()),
+                                target.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok((edges, ambiguous))
+    }
+
+    /// Edges from the references that resolve to `target`.
+    fn incoming_references(&self, target: &Node) -> ctxgraph_core::Result<Vec<(Edge, Node)>> {
+        if target.kind == NodeKind::File {
+            return Ok(Vec::new());
+        }
+        let family: String = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM nodes n JOIN files f ON f.id = n.file_id WHERE n.id = ?1",
+                    self.family("f")
+                ),
+                [&target.id.0],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        let candidates = self.candidates(&target.name, &family)?;
+        let sql = format!(
+            "SELECT DISTINCT {NODE_COLUMNS}, r.kind, rf.path
+             FROM refs r
+             JOIN files rf ON rf.id = r.file_id
+             JOIN nodes n ON n.id = r.src
+             JOIN files f ON f.id = n.file_id
+             WHERE r.name = ?1 AND {} = ?2
+             ORDER BY f.path, n.start_line, n.qualified_name",
+            self.family("rf")
+        );
+        let mut stmt = self.conn.prepare_cached(&sql).map_err(storage_error)?;
+        let rows = stmt
+            .query_map(params![target.name, family], |row| {
+                Ok((
+                    node_from_row(row)?,
+                    EdgeKind::from_name(&row.get::<_, String>(9)?),
+                    row.get::<_, String>(10)?,
+                ))
+            })
+            .map_err(storage_error)?;
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for row in rows {
+            let (source, kind, path) = row.map_err(storage_error)?;
+            if source.id == target.id {
+                continue;
+            }
+            let links_here =
+                match resolve_reference(Path::new(&path), &kind, &candidates, &self.rules) {
+                    Resolution::Targets(targets) => targets.iter().any(|t| t.id == target.id),
+                    Resolution::Unresolved | Resolution::Ambiguous { .. } => false,
+                };
+            if links_here && seen.insert((source.id.0.clone(), kind.to_string())) {
+                out.push((inferred_edge(&source.id, &target.id, kind), source));
+            }
+        }
+        Ok(out)
+    }
+
     /// Adjacent nodes in one direction, with the edges leading to them.
     fn adjacent(&self, id: &NodeId, outgoing: bool) -> ctxgraph_core::Result<Vec<(Edge, Node)>> {
-        let (edge_sql, ref_sql) = if outgoing {
-            (
-                format!(
-                    "SELECT {NODE_COLUMNS}, e.kind, e.confidence, e.origin
-                     FROM edges e JOIN nodes n ON n.id = e.dst JOIN files f ON f.id = n.file_id
-                     WHERE e.src = ?1"
-                ),
-                format!(
-                    "SELECT DISTINCT {NODE_COLUMNS}, r.kind
-                     FROM refs r
-                     JOIN files rf ON rf.id = r.file_id
-                     JOIN nodes n ON n.name = r.name
-                     JOIN files f ON f.id = n.file_id
-                     WHERE r.src = ?1 AND {} = {}",
-                    self.family("f"),
-                    self.family("rf")
-                ),
+        let edge_sql = if outgoing {
+            format!(
+                "SELECT {NODE_COLUMNS}, e.kind, e.confidence, e.origin
+                 FROM edges e JOIN nodes n ON n.id = e.dst JOIN files f ON f.id = n.file_id
+                 WHERE e.src = ?1"
             )
         } else {
-            (
-                format!(
-                    "SELECT {NODE_COLUMNS}, e.kind, e.confidence, e.origin
-                     FROM edges e JOIN nodes n ON n.id = e.src JOIN files f ON f.id = n.file_id
-                     WHERE e.dst = ?1"
-                ),
-                format!(
-                    "SELECT DISTINCT {NODE_COLUMNS}, r.kind
-                     FROM nodes t
-                     JOIN files tf ON tf.id = t.file_id
-                     JOIN refs r ON r.name = t.name
-                     JOIN nodes n ON n.id = r.src
-                     JOIN files f ON f.id = n.file_id
-                     WHERE t.id = ?1 AND {} = {}",
-                    self.family("f"),
-                    self.family("tf")
-                ),
+            format!(
+                "SELECT {NODE_COLUMNS}, e.kind, e.confidence, e.origin
+                 FROM edges e JOIN nodes n ON n.id = e.src JOIN files f ON f.id = n.file_id
+                 WHERE e.dst = ?1"
             )
         };
-        let edge = |other: &NodeId, kind: EdgeKind, confidence, origin| {
-            let (from, to) = if outgoing {
-                (id.clone(), other.clone())
-            } else {
-                (other.clone(), id.clone())
-            };
-            Edge {
-                from,
-                to,
-                kind,
-                confidence,
-                origin,
-            }
-        };
-
         let mut out = Vec::new();
         let mut stmt = self.conn.prepare_cached(&edge_sql).map_err(storage_error)?;
         let rows = stmt
@@ -137,25 +239,99 @@ impl SqliteGraphStore {
             .map_err(storage_error)?;
         for row in rows {
             let (node, kind, confidence, origin) = row.map_err(storage_error)?;
-            out.push((edge(&node.id, kind, confidence, origin), node));
+            let (from, to) = if outgoing {
+                (id.clone(), node.id.clone())
+            } else {
+                (node.id.clone(), id.clone())
+            };
+            out.push((
+                Edge {
+                    from,
+                    to,
+                    kind,
+                    confidence,
+                    origin,
+                },
+                node,
+            ));
         }
+        if outgoing {
+            out.extend(self.outgoing_references(id)?.0);
+        } else if let Some(target) = self.node(id)? {
+            out.extend(self.incoming_references(&target)?);
+        }
+        Ok(out)
+    }
 
-        let mut stmt = self.conn.prepare_cached(&ref_sql).map_err(storage_error)?;
+    /// Resolved references per target node id, counted per reference row.
+    fn reference_counts(
+        &self,
+    ) -> ctxgraph_core::Result<(HashMap<String, u64>, HashMap<String, Node>)> {
+        let mut nodes_by_id = HashMap::new();
+        let mut candidates: HashMap<(String, String), Vec<Node>> = HashMap::new();
+        {
+            let sql = format!(
+                "SELECT {NODE_COLUMNS}, {} FROM nodes n JOIN files f ON f.id = n.file_id
+                 WHERE n.kind != 'file'
+                 ORDER BY f.path, n.start_line, n.qualified_name",
+                self.family("f")
+            );
+            let mut stmt = self.conn.prepare(&sql).map_err(storage_error)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((node_from_row(row)?, row.get::<_, String>(9)?))
+                })
+                .map_err(storage_error)?;
+            for row in rows {
+                let (node, family) = row.map_err(storage_error)?;
+                nodes_by_id.insert(node.id.0.clone(), node.clone());
+                candidates
+                    .entry((node.name.clone(), family))
+                    .or_default()
+                    .push(node);
+            }
+        }
+        let mut counts: HashMap<String, u64> = HashMap::new();
+        let sql = format!(
+            "SELECT r.name, rf.path, {}, r.src, r.kind FROM refs r JOIN files rf ON rf.id = r.file_id",
+            self.family("rf")
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(storage_error)?;
         let rows = stmt
-            .query_map([&id.0], |row| {
+            .query_map([], |row| {
                 Ok((
-                    node_from_row(row)?,
-                    EdgeKind::from_name(&row.get::<_, String>(9)?),
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    EdgeKind::from_name(&row.get::<_, String>(4)?),
                 ))
             })
             .map_err(storage_error)?;
         for row in rows {
-            let (node, kind) = row.map_err(storage_error)?;
-            if node.id != *id {
-                out.push((edge(&node.id, kind, Confidence::Inferred, None), node));
+            let (name, path, family, source, kind) = row.map_err(storage_error)?;
+            let Some(found) = candidates.get(&(name, family)) else {
+                continue;
+            };
+            if let Resolution::Targets(targets) =
+                resolve_reference(Path::new(&path), &kind, found, &self.rules)
+            {
+                for target in targets.into_iter().filter(|t| t.id.0 != source) {
+                    *counts.entry(target.id.0.clone()).or_default() += 1;
+                }
             }
         }
-        Ok(out)
+        Ok((counts, nodes_by_id))
+    }
+}
+
+fn inferred_edge(from: &NodeId, to: &NodeId, kind: EdgeKind) -> Edge {
+    Edge {
+        from: from.clone(),
+        to: to.clone(),
+        kind,
+        confidence: Confidence::Inferred,
+        origin: None,
     }
 }
 
@@ -333,6 +509,10 @@ impl GraphStore for SqliteGraphStore {
         Ok(found)
     }
 
+    fn ambiguous_references(&self, id: &NodeId) -> ctxgraph_core::Result<Vec<AmbiguousReference>> {
+        Ok(self.outgoing_references(id)?.1)
+    }
+
     fn overview(&self, limit: usize) -> ctxgraph_core::Result<GraphOverview> {
         let pairs = |sql: &str| -> ctxgraph_core::Result<Vec<(String, u64)>> {
             let mut stmt = self.conn.prepare(sql).map_err(storage_error)?;
@@ -362,31 +542,34 @@ impl GraphStore for SqliteGraphStore {
         .map(|(path, count)| (PathBuf::from(path), count))
         .collect();
 
-        let sql = format!(
-            "SELECT {NODE_COLUMNS},
-                    (SELECT count(*) FROM refs r JOIN files rf ON rf.id = r.file_id
-                     WHERE r.name = n.name AND {} = {})
-                  + (SELECT count(*) FROM edges e WHERE e.dst = n.id AND e.kind != 'contains')
-                    AS uses
-             FROM nodes n JOIN files f ON f.id = n.file_id
-             WHERE n.kind != 'file'
-             ORDER BY uses DESC, n.qualified_name
-             LIMIT ?1",
-            self.family("rf"),
-            self.family("f")
-        );
-        let mut stmt = self.conn.prepare(&sql).map_err(storage_error)?;
-        let rows = stmt
-            .query_map([sql_int(limit)], |row| {
-                Ok((node_from_row(row)?, row.get::<_, u64>(9)?))
-            })
-            .map_err(storage_error)?;
-        let most_referenced = rows
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(storage_error)?
+        let (mut uses, nodes) = self.reference_counts()?;
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT dst, count(*) FROM edges WHERE kind != 'contains' GROUP BY dst")
+                .map_err(storage_error)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                })
+                .map_err(storage_error)?;
+            for row in rows {
+                let (id, count) = row.map_err(storage_error)?;
+                *uses.entry(id).or_default() += count;
+            }
+        }
+        let mut ranked: Vec<(Node, u64)> = uses
             .into_iter()
-            .filter(|(_, uses)| *uses > 0)
+            .filter(|(_, count)| *count > 0)
+            .filter_map(|(id, count)| Some((nodes.get(&id)?.clone(), count)))
             .collect();
+        ranked.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.qualified_name.cmp(&b.0.qualified_name))
+                .then_with(|| a.0.path.cmp(&b.0.path))
+        });
+        ranked.truncate(limit);
+        let most_referenced = ranked;
         Ok(GraphOverview {
             stats: self.stats()?,
             languages,

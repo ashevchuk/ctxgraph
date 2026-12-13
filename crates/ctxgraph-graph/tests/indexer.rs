@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use ctxgraph_core::Result;
 use ctxgraph_core::graph::{
-    Direction, Edge, EdgeKind, FileGraph, FileRecord, GraphOverview, GraphStats, Node, NodeId,
+    AmbiguousReference, Direction, Edge, EdgeKind, FileGraph, FileRecord, GraphOverview,
+    GraphStats, Node, NodeId,
 };
 use ctxgraph_core::traits::{Extractor, GraphStore};
 use ctxgraph_graph::index::{
@@ -118,6 +119,9 @@ impl GraphStore for CountingStore {
     }
     fn neighbors(&self, id: &NodeId, d: Direction, k: &[EdgeKind]) -> Result<Vec<(Edge, Node)>> {
         self.inner.neighbors(id, d, k)
+    }
+    fn ambiguous_references(&self, id: &NodeId) -> Result<Vec<AmbiguousReference>> {
+        self.inner.ambiguous_references(id)
     }
     fn stats(&self) -> Result<GraphStats> {
         self.inner.stats()

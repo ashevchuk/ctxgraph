@@ -63,6 +63,21 @@ pub enum EdgeKind {
 }
 
 impl EdgeKind {
+    /// Whether a reference of this kind can point at a node of `target`'s
+    /// kind: a call names something callable (a class is called to
+    /// construct it), inheritance names a type. Plugin kinds are allowed.
+    pub fn can_target(&self, target: &NodeKind) -> bool {
+        match (self, target) {
+            (_, NodeKind::File) => false,
+            (Self::Calls, kind) => matches!(
+                kind,
+                NodeKind::Function | NodeKind::Method | NodeKind::Type | NodeKind::Custom(_)
+            ),
+            (Self::Inherits, kind) => matches!(kind, NodeKind::Type | NodeKind::Custom(_)),
+            _ => true,
+        }
+    }
+
     /// Parses a kind name; names that are not built in become `Custom`.
     pub fn from_name(name: &str) -> Self {
         match name {
@@ -215,4 +230,247 @@ pub enum Mention {
         column: Option<u64>,
     },
     Symbol(String),
+}
+
+/// Where a reference looks for the definitions of its name (D13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReferenceScope {
+    /// The referring file.
+    File,
+    /// Files in the referring file's directory.
+    Directory,
+    /// Every file of the language family.
+    Project,
+}
+
+/// How references resolve to definitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferenceRules {
+    /// Scopes tried in order; the first holding any candidate decides.
+    pub scopes: Vec<ReferenceScope>,
+    /// More candidates than this in the deciding scope leaves the
+    /// reference ambiguous.
+    pub max_candidates: usize,
+}
+
+impl Default for ReferenceRules {
+    fn default() -> Self {
+        Self {
+            scopes: vec![
+                ReferenceScope::File,
+                ReferenceScope::Directory,
+                ReferenceScope::Project,
+            ],
+            max_candidates: 3,
+        }
+    }
+}
+
+/// What one reference resolves to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolution<'a> {
+    /// No definition of the name in any scope.
+    Unresolved,
+    /// The definitions it links to.
+    Targets(Vec<&'a Node>),
+    /// Too many definitions in the nearest scope holding any.
+    Ambiguous { candidates: usize },
+}
+
+/// A reference whose name has too many definitions to link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmbiguousReference {
+    pub name: String,
+    pub kind: EdgeKind,
+    pub candidates: usize,
+}
+
+/// Resolves a reference of `kind` made in `from` (a project-relative path
+/// with `/` separators, as stored) among `candidates`: the definitions of
+/// its name in its language family. Candidates the kind cannot point at
+/// ([`EdgeKind::can_target`]) are ignored.
+pub fn resolve_reference<'a>(
+    from: &std::path::Path,
+    kind: &EdgeKind,
+    candidates: &'a [Node],
+    rules: &ReferenceRules,
+) -> Resolution<'a> {
+    let directory = from.parent();
+    for scope in &rules.scopes {
+        let in_scope: Vec<&Node> = candidates
+            .iter()
+            .filter(|node| kind.can_target(&node.kind))
+            .filter(|node| match scope {
+                ReferenceScope::File => node.path == from,
+                ReferenceScope::Directory => node.path.parent() == directory,
+                ReferenceScope::Project => true,
+            })
+            .collect();
+        if in_scope.is_empty() {
+            continue;
+        }
+        return if in_scope.len() > rules.max_candidates {
+            Resolution::Ambiguous {
+                candidates: in_scope.len(),
+            }
+        } else {
+            Resolution::Targets(in_scope)
+        };
+    }
+    Resolution::Unresolved
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn def(path: &str, name: &str) -> Node {
+        Node {
+            id: NodeId(format!("{path}#{name}")),
+            kind: NodeKind::Function,
+            name: name.to_owned(),
+            qualified_name: name.to_owned(),
+            path: PathBuf::from(path),
+            span: Span {
+                start_byte: 0,
+                end_byte: 1,
+                start_line: 1,
+                end_line: 1,
+            },
+        }
+    }
+
+    fn ids(resolution: &Resolution<'_>) -> Vec<String> {
+        match resolution {
+            Resolution::Targets(nodes) => nodes.iter().map(|n| n.id.0.clone()).collect(),
+            other => panic!("not targets: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_nearest_scope_with_a_definition_decides() {
+        let rules = ReferenceRules::default();
+        let candidates = [def("a/x.rs", "f"), def("a/y.rs", "f"), def("b/z.rs", "f")];
+        let from = |p: &str| {
+            resolve_reference(
+                std::path::Path::new(p),
+                &EdgeKind::Calls,
+                &candidates,
+                &rules,
+            )
+        };
+        assert_eq!(ids(&from("a/x.rs")), ["a/x.rs#f"]);
+        assert_eq!(ids(&from("a/w.rs")), ["a/x.rs#f", "a/y.rs#f"]);
+        assert_eq!(ids(&from("b/q.rs")), ["b/z.rs#f"]);
+        assert_eq!(ids(&from("c/q.rs")).len(), 3);
+        assert_eq!(
+            resolve_reference(
+                std::path::Path::new("a/x.rs"),
+                &EdgeKind::Calls,
+                &[],
+                &rules
+            ),
+            Resolution::Unresolved
+        );
+    }
+
+    #[test]
+    fn too_many_candidates_in_the_deciding_scope_is_ambiguous() {
+        let candidates: Vec<Node> = (0..5).map(|i| def(&format!("d{i}/m.rs"), "new")).collect();
+        let rules = ReferenceRules::default();
+        assert_eq!(
+            resolve_reference(
+                std::path::Path::new("x/main.rs"),
+                &EdgeKind::Calls,
+                &candidates,
+                &rules
+            ),
+            Resolution::Ambiguous { candidates: 5 }
+        );
+        // A nearer scope with few candidates still links.
+        assert_eq!(
+            ids(&resolve_reference(
+                std::path::Path::new("d3/n.rs"),
+                &EdgeKind::Calls,
+                &candidates,
+                &rules
+            )),
+            ["d3/m.rs#new"]
+        );
+        let wide = ReferenceRules {
+            max_candidates: 5,
+            ..rules
+        };
+        assert_eq!(
+            ids(&resolve_reference(
+                std::path::Path::new("x/main.rs"),
+                &EdgeKind::Calls,
+                &candidates,
+                &wide
+            ))
+            .len(),
+            5
+        );
+    }
+
+    #[test]
+    fn a_reference_ignores_definitions_its_kind_cannot_name() {
+        let mut module = def("a/x.rs", "map");
+        module.kind = NodeKind::Module;
+        let function = def("b/y.rs", "map");
+        let rules = ReferenceRules::default();
+        let candidates = [module, function];
+        let from = std::path::Path::new("a/z.rs");
+        // A call skips the module, even in the nearer directory.
+        assert_eq!(
+            ids(&resolve_reference(
+                from,
+                &EdgeKind::Calls,
+                &candidates,
+                &rules
+            )),
+            ["b/y.rs#map"]
+        );
+        assert_eq!(
+            ids(&resolve_reference(
+                from,
+                &EdgeKind::Imports,
+                &candidates,
+                &rules
+            )),
+            ["a/x.rs#map"]
+        );
+        assert_eq!(
+            resolve_reference(from, &EdgeKind::Inherits, &candidates, &rules),
+            Resolution::Unresolved
+        );
+    }
+
+    #[test]
+    fn only_the_configured_scopes_are_tried() {
+        let candidates = [def("a/x.rs", "f"), def("b/z.rs", "f")];
+        let file_only = ReferenceRules {
+            scopes: vec![ReferenceScope::File],
+            max_candidates: 3,
+        };
+        assert_eq!(
+            resolve_reference(
+                std::path::Path::new("a/y.rs"),
+                &EdgeKind::Calls,
+                &candidates,
+                &file_only
+            ),
+            Resolution::Unresolved
+        );
+        assert_eq!(
+            ids(&resolve_reference(
+                std::path::Path::new("a/x.rs"),
+                &EdgeKind::Calls,
+                &candidates,
+                &file_only
+            )),
+            ["a/x.rs#f"]
+        );
+    }
 }

@@ -233,6 +233,18 @@ pub fn graph_neighbors(
     if neighbors.len() > limit {
         let _ = writeln!(out, "  … {} more", neighbors.len() - limit);
     }
+    if direction != Direction::Incoming {
+        let max = setup.resolved.config.graph.max_reference_candidates;
+        for reference in store.ambiguous_references(&center.id)? {
+            if kinds.is_empty() || kinds.contains(&reference.kind) {
+                let _ = writeln!(
+                    out,
+                    "  -> {} {}: ambiguous, {} definitions of that name (more than {max}); not linked",
+                    reference.kind, reference.name, reference.candidates
+                );
+            }
+        }
+    }
     Ok(out)
 }
 

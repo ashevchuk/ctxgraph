@@ -122,6 +122,14 @@ benchmarks, CI, lints.
   (9 to 85 ms per language) and a full parse, so the single-file update
   budget of section 8 is met through a daemon that keeps compiled queries
   and parse trees. Process plugins still follow the WASM plugins.
+- D13. A reference resolves by proximity with a limit: to the definitions
+  of its name in the referring file, else in the file's directory, else in
+  the project (within its language family), taking the first of these
+  scopes that has any; when that scope holds more than
+  `graph.max_reference_candidates` (3) definitions, the reference makes no
+  edge and queries report it as ambiguous with its candidate count. Name
+  matching across a whole project made most inferred edges false on real
+  code (every call of `new` linked to every `new`).
 
 ## 4. Approaches considered
 
@@ -262,6 +270,22 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   of its own language family (`graph.language_families`; by default C with
   C++ and JavaScript with TypeScript and TSX, every other language on its
   own), so a Rust call does not land on a Python function of the same name.
+- Within the family, resolution follows D13: the scopes in
+  `graph.reference_scopes` (default `file`, `directory`, `project`) are
+  tried in order and the first holding any definition of the name decides;
+  more than `graph.max_reference_candidates` there leaves the reference
+  ambiguous, without edges, and `neighbors` lists it with its candidate
+  count. File nodes are never targets, and a reference only considers
+  definitions its kind can name: a call names a function, method or type
+  (a class is called to construct it), inheritance names a type, other
+  kinds name anything (`EdgeKind::can_target`). "Most referenced" counts
+  resolved references only.
+- Known limit: resolution has names, not types. A method call on a value
+  of a library type (`items.append(x)` in Python, `.clone()` in Rust)
+  still links to the project's only definition of that name when there is
+  one; proximity keeps such links rare inside a module but not across it. Resolution happens in Rust over the candidates SQL
+  returns, so the scope rules stay in one function
+  (`ctxgraph_core::graph::resolve_reference`) shared by every query.
 - Graph algorithms (paths, neighborhoods, later communities) load the needed
   subgraph into `petgraph`.
 - *Builder's call:* exact schema, indices, FTS tokenizer options.
@@ -500,6 +524,8 @@ or releases without an explicit request.
 - Runner admission rule: allow-match required, any deny/ask match refuses,
   unparseable commands and settings refuse (section 5.9).
 - Database file permissions `0600`/`0700` (section 5.10).
+- Within D13: references only target definitions their kind can name
+  (section 5.4), and the defaults `file`, `directory`, `project` and 3.
 - Graph built with tree-sitter, deterministic; LLM enrichment only via plugin.
 - Database location: XDG data dir, one database per project root, overridable.
 - Performance budgets in section 8.

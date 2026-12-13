@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use toml::Table;
 
 use crate::event::{Action, Budget};
+use crate::graph::{ReferenceRules, ReferenceScope};
 use crate::signal::Severity;
 
 const DEFAULT_HOOK_DEADLINE_MS: u64 = 2_000;
@@ -313,6 +314,21 @@ pub struct GraphConfig {
     pub mention_resolver: String,
     /// Most definitions listed in a file outline.
     pub outline_max_entries: usize,
+    /// Where a reference looks for definitions of its name, nearest first;
+    /// the first scope holding any decides (design D13).
+    pub reference_scopes: Vec<ReferenceScope>,
+    /// More definitions than this in the deciding scope leave a reference
+    /// ambiguous, without edges.
+    pub max_reference_candidates: usize,
+}
+
+impl GraphConfig {
+    pub fn reference_rules(&self) -> ReferenceRules {
+        ReferenceRules {
+            scopes: self.reference_scopes.clone(),
+            max_candidates: self.max_reference_candidates,
+        }
+    }
 }
 
 impl Default for GraphConfig {
@@ -337,6 +353,8 @@ impl Default for GraphConfig {
                 .to_vec(),
             mention_resolver: "default".to_owned(),
             outline_max_entries: DEFAULT_OUTLINE_MAX_ENTRIES,
+            reference_scopes: ReferenceRules::default().scopes,
+            max_reference_candidates: ReferenceRules::default().max_candidates,
             language_families: vec![
                 vec!["c".to_owned(), "cpp".to_owned()],
                 vec![

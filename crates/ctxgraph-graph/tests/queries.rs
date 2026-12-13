@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use ctxgraph_core::config::GraphConfig;
-use ctxgraph_core::graph::{Direction, EdgeKind, NodeId, NodeKind};
-use ctxgraph_core::traits::Extractor;
+use ctxgraph_core::graph::{Direction, EdgeKind, NodeId, NodeKind, ReferenceRules, ReferenceScope};
+use ctxgraph_core::traits::{Extractor, GraphStore};
 use ctxgraph_graph::index::{IndexOptions, Indexer};
 use ctxgraph_graph::query::{GraphQueries, PathOptions};
 use ctxgraph_graph::{BUILTIN_LANGUAGES, builtin};
@@ -16,10 +16,15 @@ struct Indexed {
 }
 
 fn indexed() -> Indexed {
+    indexed_with(ReferenceRules::default())
+}
+
+fn indexed_with(rules: ReferenceRules) -> Indexed {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteGraphStore::open(&dir.path().join("graph.sqlite"), &StoreOptions::default())
         .unwrap()
-        .with_language_families(&GraphConfig::default().language_families);
+        .with_language_families(&GraphConfig::default().language_families)
+        .with_reference_rules(rules);
     let extractors: Vec<Box<dyn Extractor>> = BUILTIN_LANGUAGES
         .iter()
         .map(|l| Box::new(builtin(l).unwrap().unwrap()) as Box<dyn Extractor>)
@@ -106,7 +111,12 @@ fn outline_shows_members_under_their_type() {
 
 #[test]
 fn references_resolve_within_their_language_family() {
-    let graph = indexed();
+    // Project scope only, so that every definition of the name in the
+    // family is a candidate and the family alone decides.
+    let graph = indexed_with(ReferenceRules {
+        scopes: vec![ReferenceScope::Project],
+        max_candidates: 10,
+    });
     let queries = GraphQueries::new(&graph.store);
     let callees = |node: &str| {
         ids(queries
@@ -154,6 +164,82 @@ fn references_resolve_within_their_language_family() {
         .into_iter()
         .map(|(_, n)| n.id));
     assert_eq!(incoming, ["rust/src/parser.rs#Parser::parse"]);
+}
+
+#[test]
+fn references_resolve_to_the_nearest_definitions() {
+    let graph = indexed();
+    let queries = GraphQueries::new(&graph.store);
+    let callees = |node: &str| {
+        ids(queries
+            .neighbors(&id(node), Direction::Outgoing, &[EdgeKind::Calls])
+            .unwrap()
+            .into_iter()
+            .map(|(_, n)| n.id))
+    };
+    // advance is defined in the same file, tokenize in the same directory;
+    // the TypeScript and C++ definitions of the same family are farther.
+    assert_eq!(
+        callees("javascript/parser.js#Parser.parse"),
+        [
+            "javascript/parser.js#Parser.advance",
+            "javascript/tok.js#tokenize"
+        ]
+    );
+    assert_eq!(
+        callees("c/parser.c#parse"),
+        ["c/parser.c#advance", "c/tok.h#tokenize"]
+    );
+    let ts_tokenize_users = ids(queries
+        .neighbors(
+            &id("typescript/tok.ts#tokenize"),
+            Direction::Incoming,
+            &[EdgeKind::Calls],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|(_, n)| n.id));
+    assert_eq!(ts_tokenize_users, ["typescript/parser.ts#Parser.parse"]);
+}
+
+#[test]
+fn a_name_with_too_many_definitions_is_reported_not_linked() {
+    // With one candidate allowed, a project-wide name in the JavaScript
+    // family (two tokenize definitions) is ambiguous.
+    let graph = indexed_with(ReferenceRules {
+        scopes: vec![ReferenceScope::Project],
+        max_candidates: 1,
+    });
+    let queries = GraphQueries::new(&graph.store);
+    let parse = id("javascript/parser.js#Parser.parse");
+    let callees = ids(queries
+        .neighbors(&parse, Direction::Outgoing, &[EdgeKind::Calls])
+        .unwrap()
+        .into_iter()
+        .map(|(_, n)| n.id));
+    assert_eq!(callees, Vec::<String>::new());
+    let ambiguous: Vec<(String, usize)> = graph
+        .store
+        .ambiguous_references(&parse)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.kind == EdgeKind::Calls)
+        .map(|r| (r.name, r.candidates))
+        .collect();
+    assert_eq!(
+        ambiguous,
+        [("advance".to_owned(), 2), ("tokenize".to_owned(), 2)]
+    );
+    // Neither tokenize counts as referenced.
+    let overview = graph.store.overview(50).unwrap();
+    assert!(
+        !overview
+            .most_referenced
+            .iter()
+            .any(|(n, _)| n.name == "tokenize" && n.path.starts_with("javascript")),
+        "{:?}",
+        overview.most_referenced
+    );
 }
 
 #[test]

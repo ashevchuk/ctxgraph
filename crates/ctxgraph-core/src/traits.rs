@@ -7,8 +7,8 @@ use crate::Result;
 use crate::config::PluginSpec;
 use crate::event::{Action, Decision, HookEvent, HookKind};
 use crate::graph::{
-    Direction, Edge, EdgeKind, FileGraph, FileRecord, GraphOverview, GraphStats, Mention, Node,
-    NodeId,
+    AmbiguousReference, Direction, Edge, EdgeKind, FileGraph, FileRecord, GraphOverview,
+    GraphStats, Mention, Node, NodeId,
 };
 use crate::output::{
     Chunk, LineRange, Manifest, NewSource, PurgeScope, SearchHit, SearchQuery, Selection,
@@ -76,14 +76,19 @@ pub trait GraphStore: Send {
     /// Nodes of one file in source order.
     fn nodes_in_file(&self, path: &Path) -> Result<Vec<Node>>;
 
-    /// Adjacent nodes; references are resolved by name as inferred edges.
-    /// An empty `kinds` means every kind.
+    /// Adjacent nodes; references are resolved as inferred edges by
+    /// [`crate::graph::resolve_reference`]. An empty `kinds` means every
+    /// kind.
     fn neighbors(
         &self,
         id: &NodeId,
         direction: Direction,
         kinds: &[EdgeKind],
     ) -> Result<Vec<(Edge, Node)>>;
+
+    /// References made by `id` that have too many candidate definitions to
+    /// become edges.
+    fn ambiguous_references(&self, id: &NodeId) -> Result<Vec<AmbiguousReference>>;
 
     fn stats(&self) -> Result<GraphStats>;
 
