@@ -537,7 +537,12 @@ or releases without an explicit request.
 
 - Lints: `clippy` with `-D warnings` and pedantic set selectively at the
   workspace level, `rustfmt`, `cargo-deny` (licenses, advisories, duplicate
-  crates). `unsafe` forbidden outside crates that need it.
+  crates). `unsafe` forbidden outside crates that need it. The one use is
+  in `ctxgraph-engine` (`detach.rs`, Windows only): `GetStdHandle` and
+  `SetHandleInformation`, which std does not wrap, keep a detached child
+  from inheriting the hook's standard handles (section 5.11). That crate
+  denies unsafe code instead of forbidding it, with an allow on that
+  module.
 - Tests: unit tests per crate; integration tests per crate under `tests/`;
   end-to-end tests that run the `ctxgraph` binary on recorded hook payloads;
   snapshot tests (`insta`) for manifests, outlines and extractor output on

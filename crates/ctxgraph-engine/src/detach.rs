@@ -34,7 +34,9 @@ pub fn detached_command(exe: &Path) -> Command {
     command
 }
 
+// The only unsafe code in ctxgraph (design section 8).
 #[cfg(windows)]
+#[allow(unsafe_code)]
 mod windows {
     use std::ffi::c_void;
 

@@ -98,7 +98,14 @@ impl Bounded {
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        set(&self.stream, Some(left))
+        match set(&self.stream, Some(left)) {
+            // macOS and the BSDs refuse to set a timeout on a socket whose
+            // peer has closed it, as the daemon does after answering. Its
+            // answer or end of stream is then already buffered, so the read
+            // cannot block.
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            other => other,
+        }
     }
 }
 

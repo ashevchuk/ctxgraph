@@ -88,6 +88,8 @@ impl Env {
         self.hook_with(&mut self.cmd())
     }
 
+    /// Whether a daemon answered, and what `daemon status` printed on both
+    /// streams plus the error logs, for failure messages.
     fn status_with(&self, binary: &Path) -> (bool, String) {
         let output = self
             .cmd_with(binary)
@@ -96,7 +98,12 @@ impl Env {
             .unwrap();
         (
             output.status.success(),
-            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "{}{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+                self.error_log()
+            ),
         )
     }
 
@@ -264,7 +271,8 @@ fn the_daemon_answers_with_the_hooks_configuration() {
     cmd.env("CTXGRAPH_OUTPUT__TRIM_THRESHOLD_BYTES", "100000000");
     let answer = env.hook_with(&mut cmd);
     assert_eq!(answer, "", "a raised threshold passes the output through");
-    assert!(env.status().1.contains("requests: 1"));
+    let (_, status) = env.status();
+    assert!(status.contains("requests: 1"), "{status}");
     env.cmd().args(["daemon", "stop"]).output().unwrap();
     assert!(daemon.0.wait().unwrap().success());
 }
