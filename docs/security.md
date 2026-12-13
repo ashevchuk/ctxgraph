@@ -101,8 +101,16 @@ A plugin granted network access could send the output it receives
 anywhere; one granted a directory could read, or with `write` change, any
 file in it. Grant only what a plugin needs, and only to plugins you trust.
 `ctxgraph plugin check` lists what a plugin asks for against what it is
-granted. Process plugins (a later phase) will run as your user with your
-permissions.
+granted.
+
+A process plugin is a program ctxgraph starts as your user, with your
+permissions, in its own directory; nothing sandboxes it and
+`capabilities` do not apply. It receives the same content a WASM plugin
+of its interface would, its standard error goes to the error log, and it
+runs as long as the daemon (or the command that started it). Install
+only process plugins you would run yourself. The graphify adapter
+(`plugins/graphify/`) reads the project's `graphify-out/graph.json` and
+nothing else, and starts no other program.
 
 ## Network
 

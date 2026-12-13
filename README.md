@@ -22,11 +22,13 @@ Early development. Working:
 - `search`, `show`, `stats`, `purge`, `config show`, `doctor`, and `setup`
   (and `setup --remove`) for Claude Code settings; a Claude Code plugin in
   `packaging/claude-code/`;
-- WASM plugins (`ctxgraph plugin list|install|check`) that add classifiers,
-  selectors, policies and languages, sandboxed and granted only what their
-  configuration allows; see [docs/plugins.md](docs/plugins.md).
-
-Not yet: process plugins.
+- plugins (`ctxgraph plugin list|install|check`) that add classifiers,
+  selectors, policies, languages and graph enrichers: WASM components,
+  sandboxed and granted only what their configuration allows, and
+  programs in any language speaking JSON-RPC to the daemon; see
+  [docs/plugins.md](docs/plugins.md);
+- a graphify adapter (`plugins/graphify/`) that adds graphify's inferred
+  edges, concepts and documents to the code graph.
 
 ## Usage
 

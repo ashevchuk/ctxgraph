@@ -7,8 +7,8 @@ use crate::Result;
 use crate::config::PluginSpec;
 use crate::event::{Action, Decision, HookEvent, HookKind};
 use crate::graph::{
-    AmbiguousReference, Direction, Edge, EdgeKind, FileGraph, FileRecord, GraphOverview,
-    GraphStats, Mention, Node, NodeId,
+    AmbiguousReference, Direction, Edge, EdgeKind, Enrichment, FileGraph, FileRecord,
+    GraphOverview, GraphStats, Mention, Node, NodeId,
 };
 use crate::output::{
     Chunk, LineRange, Manifest, NewSource, PurgeScope, SearchHit, SearchQuery, Selection,
@@ -94,6 +94,29 @@ pub trait GraphStore: Send {
 
     /// A summary with at most `limit` entries per list.
     fn overview(&self, limit: usize) -> Result<GraphOverview>;
+
+    /// The innermost definition in `path` containing `line`, else the file
+    /// node; `None` when the file is not in the graph.
+    fn node_at(&self, path: &Path, line: u64) -> Result<Option<NodeId>>;
+
+    /// Version and state of an enricher's stored contribution.
+    fn enrichment(&self, enricher: &str) -> Result<Option<(String, String)>>;
+
+    /// Names of the enrichers with a stored contribution.
+    fn enrichments(&self) -> Result<Vec<String>>;
+
+    /// Replaces an enricher's contribution: `graph` holds its own nodes
+    /// (with their files in `Node::path`, or none) and its edges, all with
+    /// final node ids.
+    fn replace_enrichment(
+        &self,
+        enricher: &str,
+        version: &str,
+        state: &str,
+        graph: &FileGraph,
+    ) -> Result<()>;
+
+    fn remove_enrichment(&self, enricher: &str) -> Result<()>;
 }
 
 /// Splits text into line-aligned chunks with stable line numbers.
@@ -266,6 +289,34 @@ pub trait MentionResolver: Send + Sync {
     ) -> Result<Option<NodeId>>;
 }
 
+/// Adds what no single file shows to an indexed project's graph (design
+/// 5.5.2).
+pub trait Enricher: Send + Sync {
+    fn name(&self) -> &str;
+
+    /// Changes when the enricher would contribute differently from the same
+    /// input; a stored contribution of another version is replaced.
+    fn version(&self) -> &str;
+
+    /// `previous_state` is the state of the stored contribution of this
+    /// version, if any.
+    fn enrich(&self, project_root: &Path, previous_state: Option<&str>) -> Result<Enrichment>;
+}
+
+impl<T: Enricher + ?Sized> Enricher for std::sync::Arc<T> {
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+
+    fn version(&self) -> &str {
+        (**self).version()
+    }
+
+    fn enrich(&self, project_root: &Path, previous_state: Option<&str>) -> Result<Enrichment> {
+        (**self).enrich(project_root, previous_state)
+    }
+}
+
 /// Implementations a plugin contributes.
 #[derive(Default)]
 pub struct LoadedPlugin {
@@ -273,6 +324,7 @@ pub struct LoadedPlugin {
     pub extractors: Vec<Box<dyn Extractor>>,
     pub selectors: Vec<Box<dyn Selector>>,
     pub policies: Vec<Box<dyn Policy>>,
+    pub enrichers: Vec<Box<dyn Enricher>>,
 }
 
 impl std::fmt::Debug for LoadedPlugin {
@@ -282,6 +334,7 @@ impl std::fmt::Debug for LoadedPlugin {
             .field("extractors", &self.extractors.len())
             .field("selectors", &self.selectors.len())
             .field("policies", &self.policies.len())
+            .field("enrichers", &self.enrichers.len())
             .finish()
     }
 }

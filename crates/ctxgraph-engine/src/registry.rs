@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use ctxgraph_core::config::Config;
 use ctxgraph_core::traits::{
-    Chunker, Extractor, Host, ManifestRenderer, MentionResolver, Policy, Selector, SignalClassifier,
+    Chunker, Enricher, Extractor, Host, ManifestRenderer, MentionResolver, Policy, Selector,
+    SignalClassifier,
 };
 use ctxgraph_core::{Error, Result};
 use ctxgraph_graph::mention::DefaultMentionResolver;
@@ -105,6 +106,7 @@ pub struct Registries {
     pub policies: Registry<dyn Policy>,
     pub extractors: Registry<dyn Extractor>,
     pub resolvers: Registry<dyn MentionResolver>,
+    pub enrichers: Registry<dyn Enricher>,
 }
 
 /// Settings for a built-in extractor, read from `[components.extractor.<language>]`.
@@ -185,6 +187,7 @@ impl Registries {
             policies: Registry::new("policy"),
             extractors: Registry::new("extractor"),
             resolvers: Registry::new("resolver"),
+            enrichers: Registry::new("enricher"),
         }
     }
 
@@ -228,13 +231,7 @@ impl Registries {
         }
         r.selectors.register(
             DefaultSelector::NAME,
-            Box::new(|_, table| {
-                Ok(Box::new(DefaultSelector::new(options(
-                    "selector",
-                    DefaultSelector::NAME,
-                    table,
-                )?)))
-            }),
+            Box::new(|config, _| default_selector(config)),
         );
         r.renderers.register(
             DefaultManifestRenderer::NAME,
@@ -263,4 +260,19 @@ impl Registries {
         );
         r
     }
+}
+
+/// The built-in selector with its `[components.selector.default]` options.
+pub fn default_selector(config: &Config) -> Result<Box<dyn Selector>> {
+    let empty = Table::new();
+    let table = config
+        .components
+        .get("selector")
+        .and_then(|by_name| by_name.get(DefaultSelector::NAME))
+        .unwrap_or(&empty);
+    Ok(Box::new(DefaultSelector::new(options(
+        "selector",
+        DefaultSelector::NAME,
+        table,
+    )?)))
 }

@@ -132,6 +132,14 @@ CREATE INDEX refs_src ON refs(src);
 CREATE INDEX refs_name ON refs(name);
 CREATE INDEX refs_file ON refs(file_id);
 ",
+    // Graph enrichers (design 5.5.2): a contribution is a `files` row of
+    // kind `enrichment`; its own nodes may name the file they belong to;
+    // edges may carry a score in thousandths.
+    r"
+ALTER TABLE files ADD COLUMN kind TEXT NOT NULL DEFAULT 'source';
+ALTER TABLE nodes ADD COLUMN path TEXT;
+ALTER TABLE edges ADD COLUMN score INTEGER;
+",
 ];
 
 /// Schema version this build writes.
@@ -257,5 +265,30 @@ mod signal_migration_tests {
                 ("warning".into(), "5".into(), 1)
             ]
         );
+    }
+
+    #[test]
+    fn version_four_graph_rows_become_source_files_on_upgrade() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..4] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 4).unwrap();
+        conn.execute_batch(
+            "INSERT INTO files VALUES (1, 'src/a.rs', 'h', 'rust', '1');
+             INSERT INTO nodes VALUES ('src/a.rs#f', 1, 'function', 'f', 'f', 0, 9, 1, 2);
+             INSERT INTO edges VALUES ('src/a.rs#', 'src/a.rs#f', 'contains', 'extracted', NULL, 1);",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        let (kind, node_path, score): (String, Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT f.kind, n.path, e.score FROM files f, nodes n, edges e",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((kind.as_str(), node_path, score), ("source", None, None));
     }
 }

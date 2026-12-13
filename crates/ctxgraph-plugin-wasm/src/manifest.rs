@@ -2,35 +2,13 @@
 
 use std::path::{Component, Path, PathBuf};
 
+pub use ctxgraph_core::plugin::{INTERFACE_VERSION, Interface};
 use ctxgraph_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 pub const MANIFEST_FILE: &str = "plugin.toml";
-/// The WIT package version this host implements.
-pub const INTERFACE_VERSION: &str = "0.1.0";
 pub const WASM_KIND: &str = "wasm";
 const DEFAULT_COMPONENT: &str = "plugin.wasm";
-
-/// The extension point a plugin implements; one world each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Interface {
-    Classifier,
-    Selector,
-    Policy,
-    Extractor,
-}
-
-impl Interface {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Classifier => "classifier",
-            Self::Selector => "selector",
-            Self::Policy => "policy",
-            Self::Extractor => "extractor",
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -325,7 +325,12 @@ fn hook(project: Option<PathBuf>, host: &str, event: HookEvent) {
         .flatten();
     let project_arg = project.clone();
     let setup = match catch_unwind(AssertUnwindSafe(|| load(project, announced))) {
-        Ok(Ok(setup)) => setup,
+        // Nothing would keep a plugin process running past this hook, and
+        // starting one costs more than a hook's budget (design 5.5.3).
+        Ok(Ok(setup)) => Setup {
+            process_plugins: false,
+            ..setup
+        },
         Ok(Err(err)) => {
             default_log.record(&format!("{label}: {err:#}"));
             return;
@@ -680,7 +685,7 @@ fn graph(setup: &Setup, command: GraphCommand) -> Result<String> {
 
 fn index(setup: &Setup) -> Result<()> {
     match setup.index(&setup.registries()?)? {
-        IndexRun::Finished(report) => {
+        IndexRun::Finished(report, enrichments) => {
             println!(
                 "Indexed {}: {} files scanned, {} extracted, {} unchanged, {} removed, {} skipped.",
                 setup.project_root.display(),
@@ -692,6 +697,9 @@ fn index(setup: &Setup) -> Result<()> {
             );
             for (path, error) in &report.errors {
                 println!("error: {}: {error}", path.display());
+            }
+            for (enricher, outcome) in &enrichments {
+                println!("enricher {enricher}: {outcome}");
             }
         }
         IndexRun::AlreadyRunning(progress) => println!(

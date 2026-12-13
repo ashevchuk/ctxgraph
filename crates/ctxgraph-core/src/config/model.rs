@@ -36,6 +36,7 @@ pub struct Config {
     pub mcp: McpConfig,
     pub daemon: DaemonConfig,
     pub wasm: WasmConfig,
+    pub process: ProcessConfig,
     pub plugins: Vec<PluginSpec>,
     /// Options for implementations, keyed by kind (`selector`, `store`, ...)
     /// and then by the name they are registered under. Each table is passed
@@ -79,6 +80,7 @@ impl Default for Config {
             mcp: McpConfig::default(),
             daemon: DaemonConfig::default(),
             wasm: WasmConfig::default(),
+            process: ProcessConfig::default(),
             plugins: Vec::new(),
             components: BTreeMap::new(),
             classifier: Vec::new(),
@@ -334,6 +336,35 @@ impl Default for WasmConfig {
     }
 }
 
+/// Process plugins (design section 5.5.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProcessConfig {
+    /// Longest wait for a process plugin's answer to a call made for hook
+    /// work or extraction; a plugin over it is killed and restarted later.
+    pub call_timeout_ms: u64,
+    /// Longest wait for an enricher's `enrich`, which may read a large
+    /// graph.
+    pub enrich_timeout_ms: u64,
+    /// Wait before starting a failed plugin again; it doubles with each
+    /// consecutive failure, up to a minute.
+    pub restart_delay_ms: u64,
+}
+
+const DEFAULT_PROCESS_CALL_TIMEOUT_MS: u64 = 1_000;
+const DEFAULT_PROCESS_ENRICH_TIMEOUT_MS: u64 = 120_000;
+const DEFAULT_PROCESS_RESTART_DELAY_MS: u64 = 1_000;
+
+impl Default for ProcessConfig {
+    fn default() -> Self {
+        Self {
+            call_timeout_ms: DEFAULT_PROCESS_CALL_TIMEOUT_MS,
+            enrich_timeout_ms: DEFAULT_PROCESS_ENRICH_TIMEOUT_MS,
+            restart_delay_ms: DEFAULT_PROCESS_RESTART_DELAY_MS,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpConfig {
@@ -384,6 +415,8 @@ pub struct GraphConfig {
     /// More definitions than this in the deciding scope leave a reference
     /// ambiguous, without edges.
     pub max_reference_candidates: usize,
+    /// Enrichers by name, run after every index run (design 5.5.2).
+    pub enrichers: Vec<String>,
 }
 
 impl GraphConfig {
@@ -420,6 +453,7 @@ impl Default for GraphConfig {
             max_mention_lines: DEFAULT_MAX_MENTION_LINES,
             reference_scopes: ReferenceRules::default().scopes,
             max_reference_candidates: ReferenceRules::default().max_candidates,
+            enrichers: Vec::new(),
             language_families: vec![
                 vec!["c".to_owned(), "cpp".to_owned()],
                 vec![

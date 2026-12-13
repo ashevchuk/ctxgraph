@@ -1,6 +1,7 @@
 //! Composition root: registries, policy evaluation and the hook pipeline.
 
 pub mod detach;
+pub mod enrich;
 pub mod failopen;
 pub mod glob;
 pub mod hook;

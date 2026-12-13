@@ -65,3 +65,41 @@ pub fn plugin_dir(parent: &Path, crate_dir: &str) -> PathBuf {
     .unwrap();
     dir
 }
+
+/// `python3`, or `python` where only that exists (Windows runners).
+pub fn python() -> &'static str {
+    static PYTHON: OnceLock<&str> = OnceLock::new();
+    PYTHON.get_or_init(|| {
+        for candidate in ["python3", "python"] {
+            let works = Command::new(candidate)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if works {
+                return candidate;
+            }
+        }
+        panic!("these tests need python3 or python on PATH");
+    })
+}
+
+/// A directory under `parent` for the scripted process plugin, named `name`
+/// and implementing `interface`.
+pub fn process_plugin_dir(parent: &Path, name: &str, interface: &str) -> PathBuf {
+    let dir = parent.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(
+        repo_root().join("plugins/tests/scripted-process/plugin.py"),
+        dir.join("plugin.py"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("plugin.toml"),
+        format!(
+            "name = {name:?}\nversion = \"0.1.0\"\nkind = \"process\"\ninterface = {interface:?}\ninterface_version = \"0.1.0\"\ncommand = [{:?}, \"plugin.py\"]\n",
+            python()
+        ),
+    )
+    .unwrap();
+    dir
+}

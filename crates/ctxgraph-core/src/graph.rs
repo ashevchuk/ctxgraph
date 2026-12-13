@@ -151,14 +151,102 @@ pub struct Node {
     pub span: Span,
 }
 
+/// How sure a source is of an edge, from 0 to 1, kept in thousandths so
+/// edges stay comparable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Score(u16);
+
+impl Score {
+    const SCALE: u16 = 1000;
+
+    /// `None` for values outside 0..=1 or not finite.
+    // The value is checked to lie in 0..=1, so the scaled one fits in u16
+    // and is not negative.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn new(value: f64) -> Option<Self> {
+        (value.is_finite() && (0.0..=1.0).contains(&value))
+            .then(|| Self((value * f64::from(Self::SCALE)).round() as u16))
+    }
+
+    /// `None` above 1000.
+    pub fn from_thousandths(thousandths: u16) -> Option<Self> {
+        (thousandths <= Self::SCALE).then_some(Self(thousandths))
+    }
+
+    pub fn thousandths(self) -> u16 {
+        self.0
+    }
+
+    pub fn value(self) -> f64 {
+        f64::from(self.0) / f64::from(Self::SCALE)
+    }
+}
+
+impl fmt::Display for Score {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.2}", self.value())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edge {
     pub from: NodeId,
     pub to: NodeId,
     pub kind: EdgeKind,
     pub confidence: Confidence,
+    /// How sure the source of an inferred edge is, when it says.
+    pub score: Option<Score>,
     /// The plugin that contributed the edge; `None` for built-in extractors.
     pub origin: Option<String>,
+}
+
+/// One end of an edge an enricher contributes (design 5.5.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    /// A node already in the graph.
+    Node(NodeId),
+    /// One of the enricher's own nodes, by key.
+    Own(String),
+    /// The innermost definition in `path` (relative to the project root)
+    /// containing `line`, or the file node when none does.
+    At { path: PathBuf, line: u64 },
+}
+
+/// A node of an enricher's own, such as a concept or a document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrichNode {
+    /// Unique within the contribution.
+    pub key: String,
+    pub kind: NodeKind,
+    pub name: String,
+    pub qualified_name: String,
+    /// The file it belongs to and its lines, when it has them.
+    pub location: Option<(PathBuf, u64, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrichEdge {
+    pub from: Endpoint,
+    pub to: Endpoint,
+    pub kind: EdgeKind,
+    pub confidence: Confidence,
+    pub score: Option<Score>,
+}
+
+/// What an enricher contributes; replaces its previous contribution.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Contribution {
+    /// Opaque to the host; passed back on the next run.
+    pub state: String,
+    pub nodes: Vec<EnrichNode>,
+    pub edges: Vec<EnrichEdge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Enrichment {
+    /// The enricher's input has not changed since `previous_state`.
+    Unchanged,
+    Contribution(Contribution),
 }
 
 /// A use of a name whose definition may be in another file, such as a call
@@ -472,5 +560,18 @@ mod tests {
             )),
             ["a/x.rs#f"]
         );
+    }
+
+    #[test]
+    fn scores_keep_thousandths_and_reject_values_outside_zero_to_one() {
+        assert_eq!(Score::new(0.8).map(Score::thousandths), Some(800));
+        assert_eq!(Score::new(0.0).map(Score::thousandths), Some(0));
+        assert_eq!(Score::new(1.0).map(Score::thousandths), Some(1000));
+        for outside in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+            assert_eq!(Score::new(outside), None, "{outside}");
+        }
+        assert_eq!(Score::from_thousandths(1001), None);
+        assert_eq!(Score::from_thousandths(800), Score::new(0.8));
+        assert_eq!(Score::new(0.8).unwrap().to_string(), "0.80");
     }
 }

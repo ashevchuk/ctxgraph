@@ -619,6 +619,7 @@ impl<'a> Builder<'a> {
                 to: self.ids[index].clone(),
                 kind: EdgeKind::Contains,
                 confidence: Confidence::Extracted,
+                score: None,
                 origin: None,
             });
         }

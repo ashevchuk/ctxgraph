@@ -265,6 +265,29 @@ fn main() -> std::process::ExitCode {
     assert!(stopped.status.success());
     let _ = daemon.wait();
 
+    // A process policy (Python) first in hook.policies; it runs only in the
+    // daemon, so a hook hands even a pass-through there.
+    let policy = support::process_plugin_dir(&home.path().join("plugins"), "proc-policy", "policy");
+    std::fs::write(
+        project.join(".ctxgraph.toml"),
+        format!(
+            "[hook]\npolicies = [\"proc-policy\", \"rules\"]\n\n[[plugins]]\nname = \"proc-policy\"\npath = {:?}\n",
+            policy.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let mut daemon = start_daemon(home.path(), &project);
+    let args = ["hook", "claude-code", "post-tool-use"];
+    let process_hook = time_runs(&args, &payload, home.path(), &project, true);
+    report(
+        "process plugin: hook pass-through, through the daemon",
+        &process_hook,
+    );
+    let process_work = p50(&process_hook) - baseline_p50;
+    let stopped = ctxgraph(home.path(), &["daemon", "stop"]);
+    assert!(stopped.status.success());
+    let _ = daemon.wait();
+
     let log = home.path().join("state/errors.log");
     assert!(
         !log.exists(),
@@ -286,6 +309,9 @@ fn main() -> std::process::ExitCode {
     println!(
         "plugins: 1 MB trim p95: {cold_plugin_trim:.2} ms cold, {warm_plugin_trim:.2} ms through the daemon"
     );
+    println!(
+        "process plugin: pass-through p50 above the baseline p50: {process_work:.2} ms through the daemon"
+    );
     let plugin_work_budget = PLUGIN_BUDGET_FACTOR * PASS_THROUGH_OWN_WORK_BUDGET_P50_MS;
     let plugin_trim_budget = PLUGIN_BUDGET_FACTOR * COLD_TRIM_BUDGET_P95_MS;
     println!(
@@ -299,6 +325,7 @@ fn main() -> std::process::ExitCode {
         warm.edit_changed > UPDATE_BUDGET_P95_MS,
         warm_plugin_work > plugin_work_budget,
         warm_plugin_trim > plugin_trim_budget,
+        process_work > plugin_work_budget,
     ];
     if over.contains(&true) {
         eprintln!("over budget");

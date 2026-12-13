@@ -3,6 +3,8 @@
 [workspace]
 resolver = "3"
 members = ["examples/*", "tests/*"]
+# Process plugins in other languages live beside the WASM ones.
+exclude = ["tests/scripted-process"]
 
 [workspace.package]
 version = "0.1.0"

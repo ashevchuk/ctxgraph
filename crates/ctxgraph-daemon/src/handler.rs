@@ -11,10 +11,11 @@ use std::time::Duration;
 use ctxgraph_core::event::{HookEvent, HookKind};
 use ctxgraph_core::traits::Extractor;
 use ctxgraph_core::{Error, Result};
+use ctxgraph_engine::enrich::EnrichOutcome;
 use ctxgraph_engine::hook::{announced_project, hook_engine_with};
 use ctxgraph_engine::pipeline::{Engine, GraphUpdate, HookContext, SessionStartAction};
 use ctxgraph_engine::setup::{config_stamp, project_root};
-use ctxgraph_engine::{ErrorSink as _, FileErrorLog, Paths, Setup, run_fail_open};
+use ctxgraph_engine::{ErrorSink as _, FileErrorLog, IndexRun, Paths, Setup, run_fail_open};
 use ctxgraph_store::SqliteGraphStore;
 
 use crate::protocol::HookRequest;
@@ -95,14 +96,23 @@ impl SessionStartAction for IndexInDaemon {
         let spawned = std::thread::Builder::new()
             .name("ctxgraph-index".to_owned())
             .spawn(move || {
-                if let Err(err) = setup
+                let log = FileErrorLog::new(setup.error_log_path());
+                let root = setup.project_root.display();
+                match setup
                     .registries()
                     .and_then(|registries| setup.index(&registries))
                 {
-                    FileErrorLog::new(setup.error_log_path()).record(&format!(
-                        "daemon index {}: {err}",
-                        setup.project_root.display()
-                    ));
+                    Err(err) => log.record(&format!("daemon index {root}: {err}")),
+                    Ok(IndexRun::Finished(_, enrichments)) => {
+                        for (enricher, outcome) in enrichments {
+                            if let EnrichOutcome::Failed(err) = outcome {
+                                log.record(&format!(
+                                    "daemon index {root}: enricher {enricher}: {err}"
+                                ));
+                            }
+                        }
+                    }
+                    Ok(IndexRun::AlreadyRunning(_)) => {}
                 }
                 busy.fetch_sub(1, Ordering::SeqCst);
             });

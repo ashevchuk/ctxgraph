@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use ctxgraph_core::graph::{
     AmbiguousReference, Confidence, Direction, Edge, EdgeKind, FileGraph, FileRecord,
-    GraphOverview, GraphStats, Node, NodeId, NodeKind, ReferenceRules, Resolution, Span,
+    GraphOverview, GraphStats, Node, NodeId, NodeKind, ReferenceRules, Resolution, Score, Span,
     resolve_reference,
 };
 use ctxgraph_core::traits::GraphStore;
@@ -15,8 +15,20 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::open::{StoreOptions, open_database};
 use crate::{sql_int, storage_error};
 
-const NODE_COLUMNS: &str = "n.id, n.kind, n.name, n.qualified_name, f.path, \
+// An enricher's node may name its own file; others take their row's path.
+const NODE_COLUMNS: &str = "n.id, n.kind, n.name, n.qualified_name, coalesce(n.path, f.path), \
      n.start_byte, n.end_byte, n.start_line, n.end_line";
+/// `files.kind` of rows extracted from source files.
+const SOURCE_KIND: &str = "source";
+/// `files.kind` of enricher contributions.
+const ENRICHMENT_KIND: &str = "enrichment";
+/// Contributions are stored under this prefix, which no path relative to
+/// the project root can start with.
+const ENRICHMENT_PATH_PREFIX: &str = "/enrichment/";
+
+fn enrichment_path(enricher: &str) -> String {
+    format!("{ENRICHMENT_PATH_PREFIX}{enricher}")
+}
 
 /// A neighbor and the edge leading to it.
 type Neighbor = (Edge, Node);
@@ -215,13 +227,13 @@ impl SqliteGraphStore {
     fn adjacent(&self, id: &NodeId, outgoing: bool) -> ctxgraph_core::Result<Vec<(Edge, Node)>> {
         let edge_sql = if outgoing {
             format!(
-                "SELECT {NODE_COLUMNS}, e.kind, e.confidence, e.origin
+                "SELECT {NODE_COLUMNS}, e.kind, e.confidence, e.origin, e.score
                  FROM edges e JOIN nodes n ON n.id = e.dst JOIN files f ON f.id = n.file_id
                  WHERE e.src = ?1"
             )
         } else {
             format!(
-                "SELECT {NODE_COLUMNS}, e.kind, e.confidence, e.origin
+                "SELECT {NODE_COLUMNS}, e.kind, e.confidence, e.origin, e.score
                  FROM edges e JOIN nodes n ON n.id = e.src JOIN files f ON f.id = n.file_id
                  WHERE e.dst = ?1"
             )
@@ -234,11 +246,14 @@ impl SqliteGraphStore {
                 let kind = EdgeKind::from_name(&row.get::<_, String>(9)?);
                 let confidence = Confidence::from_name(&row.get::<_, String>(10)?);
                 let origin: Option<String> = row.get(11)?;
-                Ok((node, kind, confidence, origin))
+                let score = row
+                    .get::<_, Option<u16>>(12)?
+                    .and_then(Score::from_thousandths);
+                Ok((node, kind, confidence, origin, score))
             })
             .map_err(storage_error)?;
         for row in rows {
-            let (node, kind, confidence, origin) = row.map_err(storage_error)?;
+            let (node, kind, confidence, origin, score) = row.map_err(storage_error)?;
             let (from, to) = if outgoing {
                 (id.clone(), node.id.clone())
             } else {
@@ -250,6 +265,7 @@ impl SqliteGraphStore {
                     to,
                     kind,
                     confidence,
+                    score,
                     origin,
                 },
                 node,
@@ -331,6 +347,7 @@ fn inferred_edge(from: &NodeId, to: &NodeId, kind: EdgeKind) -> Edge {
         to: to.clone(),
         kind,
         confidence: Confidence::Inferred,
+        score: None,
         origin: None,
     }
 }
@@ -342,75 +359,18 @@ impl GraphStore for SqliteGraphStore {
         tx.execute("DELETE FROM files WHERE path = ?1", [&path])
             .map_err(storage_error)?;
         tx.execute(
-            "INSERT INTO files (path, content_hash, language, extractor_version)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO files (path, content_hash, language, extractor_version, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 path,
                 file.content_hash,
                 file.language,
-                file.extractor_version
+                file.extractor_version,
+                SOURCE_KIND
             ],
         )
         .map_err(storage_error)?;
-        let file_id = tx.last_insert_rowid();
-        {
-            let mut insert_node = tx
-                .prepare_cached(
-                    "INSERT INTO nodes (id, file_id, kind, name, qualified_name,
-                                        start_byte, end_byte, start_line, end_line)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                )
-                .map_err(storage_error)?;
-            for node in &graph.nodes {
-                insert_node
-                    .execute(params![
-                        node.id.0,
-                        file_id,
-                        node.kind.to_string(),
-                        node.name,
-                        node.qualified_name,
-                        node.span.start_byte,
-                        node.span.end_byte,
-                        node.span.start_line,
-                        node.span.end_line,
-                    ])
-                    .map_err(storage_error)?;
-            }
-            let mut insert_edge = tx
-                .prepare_cached(
-                    "INSERT INTO edges (src, dst, kind, confidence, origin, file_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )
-                .map_err(storage_error)?;
-            for edge in &graph.edges {
-                insert_edge
-                    .execute(params![
-                        edge.from.0,
-                        edge.to.0,
-                        edge.kind.to_string(),
-                        edge.confidence.name(),
-                        edge.origin,
-                        file_id,
-                    ])
-                    .map_err(storage_error)?;
-            }
-            let mut insert_ref = tx
-                .prepare_cached(
-                    "INSERT INTO refs (src, name, kind, line, file_id) VALUES (?1, ?2, ?3, ?4, ?5)",
-                )
-                .map_err(storage_error)?;
-            for reference in &graph.references {
-                insert_ref
-                    .execute(params![
-                        reference.from.0,
-                        reference.name,
-                        reference.kind.to_string(),
-                        reference.line,
-                        file_id,
-                    ])
-                    .map_err(storage_error)?;
-            }
-        }
+        insert_graph(&tx, tx.last_insert_rowid(), graph, false)?;
         tx.commit().map_err(storage_error)
     }
 
@@ -442,7 +402,7 @@ impl GraphStore for SqliteGraphStore {
     fn file_paths(&self) -> ctxgraph_core::Result<Vec<PathBuf>> {
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT path FROM files ORDER BY path")
+            .prepare_cached("SELECT path FROM files WHERE kind = 'source' ORDER BY path")
             .map_err(storage_error)?;
         let rows = stmt
             .query_map([], |row| Ok(PathBuf::from(row.get::<_, String>(0)?)))
@@ -524,7 +484,7 @@ impl GraphStore for SqliteGraphStore {
             rows.collect::<Result<_, _>>().map_err(storage_error)
         };
         let languages = pairs(
-            "SELECT language, count(*) FROM files GROUP BY language
+            "SELECT language, count(*) FROM files WHERE kind = 'source' GROUP BY language
              ORDER BY 2 DESC, 1 LIMIT ?1",
         )?;
         let kinds = pairs(
@@ -582,7 +542,7 @@ impl GraphStore for SqliteGraphStore {
     fn stats(&self) -> ctxgraph_core::Result<GraphStats> {
         self.conn
             .query_row(
-                "SELECT (SELECT count(*) FROM files), (SELECT count(*) FROM nodes),
+                "SELECT (SELECT count(*) FROM files WHERE kind = 'source'), (SELECT count(*) FROM nodes),
                         (SELECT count(*) FROM edges), (SELECT count(*) FROM refs)",
                 [],
                 |row| {
@@ -596,6 +556,156 @@ impl GraphStore for SqliteGraphStore {
             )
             .map_err(storage_error)
     }
+
+    fn node_at(&self, path: &Path, line: u64) -> ctxgraph_core::Result<Option<NodeId>> {
+        // The innermost definition: the shortest span containing the line,
+        // the later start breaking ties; the file node only as a fallback.
+        self.conn
+            .query_row(
+                "SELECT n.id FROM nodes n JOIN files f ON f.id = n.file_id
+                 WHERE f.path = ?1 AND f.kind = 'source'
+                   AND (n.kind = 'file' OR (n.start_line <= ?2 AND n.end_line >= ?2))
+                 ORDER BY n.kind = 'file', n.end_line - n.start_line, n.start_line DESC
+                 LIMIT 1",
+                params![path_text(path), line],
+                |row| Ok(NodeId(row.get(0)?)),
+            )
+            .optional()
+            .map_err(storage_error)
+    }
+
+    fn enrichment(&self, enricher: &str) -> ctxgraph_core::Result<Option<(String, String)>> {
+        self.conn
+            .query_row(
+                "SELECT extractor_version, content_hash FROM files WHERE path = ?1 AND kind = ?2",
+                params![enrichment_path(enricher), ENRICHMENT_KIND],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(storage_error)
+    }
+
+    fn enrichments(&self) -> ctxgraph_core::Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT path FROM files WHERE kind = ?1 ORDER BY path")
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map([ENRICHMENT_KIND], |row| row.get::<_, String>(0))
+            .map_err(storage_error)?;
+        rows.map(|row| {
+            row.map(|path| {
+                path.strip_prefix(ENRICHMENT_PATH_PREFIX)
+                    .unwrap_or(&path)
+                    .to_owned()
+            })
+        })
+        .collect::<Result<_, _>>()
+        .map_err(storage_error)
+    }
+
+    fn replace_enrichment(
+        &self,
+        enricher: &str,
+        version: &str,
+        state: &str,
+        graph: &FileGraph,
+    ) -> ctxgraph_core::Result<()> {
+        let tx = self.conn.unchecked_transaction().map_err(storage_error)?;
+        let path = enrichment_path(enricher);
+        tx.execute("DELETE FROM files WHERE path = ?1", [&path])
+            .map_err(storage_error)?;
+        tx.execute(
+            "INSERT INTO files (path, content_hash, language, extractor_version, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![path, state, enricher, version, ENRICHMENT_KIND],
+        )
+        .map_err(storage_error)?;
+        insert_graph(&tx, tx.last_insert_rowid(), graph, true)?;
+        tx.commit().map_err(storage_error)
+    }
+
+    fn remove_enrichment(&self, enricher: &str) -> ctxgraph_core::Result<()> {
+        self.conn
+            .execute(
+                "DELETE FROM files WHERE path = ?1 AND kind = ?2",
+                params![enrichment_path(enricher), ENRICHMENT_KIND],
+            )
+            .map(|_| ())
+            .map_err(storage_error)
+    }
+}
+
+/// Inserts `graph` under the `files` row `file_id`. With `own_paths`, each
+/// node's own path is stored (an enricher's nodes); otherwise nodes take
+/// their row's path.
+fn insert_graph(
+    tx: &rusqlite::Transaction<'_>,
+    file_id: i64,
+    graph: &FileGraph,
+    own_paths: bool,
+) -> ctxgraph_core::Result<()> {
+    {
+        let mut insert_node = tx
+            .prepare_cached(
+                "INSERT INTO nodes (id, file_id, kind, name, qualified_name,
+                                        start_byte, end_byte, start_line, end_line, path)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )
+            .map_err(storage_error)?;
+        for node in &graph.nodes {
+            insert_node
+                .execute(params![
+                    node.id.0,
+                    file_id,
+                    node.kind.to_string(),
+                    node.name,
+                    node.qualified_name,
+                    node.span.start_byte,
+                    node.span.end_byte,
+                    node.span.start_line,
+                    node.span.end_line,
+                    (own_paths && !node.path.as_os_str().is_empty()).then(|| path_text(&node.path)),
+                ])
+                .map_err(storage_error)?;
+        }
+        let mut insert_edge = tx
+            .prepare_cached(
+                "INSERT INTO edges (src, dst, kind, confidence, origin, file_id, score)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .map_err(storage_error)?;
+        for edge in &graph.edges {
+            insert_edge
+                .execute(params![
+                    edge.from.0,
+                    edge.to.0,
+                    edge.kind.to_string(),
+                    edge.confidence.name(),
+                    edge.origin,
+                    file_id,
+                    edge.score.map(Score::thousandths),
+                ])
+                .map_err(storage_error)?;
+        }
+        let mut insert_ref = tx
+            .prepare_cached(
+                "INSERT INTO refs (src, name, kind, line, file_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(storage_error)?;
+        for reference in &graph.references {
+            insert_ref
+                .execute(params![
+                    reference.from.0,
+                    reference.name,
+                    reference.kind.to_string(),
+                    reference.line,
+                    file_id,
+                ])
+                .map_err(storage_error)?;
+        }
+    }
+    Ok(())
 }
 
 fn node_from_row(row: &Row<'_>) -> rusqlite::Result<Node> {

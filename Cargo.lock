@@ -689,6 +689,7 @@ dependencies = [
  "ctxgraph-graph",
  "ctxgraph-host-claude",
  "ctxgraph-mcp",
+ "ctxgraph-plugin-proc",
  "ctxgraph-plugin-wasm",
  "directories",
  "serde_json",
@@ -732,6 +733,7 @@ dependencies = [
  "ctxgraph-graph",
  "ctxgraph-host-claude",
  "ctxgraph-output",
+ "ctxgraph-plugin-proc",
  "ctxgraph-plugin-wasm",
  "ctxgraph-store",
  "directories",
@@ -805,6 +807,13 @@ dependencies = [
 [[package]]
 name = "ctxgraph-plugin-proc"
 version = "0.0.0"
+dependencies = [
+ "ctxgraph-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
 
 [[package]]
 name = "ctxgraph-plugin-sdk"

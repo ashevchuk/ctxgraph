@@ -14,7 +14,7 @@ use ctxgraph_core::{Error, Result};
 pub use grants::{Grants, granted_env_names, guest_path};
 pub use manifest::{INTERFACE_VERSION, Interface, MANIFEST_FILE, PluginManifest, WASM_KIND};
 
-use crate::plugins::{WasmClassifier, WasmExtractor, WasmPolicy, WasmSelector};
+use crate::plugins::{WasmClassifier, WasmEnricher, WasmExtractor, WasmPolicy, WasmSelector};
 use crate::runtime::{CallContext, Runtime};
 
 /// What loading needs besides the plugin's own entry.
@@ -79,6 +79,10 @@ impl WasmHost {
             Interface::Extractor => {
                 let extractor = WasmExtractor::new(runtime, call, &component, &manifest.version)?;
                 loaded.extractors.push(Box::new(extractor));
+            }
+            Interface::Enricher => {
+                let enricher = WasmEnricher::new(runtime, call, &component, &manifest.version)?;
+                loaded.enrichers.push(Box::new(enricher));
             }
         }
         Ok((manifest, loaded))

@@ -56,6 +56,7 @@ fn lib_graph() -> FileGraph {
             to: id("src/lib.rs#Lexer::next"),
             kind: EdgeKind::Contains,
             confidence: Confidence::Extracted,
+            score: None,
             origin: None,
         }],
         references: vec![

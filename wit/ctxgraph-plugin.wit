@@ -168,6 +168,73 @@ interface extractor {
     extract: func(path: string, source: list<u8>) -> result<file-graph, string>;
 }
 
+/// Adds to an indexed project's graph what no single file shows (design
+/// 5.5.2).
+interface enricher {
+    /// A place in a source file; the host resolves it to the innermost
+    /// definition containing the line, or the file node.
+    record location {
+        /// Relative to the project root, with `/` separators.
+        path: string,
+        line: u64,
+    }
+
+    variant endpoint {
+        /// A node already in the graph, by id.
+        node(string),
+        /// One of this contribution's own nodes, by key.
+        %own(string),
+        at(location),
+    }
+
+    record span {
+        path: string,
+        start-line: u64,
+        end-line: u64,
+    }
+
+    record node {
+        key: string,
+        kind: string,
+        name: string,
+        qualified-name: string,
+        span: option<span>,
+    }
+
+    enum confidence {
+        extracted,
+        inferred,
+    }
+
+    record edge {
+        %from: endpoint,
+        to: endpoint,
+        kind: string,
+        confidence: confidence,
+        /// From 0 to 1.
+        score: option<f64>,
+    }
+
+    record contribution {
+        /// Passed back as `previous-state` on the next run.
+        state: string,
+        nodes: list<node>,
+        edges: list<edge>,
+    }
+
+    variant enrichment {
+        /// The input has not changed since `previous-state`.
+        unchanged,
+        contribution(contribution),
+    }
+
+    /// Changes whenever the enricher would contribute differently.
+    version: func() -> string;
+
+    /// `project-root` uses `/` separators.
+    enrich: func(project-root: string, previous-state: option<string>) -> result<enrichment, string>;
+}
+
 world classifier-plugin {
     import host;
     export classifier;
@@ -186,4 +253,9 @@ world policy-plugin {
 world extractor-plugin {
     import host;
     export extractor;
+}
+
+world enricher-plugin {
+    import host;
+    export enricher;
 }

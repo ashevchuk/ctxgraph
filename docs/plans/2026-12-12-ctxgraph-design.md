@@ -163,6 +163,19 @@ benchmarks, CI, lints.
   starts) pays for loading each plugin it uses, measured and recorded in
   `docs/benchmarks.md` but not budgeted. Measured in phase 5: loading a
   plugin in a fresh hook costs about 7 ms.
+- D19. Phase 6 adds a fifth extension kind, the graph enricher: given an
+  indexed project, it contributes nodes and edges with provenance, replaced
+  as a whole on each run. Process plugins implement it and the four
+  existing kinds (classifier, selector, policy, extractor); WASM plugins
+  gain the enricher world too.
+- D20. The graphify adapter reads the project's existing
+  `graphify-out/graph.json` and contributes again when that file changes;
+  it never runs graphify, whose extraction of documents calls an LLM.
+- D21. graphify nodes that match no ctxgraph definition (concepts,
+  documents, rationale) become nodes of the adapter, with their own kinds
+  and the adapter as origin, so their edges are kept.
+- D22. The graphify adapter is a Python script using only the standard
+  library: graphify is a Python tool, so its users have Python.
 
 ## 4. Approaches considered
 
@@ -339,9 +352,9 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   Compiled modules are cached on disk keyed by module hash and wasmtime
   version. Fuel or epoch limits bound execution time.
 - **Process (phase 6):** JSON-RPC 2.0 over stdio, method set mirroring the
-  WIT interfaces (schema generated from the same Rust types). Plugins are
-  long-lived children of a per-user daemon; the hook talks to the daemon over
-  a Unix socket and falls back to built-ins if the daemon is absent.
+  WIT interfaces (section 5.5.3). Plugins are long-lived children of the
+  daemon (or of a CLI command for its duration); a hook without the daemon
+  falls back to built-ins.
   Intended first plugin: a graphify adapter that contributes INFERRED edges.
 - Plugin manifest (`plugin.toml`): name, version, kind (`wasm`/`process`),
   implemented interfaces, interface version, granted capabilities.
@@ -417,6 +430,108 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   the four worlds and an `export!` macro per world. Examples in
   `plugins/examples/` (own cargo workspace, built for `wasm32-wasip2`): a
   classifier and a Markdown extractor (D17).
+
+#### 5.5.2 Graph enrichers (phase 6, D19)
+
+An enricher adds to the graph of an indexed project what no single file
+shows: edges a tool inferred across files, or concepts and documents.
+
+- **Call.** `enrich(project_root, previous_state)` returns either
+  `unchanged` or a contribution with a new state token. The token is
+  opaque to the host and stored with the contribution, so an enricher can
+  say quickly that its input (such as graphify's `graph.json`) has not
+  changed.
+- **Contribution.** Nodes of the enricher's own, each with a key, a kind,
+  a name, a qualified name and optionally a file and line range; and edges
+  with a kind, a confidence (`extracted` or `inferred`), an optional score
+  between 0 and 1, and two endpoints. An endpoint is a node id, one of the
+  enricher's own node keys, or a location (`path`, `line`): the host
+  resolves a location to the innermost definition in that file containing
+  the line, or to the file node when none does. Edges whose endpoints do
+  not resolve are dropped and counted.
+- **Storage.** A contribution is stored as a row of `files` with kind
+  `enrichment` and the enricher's name as path, so it is replaced or
+  removed as a whole like a file, and every node and edge records the
+  enricher as origin. Edges point at node ids, which are stable across
+  re-extraction of a file; an edge to a definition that no longer exists
+  is not shown. Migration 5 adds `files.kind`, `nodes.path` (the
+  file an enricher's node belongs to) and the optional `edges.score`.
+- **When.** After every index run (the CLI's and the daemon's), each
+  enabled enricher named in `graph.enrichers` runs once; an enricher that
+  fails leaves its previous contribution in place and is reported in the
+  index report and the error log.
+
+#### 5.5.3 Process plugins (phase 6)
+
+- **Protocol.** JSON-RPC 2.0, one message per line, on the child's
+  standard input and output; standard error goes to the error log, one
+  line per line written, cut at 1,000 characters. Methods mirror the WIT
+  interfaces with snake_case fields: `initialize` (interface version,
+  options, project root; answered with the plugin's interface), then
+  `classify`, `select`, `evaluate`, `info`, `extract` or `enrich`, and
+  `shutdown`.
+- **Manifest.** `kind = "process"` and `command`, a list whose first
+  element is the program and the rest its arguments; a relative program
+  path with a separator is taken against the plugin directory, a bare name
+  is looked up on `PATH` (so `["python3", "adapter.py"]` works). The
+  plugin runs in its directory.
+- **Lifecycle.** A process plugin is started on first use and kept
+  running by the process that uses it: the daemon for hook work, the CLI
+  for the length of a command such as `index`. Running plugins are kept
+  per process by entry, command, options and project root, like loaded
+  WASM components, so rebuilding a registry does not start another. A
+  plugin must exit when its standard input closes, which is how it learns
+  that its parent ended. Each call has a timeout: `process.call_timeout_ms`
+  for the calls of hook work and extraction, `process.enrich_timeout_ms`
+  for `enrich`, which may read a large graph; a plugin that times out,
+  exits or answers out of protocol is killed and counts a failure. It is started again on
+  its next use after a delay that doubles per consecutive failure, from
+  `process.restart_delay_ms` up to a minute; a success resets the count.
+  While it waits, its calls fail at once.
+- **Hooks.** A hook answering in its own process never starts a process
+  plugin: starting an interpreter costs more than a hook's budget, and
+  nothing would keep it running. There a process classifier is left out
+  of the chain, a process selector is replaced by `default`, a process
+  policy has no opinion and a process extractor's language is not
+  re-extracted on edit (the next index run catches up). A hook whose
+  configuration names a process plugin in `hook.policies` leaves
+  pass-through to the daemon, as for WASM policies (5.11).
+- **Failures.** A failing call is an error of that call, as with WASM
+  plugins (5.5.1): the hook passes the output unchanged and logs a line,
+  and an indexer reports the file or enricher.
+- **Extraction.** JSON carries no bytes, so `extract` gets the file as a
+  UTF-8 string; a process extractor reports a file that is not UTF-8 as an
+  error of that file.
+- **Shared checks.** What a plugin returns is checked the same way whatever
+  its kind (line numbers, ranges, node keys, scores); the checks live in
+  `ctxgraph-core` and both hosts use them.
+- **No sandbox.** A process plugin runs as the user with the user's
+  permissions; `capabilities` do not apply to it, and `plugin check` says
+  so.
+
+#### 5.5.4 The graphify adapter (D20-D22)
+
+A process enricher (`plugins/graphify/`, Python, standard library only).
+
+- **Input.** The project's `graphify-out/graph.json` (option `graph` for
+  another path). Its state token is the file's size and modification time,
+  so an unchanged file is `unchanged` without being read. No file means an
+  empty contribution, not an error.
+- **Code nodes** (`file_type` `code` with a `source_location` `L<n>`)
+  become location endpoints (`source_file`, line n); paths are taken
+  relative to the project root.
+- **Other nodes** (concept, document, rationale, paper, image, and code
+  nodes without a line) become the adapter's own nodes, kind from
+  `file_type`, name and qualified name from `label`, file from
+  `source_file` when it has one.
+- **Edges.** INFERRED and AMBIGUOUS edges are kept as inferred, with
+  `confidence_score` as score. EXTRACTED edges are kept only when an
+  endpoint is one of the adapter's own nodes: between code they repeat
+  what the built-in extractors read from the syntax tree. `relation` names
+  the edge kind (`calls`, `imports`, `references`, `inherits` map to the
+  built-in kinds, others stay as they are). Hyperedges are not imported.
+  Own nodes that no kept edge reaches are left out: a concept without
+  edges gives nothing to navigate (my call).
 
 ### 5.6 Configuration
 

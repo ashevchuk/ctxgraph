@@ -19,6 +19,7 @@ use ctxgraph_graph::lock::{LockFiles, Progress};
 use ctxgraph_graph::query::{GraphQueries, OutlineEntry};
 use ctxgraph_store::{SqliteGraphStore, SqliteOutputStore, StoreOptions};
 
+use crate::enrich::EnrichOutcome;
 use crate::pipeline::{Engine, GraphLookup};
 use crate::registry::{Registries, options};
 
@@ -214,7 +215,8 @@ impl GraphLookup for ProjectGraph {
 /// Outcome of [`Setup::index`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexRun {
-    Finished(IndexReport),
+    /// The index report, and each configured enricher's outcome.
+    Finished(IndexReport, Vec<(String, EnrichOutcome)>),
     /// Another indexer holds the lock; its progress.
     AlreadyRunning(Progress),
 }
@@ -238,6 +240,9 @@ pub struct Setup {
     /// environment the configuration was read with. Only those are kept:
     /// `Setup` is cloned several times per hook call.
     pub env: Vec<(String, String)>,
+    /// Whether process plugins may be started here; a hook answering in its
+    /// own process sets it off (design 5.5.3).
+    pub process_plugins: bool,
 }
 
 impl Setup {
@@ -299,6 +304,7 @@ impl Setup {
             resolved,
             files,
             env,
+            process_plugins: true,
         })
     }
 
@@ -477,14 +483,21 @@ impl Setup {
             },
         );
         Ok(match index_project(&indexer, &files)? {
-            Some(report) => IndexRun::Finished(report),
+            Some(report) => IndexRun::Finished(
+                report,
+                crate::enrich::run_enrichers(
+                    &self.resolved.config,
+                    registries,
+                    &store,
+                    &self.project_root,
+                )?,
+            ),
             None => {
                 IndexRun::AlreadyRunning(files.status()?.unwrap_or(Progress { done: 0, total: 0 }))
             }
         })
     }
 
-    /// The pipeline for `host`; the database is opened on the first trim.
     /// The built-in implementations and the configured plugins.
     pub fn registries(&self) -> Result<Registries> {
         let mut registries = Registries::with_builtins();
@@ -492,6 +505,7 @@ impl Setup {
         Ok(registries)
     }
 
+    /// The pipeline for `host`; the database is opened on the first trim.
     pub fn engine(&self, host: &str, registries: Registries) -> Result<Engine> {
         let setup = self.clone();
         Engine::assemble(

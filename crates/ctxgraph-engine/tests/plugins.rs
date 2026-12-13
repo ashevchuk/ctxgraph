@@ -169,7 +169,7 @@ fn an_extractor_plugin_indexes_its_language_and_its_paths_are_mentions() {
     let setup = project.setup(&config);
     let registries = setup.registries().unwrap();
     match setup.index(&registries).unwrap() {
-        IndexRun::Finished(report) => {
+        IndexRun::Finished(report, _) => {
             assert_eq!(report.extracted, 2, "{report:?}");
             assert!(report.errors.is_empty(), "{report:?}");
         }
@@ -267,7 +267,7 @@ fn plugin_configuration_mistakes_are_reported() {
     std::fs::create_dir_all(&process).unwrap();
     std::fs::write(
         process.join("plugin.toml"),
-        "kind = \"process\"\ninterface = \"classifier\"\n",
+        "kind = \"remote\"\ninterface = \"classifier\"\n",
     )
     .unwrap();
     let err = project
@@ -276,7 +276,7 @@ fn plugin_configuration_mistakes_are_reported() {
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("kind \"process\" has no host; known: wasm"),
+        err.contains("kind \"remote\" has no host; known: process, wasm"),
         "{err}"
     );
 
@@ -329,4 +329,129 @@ fn an_edited_file_of_a_plugin_language_is_extracted_again() {
     let found = store.find_by_name("added", 5).unwrap();
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].id.0, "guide.md#guide/added");
+}
+
+fn enricher_config(plugin: &Path, options: &str, enabled: bool) -> String {
+    format!(
+        "[graph]\nenrichers = [{}]\n\n[[plugins]]\nname = \"fixed-enricher\"\npath = {:?}\noptions = {options}\n",
+        if enabled { "\"fixed-enricher\"" } else { "" },
+        plugin.to_string_lossy()
+    )
+}
+
+fn index(setup: &Setup) -> Vec<(String, ctxgraph_engine::enrich::EnrichOutcome)> {
+    match setup.index(&setup.registries().unwrap()).unwrap() {
+        IndexRun::Finished(report, enrichments) => {
+            assert!(report.errors.is_empty(), "{report:?}");
+            enrichments
+        }
+        IndexRun::AlreadyRunning(_) => panic!("no other indexer runs"),
+    }
+}
+
+#[test]
+fn an_enricher_contributes_after_indexing_and_its_contribution_is_replaced_as_a_whole() {
+    use ctxgraph_core::graph::{Direction, Score};
+    use ctxgraph_engine::enrich::EnrichOutcome;
+    let project = Project::new();
+    let plugin = project.plugin("tests/fixed-enricher");
+    std::fs::create_dir_all(project.root().join("src")).unwrap();
+    std::fs::write(
+        project.root().join("src/lib.rs"),
+        "pub fn parse() {\n    let x = 1;\n}\n\npub fn lex() {}\n",
+    )
+    .unwrap();
+    let options = |state: &str| {
+        format!(
+            "{{ state = \"{state}\", path = \"src/lib.rs\", line = 2, score = 0.8, node = \"src/lib.rs#lex\" }}"
+        )
+    };
+    let setup = project.setup(&enricher_config(&plugin, &options("one"), true));
+    assert_eq!(
+        index(&setup),
+        vec![(
+            "fixed-enricher".to_owned(),
+            EnrichOutcome::Replaced {
+                nodes: 1,
+                edges: 2,
+                dropped: 1
+            }
+        )]
+    );
+    let store = setup.open_graph_store().unwrap();
+    let idea = ctxgraph_core::graph::NodeId("/enrichment/fixed-enricher#idea".to_owned());
+    let incoming = store.neighbors(&idea, Direction::Incoming, &[]).unwrap();
+    let edges: Vec<(&str, String, Option<Score>, Option<&str>)> = incoming
+        .iter()
+        .map(|(edge, node)| {
+            (
+                node.id.0.as_str(),
+                edge.kind.to_string(),
+                edge.score,
+                edge.origin.as_deref(),
+            )
+        })
+        .collect();
+    let by = Some("fixed-enricher");
+    assert_eq!(
+        edges,
+        vec![
+            (
+                "src/lib.rs#parse",
+                "relates_to".to_owned(),
+                Score::new(0.8),
+                by
+            ),
+            ("src/lib.rs#lex", "rationale_for".to_owned(), None, by),
+        ]
+    );
+    let concept = store.node(&idea).unwrap().unwrap();
+    assert_eq!(concept.qualified_name, "The idea");
+    assert_eq!(concept.path, Path::new("/enrichment/fixed-enricher"));
+    // The contribution is not a source file.
+    assert_eq!(store.stats().unwrap().files, 1);
+
+    // Same state: unchanged. Re-extracting the file keeps the edges.
+    std::fs::write(
+        project.root().join("src/lib.rs"),
+        "pub fn parse() {\n    let x = 2;\n}\n\npub fn lex() {}\n",
+    )
+    .unwrap();
+    assert_eq!(index(&setup)[0].1, EnrichOutcome::Unchanged);
+    assert_eq!(
+        store
+            .neighbors(&idea, Direction::Incoming, &[])
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // A new state replaces the contribution instead of adding to it.
+    let setup = project.setup(&enricher_config(&plugin, &options("two"), true));
+    assert!(matches!(index(&setup)[0].1, EnrichOutcome::Replaced { .. }));
+    assert_eq!(
+        store
+            .neighbors(&idea, Direction::Incoming, &[])
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // A failing run keeps the previous contribution.
+    let failing = project.setup(&enricher_config(
+        &plugin,
+        "{ fail = \"broken input\" }",
+        true,
+    ));
+    match &index(&failing)[0].1 {
+        EnrichOutcome::Failed(err) => assert!(err.contains("broken input"), "{err}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(store.node(&idea).unwrap().is_some());
+
+    // An enricher no longer configured has its contribution removed.
+    let removed = project.setup(&enricher_config(&plugin, &options("two"), false));
+    assert_eq!(index(&removed), vec![]);
+    assert!(store.node(&idea).unwrap().is_none());
+    assert_eq!(store.stats().unwrap().files, 1);
 }

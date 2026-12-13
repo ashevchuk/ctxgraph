@@ -20,6 +20,7 @@ ctxgraph-engine.workspace = true
 ctxgraph-graph.workspace = true
 ctxgraph-host-claude.workspace = true
 ctxgraph-mcp.workspace = true
+ctxgraph-plugin-proc.workspace = true
 ctxgraph-plugin-wasm.workspace = true
 directories.workspace = true
 serde_json.workspace = true

@@ -159,6 +159,7 @@ background.
 | `graph.stale_lock_secs` | `120` | An index lock not updated for this long belongs to a crashed indexer and is taken over. |
 | `graph.language_families` | `[["c", "cpp"], ["javascript", "typescript", "tsx"]]` | Languages whose code calls each other. A reference (a call, import or type use found by name) resolves only to definitions in its own family; a language in no family is its own. |
 | `graph.reference_scopes` | `["file", "directory", "project"]` | Where a reference (a call, import or type use found by name) looks for definitions of its name, nearest first: the referring file, its directory, the whole project, always within the language family. The first scope holding any definition decides; scopes left out are not tried, so `["file"]` links only within files. Only definitions the reference can name count: a call names a function, method or type, inheritance a type. Resolution has names, not types, so a method call on a library value (`items.append(x)`) can still link to the project's only `append`. |
+| `graph.enrichers` | `[]` | Enrichers (plugins of interface `enricher`) run after every index run, in this order. Each replaces its previous contribution, or keeps it when its input has not changed or it fails; the index report says which. Contributions of enrichers no longer listed are removed. |
 | `graph.max_reference_candidates` | `3` | More definitions than this in the deciding scope leave the reference ambiguous: it makes no edge, and `graph neighbors` lists it with its number of definitions. Without this limit, a call of `new` would link to every `new` in the project. |
 | `graph.mention_resolver` | `"default"` | Mention resolver by name. It finds `path:line[:col]`, `path(line,col)`, `File "path", line N` and names in backticks in hidden signal lines (and the few lines after each) and links them to graph nodes in the manifest. |
 | `graph.max_mention_lines` | `1000` | Most hidden output lines searched for mentions of code (and the three lines after each signal) when trimming, taken from the most severe signals first. A 1 MB log has tens of thousands; searching all of them added over 200 ms to a trim. |
@@ -193,13 +194,14 @@ whether or not the daemon answers it.
 Each entry loads one plugin; see [plugins.md](plugins.md) for writing and
 installing them. A plugin is used by naming it where built-ins are named:
 a classifier in `output.classifiers`, a selector as `output.selector`, a
-policy in `hook.policies`, an extractor in `graph.languages`.
+policy in `hook.policies`, an extractor in `graph.languages`, an enricher
+in `graph.enrichers`.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `name` | (required) | The name the plugin is registered under. It must differ from the other plugins' names and from the built-ins of the same kind. |
 | `path` | (required) | Directory holding the plugin's `plugin.toml` and component. |
-| `capabilities` | `[]` | What the plugin may reach: `read:<dir>` and `write:<dir>` (a directory, relative paths against the project root; `write` includes reading), `env:<NAME>` (one environment variable), `network` (any address, and name lookup). Nothing else is reachable. |
+| `capabilities` | `[]` | What a WASM plugin may reach: `read:<dir>` and `write:<dir>` (a directory, relative paths against the project root; `write` includes reading), `env:<NAME>` (one environment variable), `network` (any address, and name lookup). Nothing else is reachable. A process plugin is not sandboxed and ignores this. |
 | `enabled` | `true` | `false` keeps the entry without reading the plugin at all. |
 | `options` | `{}` | A table passed to the plugin unchanged, as JSON. |
 
@@ -208,6 +210,21 @@ command needs it, not when the configuration loads, so a hook that only
 passes output through never loads a classifier plugin. A plugin that fails
 to load or to run makes that hook call pass the tool output unchanged and
 logs one line (the same as any other failure).
+
+Process plugins (`kind = "process"` in `plugin.toml`) run in the daemon
+and in commands such as `index`, never in a hook that answers in its own
+process: there a process classifier finds nothing, a process selector is
+replaced by `default`, a process policy has no opinion and a process
+extractor's files are left for the next index run. A hook whose
+`hook.policies` name a plugin hands even a pass-through to the daemon.
+
+### `[process]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `process.call_timeout_ms` | `1000` | Longest wait for a process plugin's answer to a call made for hook work or extraction. A plugin over it is killed. |
+| `process.enrich_timeout_ms` | `120000` | Longest wait for an enricher's run. |
+| `process.restart_delay_ms` | `1000` | Wait before starting a plugin that failed (timed out, exited or answered out of protocol) again; it doubles with each failure in a row, up to a minute. Calls fail at once while it waits. |
 
 ### `[wasm]`
 
@@ -235,10 +252,10 @@ Limits on every call into a WASM plugin. A call over either limit fails.
 | `ctxgraph daemon status` | The running daemon's process id, executable, request count, socket and projects; exits 1 when none runs. |
 | `ctxgraph daemon stop` | Asks the running daemon to exit and waits until it has. A daemon of another build refuses, since requests from other builds are refused. |
 | `ctxgraph plugin list` | Configured plugins (enabled or not, interface, kind, version, path, granted capabilities) and installed plugins not in the configuration. |
-| `ctxgraph plugin install <dir>` | Checks a plugin directory (its `plugin.toml` and component load and fit their interface), copies it to the data directory's `plugins/<name>/` (replacing an earlier copy) and prints the `[[plugins]]` entry to add. Copies nothing when the plugin does not load. |
-| `ctxgraph plugin check [name]` | Loads the enabled plugins, or the named one, and reports the load time, the median time of a typical call, and capabilities the plugin asks for but is not granted or is granted without asking. Exits 1 when a plugin fails to load. |
+| `ctxgraph plugin install <dir>` | Checks a plugin directory (its `plugin.toml` and component or program load and fit their interface), copies it to the data directory's `plugins/<name>/` (replacing an earlier copy; a WASM plugin's manifest and component, a process plugin's whole directory) and prints the `[[plugins]]` entry to add. Copies nothing when the plugin does not load. |
+| `ctxgraph plugin check [name]` | Loads the enabled plugins, or the named one, and reports the load time, the median time of a typical call (an enricher's run over the project), and for a WASM plugin the capabilities it asks for but is not granted or is granted without asking; a process plugin is reported as not sandboxed. Exits 1 when a plugin fails to load. |
 | `ctxgraph stats` | Database path; how many outputs, chunks and bytes it holds; graph files, nodes, edges and references; indexing progress while an indexer runs. |
-| `ctxgraph index` | Indexes the project's source files into the code graph. Files whose content and extractor are unchanged are skipped; files that disappeared leave the graph. Reports and does nothing while another indexer runs. Agent sessions start it in the background (`graph.index_on_session_start`). |
+| `ctxgraph index` | Indexes the project's source files into the code graph. Files whose content and extractor are unchanged are skipped; files that disappeared leave the graph. Reports and does nothing while another indexer runs. Agent sessions start it in the background (`graph.index_on_session_start`). Afterwards the enrichers in `graph.enrichers` run, and each one's outcome is printed. |
 | `ctxgraph purge --source ID \| --session ID \| --this-project \| --all` | Deletes stored outputs. |
 | `ctxgraph config show` | Effective configuration with the source of each value. |
 | `ctxgraph doctor` | Checks configuration, database and pipeline; exits 1 on a failure. |

@@ -6,11 +6,19 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use ctxgraph_core::config::{Config, PluginSpec};
+use ctxgraph_core::event::{Action, HookEvent};
+use ctxgraph_core::graph::Enrichment;
+use ctxgraph_core::plugin::Interface;
+use ctxgraph_core::signal::{ClassifyContext, Signal};
 use ctxgraph_core::traits::{
-    Extractor, LoadedPlugin, PluginHost, Policy, Selector, SignalClassifier,
+    Enricher, Extractor, LoadedPlugin, PluginHost, Policy, Selector, SignalClassifier,
 };
 use ctxgraph_core::{Error, Result};
+use ctxgraph_plugin_proc::{PROCESS_KIND, ProcessHost, ProcessManifest, ProcessSettings};
 use ctxgraph_plugin_wasm::{MANIFEST_FILE, WasmHost, WasmSettings};
+
+use crate::failopen::{ErrorSink as _, FileErrorLog};
+use crate::registry::default_selector;
 
 use crate::registry::{ExtensionSource, Registries};
 use crate::setup::Setup;
@@ -22,6 +30,7 @@ enum Shared {
     Selector(Arc<dyn Selector>),
     Policy(Arc<dyn Policy>),
     Extractor(Arc<dyn Extractor>),
+    Enricher(Arc<dyn Enricher>),
 }
 
 struct LazyPlugin {
@@ -44,6 +53,7 @@ impl LazyPlugin {
             mut selectors,
             mut policies,
             mut extractors,
+            mut enrichers,
         } = self.host.load(&self.spec)?;
         let shared = if let Some(c) = classifiers.pop() {
             Shared::Classifier(Arc::from(c))
@@ -53,6 +63,8 @@ impl LazyPlugin {
             Shared::Policy(Arc::from(p))
         } else if let Some(e) = extractors.pop() {
             Shared::Extractor(Arc::from(e))
+        } else if let Some(e) = enrichers.pop() {
+            Shared::Enricher(Arc::from(e))
         } else {
             return Err(self.error("provides no implementation".to_owned()));
         };
@@ -104,10 +116,118 @@ fn hosts(setup: &Setup) -> BTreeMap<&'static str, Arc<dyn PluginHost>> {
         env: setup.env.clone(),
         limits: setup.resolved.config.wasm.clone(),
     });
-    BTreeMap::from([(
-        ctxgraph_plugin_wasm::WASM_KIND,
-        Arc::new(wasm) as Arc<dyn PluginHost>,
-    )])
+    let process: Arc<dyn PluginHost> = if setup.process_plugins {
+        let log = FileErrorLog::new(setup.error_log_path());
+        Arc::new(ProcessHost::new(ProcessSettings {
+            project_root: setup.project_root.clone(),
+            config: setup.resolved.config.process.clone(),
+            stderr: Arc::new(move |line: &str| log.record(line)),
+        }))
+    } else {
+        Arc::new(StandInHost {
+            config: setup.resolved.config.clone(),
+        })
+    };
+    BTreeMap::from([
+        (
+            ctxgraph_plugin_wasm::WASM_KIND,
+            Arc::new(wasm) as Arc<dyn PluginHost>,
+        ),
+        (PROCESS_KIND, process),
+    ])
+}
+
+/// Process plugins where none may run (a hook answering in its own
+/// process, design 5.5.3): a classifier that finds nothing, the `default`
+/// selector, a policy without opinion, an extractor of no extension and an
+/// enricher that fails.
+struct StandInHost {
+    config: Config,
+}
+
+struct NoSignals(String);
+
+impl SignalClassifier for NoSignals {
+    fn name(&self) -> &str {
+        &self.0
+    }
+
+    fn classify(&self, _: &ClassifyContext<'_>, _: &str, _: &mut Vec<Signal>) {}
+}
+
+struct NoOpinion(String);
+
+impl Policy for NoOpinion {
+    fn name(&self) -> &str {
+        &self.0
+    }
+
+    fn evaluate(&self, _: &HookEvent) -> Result<Option<Action>> {
+        Ok(None)
+    }
+}
+
+struct Unavailable(String);
+
+impl Unavailable {
+    fn error(&self) -> Error {
+        Error::Plugin {
+            name: self.0.clone(),
+            message: "process plugins do not run in a hook without the daemon".to_owned(),
+        }
+    }
+}
+
+impl Extractor for Unavailable {
+    fn language(&self) -> &str {
+        &self.0
+    }
+
+    fn version(&self) -> &'static str {
+        "unavailable"
+    }
+
+    fn extensions(&self) -> &[&str] {
+        &[]
+    }
+
+    fn extract(&self, _: &std::path::Path, _: &[u8]) -> Result<ctxgraph_core::graph::FileGraph> {
+        Err(self.error())
+    }
+}
+
+impl Enricher for Unavailable {
+    fn name(&self) -> &str {
+        &self.0
+    }
+
+    fn version(&self) -> &'static str {
+        "unavailable"
+    }
+
+    fn enrich(&self, _: &std::path::Path, _: Option<&str>) -> Result<Enrichment> {
+        Err(self.error())
+    }
+}
+
+impl PluginHost for StandInHost {
+    fn kind(&self) -> &str {
+        PROCESS_KIND
+    }
+
+    fn load(&self, spec: &PluginSpec) -> Result<LoadedPlugin> {
+        let manifest = ProcessManifest::read(&spec.name, &spec.path)?;
+        let name = spec.name.clone();
+        let mut loaded = LoadedPlugin::default();
+        match manifest.interface {
+            Interface::Classifier => loaded.classifiers.push(Box::new(NoSignals(name))),
+            Interface::Selector => loaded.selectors.push(default_selector(&self.config)?),
+            Interface::Policy => loaded.policies.push(Box::new(NoOpinion(name))),
+            Interface::Extractor => loaded.extractors.push(Box::new(Unavailable(name))),
+            Interface::Enricher => loaded.enrichers.push(Box::new(Unavailable(name))),
+        }
+        Ok(loaded)
+    }
 }
 
 /// Registers the enabled plugins of `setup`'s configuration.
@@ -146,9 +266,10 @@ pub fn register(registries: &mut Registries, setup: &Setup) -> Result<()> {
             "selector" => registries.selectors.contains(&spec.name),
             "policy" => registries.policies.contains(&spec.name),
             "extractor" => registries.extractors.contains(&spec.name),
+            "enricher" => registries.enrichers.contains(&spec.name),
             other => {
                 return Err(lazy.error(format!(
-                    "unknown interface {other:?}; known: classifier, selector, policy, extractor"
+                    "unknown interface {other:?}; known: classifier, selector, policy, extractor, enricher"
                 )));
             }
         };
@@ -193,6 +314,13 @@ fn register_lazy(
             name,
             Box::new(move |_, _| match lazy.get()? {
                 Shared::Policy(p) => Ok(Box::new(p)),
+                _ => Err(lazy.mismatch()),
+            }),
+        ),
+        "enricher" => registries.enrichers.register(
+            name,
+            Box::new(move |_, _| match lazy.get()? {
+                Shared::Enricher(e) => Ok(Box::new(e)),
                 _ => Err(lazy.mismatch()),
             }),
         ),

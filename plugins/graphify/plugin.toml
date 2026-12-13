@@ -1,0 +1,7 @@
+name = "graphify"
+version = "0.1.0"
+kind = "process"
+interface = "enricher"
+interface_version = "0.1.0"
+# Where only `python` runs Python 3 (some Windows installs), use that.
+command = ["python3", "adapter.py"]

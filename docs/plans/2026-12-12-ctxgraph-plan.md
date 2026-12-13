@@ -140,11 +140,23 @@ Check for the phase: examples load and run through the engine; a plugin
 without grants cannot read files or the network (test); hook budget rule
 from section 8 evaluated and recorded.
 
-## Phase 6: process plugins
+## Phase 6: process plugins and graph enrichers (D19-D22)
 
-1. `ctxgraph-plugin-proc`: JSON-RPC 2.0 over stdio, schema from shared types,
-   plugins as children of the daemon.
-2. graphify adapter plugin contributing INFERRED edges.
+1. Enricher kind (design 5.5.2): core types and trait, migration 5
+   (`files.kind`, `nodes.path`, `edges.score`), store of contributions, endpoint
+   resolution, `graph.enrichers`, runs after index; WASM enricher world.
+   Check: store and resolution tests; a WASM test enricher's edges appear
+   in `graph neighbors` with origin and score and are replaced on re-run.
+2. `ctxgraph-plugin-proc` (design 5.5.3): JSON-RPC over stdio, the five
+   interfaces, lifecycle with timeouts and restart delay, standard error to
+   the log; registered like WASM plugins; in the daemon and CLI only.
+   Check: tests with a scripted plugin for each interface, a crashing and a
+   hanging plugin (restarted, never blocks a hook beyond its timeout).
+3. graphify adapter (design 5.5.4) in `plugins/graphify/`.
+   Check: on a recorded graph.json, INFERRED edges appear with provenance
+   and score; concepts appear as nodes; unchanged input is not re-read.
+4. Docs (configuration, security, plugins), CLI `plugin` commands for
+   process plugins, benchmarks of a process plugin call through the daemon.
 Check for the phase: a crashed plugin is restarted and never blocks a hook;
 INFERRED edges appear with provenance.
 

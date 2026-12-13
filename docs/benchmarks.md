@@ -25,8 +25,11 @@ non-zero when a pass-through p50 is more than 1.5 ms above the p50 of
 enabled, the example `go-test-classifier` in the classifier chain and the
 test policy `probe-policy` first in `hook.policies`, and fails when,
 through the daemon, either exceeds twice its built-in budget (section 8,
-D18); the cold-process figures are printed, not budgeted. It builds the
-guest plugins first, so it needs the `wasm32-wasip2` target. Criterion cannot time a child process from spawn to exit, so this
+D18); the cold-process figures are printed, not budgeted. Last, it times
+pass-through with a process policy (the Python test plugin) through the
+daemon, under the same rule. It builds the
+guest plugins first, so it needs the `wasm32-wasip2` target, and Python 3
+for the process plugin. Criterion cannot time a child process from spawn to exit, so this
 harness is plain Rust.
 
 `index_process` runs `ctxgraph index` five times on an empty database and
@@ -37,6 +40,21 @@ file's definitions. `CTXGRAPH_BENCH_CORPUS` indexes a given directory
 instead.
 
 ## Results
+
+### Process plugins, 2026-12-13 (phase 6)
+
+Same machine, load average about 3, 200 runs. A process policy (the
+Python test plugin) first in `hook.policies`: every hook, pass-through
+included, goes to the daemon, which keeps the plugin running.
+
+| Operation | Through the daemon | Budget | Status |
+|---|---|---|---|
+| Pass-through, process policy enabled | 1.51 ms above the baseline p50 (2.86 ms) | ≤ 3 ms above (2x, D18) | met |
+
+The first call after the daemon starts also starts the interpreter (about
+30 ms with Python here, the largest of the 200 runs); later calls cost a
+round trip to the plugin. A hook without the daemon never starts a
+process plugin (design 5.5.3).
 
 ### Hooks with plugins, 2026-12-13 (phase 5)
 

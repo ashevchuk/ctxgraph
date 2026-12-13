@@ -1,0 +1,7 @@
+name = "fixed-enricher"
+version = "0.1.0"
+kind = "wasm"
+interface = "enricher"
+interface_version = "0.1.0"
+component = "plugin.wasm"
+capabilities = []

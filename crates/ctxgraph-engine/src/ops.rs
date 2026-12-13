@@ -146,15 +146,34 @@ fn indexing_note(setup: &Setup) -> Result<String> {
     })
 }
 
+/// How an edge was established: its confidence, the score its source gave
+/// and the plugin that contributed it, such as `inferred 0.80 by graphify`.
+fn provenance(edge: &ctxgraph_core::graph::Edge) -> String {
+    let mut text = edge.confidence.name().to_owned();
+    if let Some(score) = edge.score {
+        let _ = write!(text, " {score}");
+    }
+    if let Some(origin) = &edge.origin {
+        let _ = write!(text, " by {origin}");
+    }
+    text
+}
+
 fn describe(node: &Node) -> String {
+    // Lines start at 1; an enricher's node without a place in a file has 0.
+    let place = if node.span.start_line == 0 {
+        node.path.display().to_string()
+    } else {
+        format!(
+            "{}:{}-{}",
+            node.path.display(),
+            node.span.start_line,
+            node.span.end_line
+        )
+    };
     format!(
-        "{} {}  {}:{}-{}  id: {}",
-        node.kind,
-        node.qualified_name,
-        node.path.display(),
-        node.span.start_line,
-        node.span.end_line,
-        node.id.0
+        "{} {}  {place}  id: {}",
+        node.kind, node.qualified_name, node.id.0
     )
 }
 
@@ -226,7 +245,7 @@ pub fn graph_neighbors(
             out,
             "  {arrow} {} ({}) {}",
             edge.kind,
-            edge.confidence.name(),
+            provenance(edge),
             describe(other)
         );
     }
@@ -264,7 +283,7 @@ pub fn graph_path(setup: &Setup, from: &str, to: &str, options: &PathOptions) ->
         Some(steps) => {
             for step in steps {
                 if let Some(edge) = &step.via {
-                    let _ = writeln!(out, "  --{} ({})-->", edge.kind, edge.confidence.name());
+                    let _ = writeln!(out, "  --{} ({})-->", edge.kind, provenance(edge));
                 }
                 let _ = writeln!(out, "{}", describe(&step.node));
             }

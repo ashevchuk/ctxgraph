@@ -330,3 +330,304 @@ fn a_granted_variable_reaches_the_plugin_through_the_daemon() {
     env.run(&["daemon", "stop"]);
     daemon.wait().unwrap();
 }
+
+#[test]
+fn enricher_edges_show_in_graph_neighbors_with_score_and_origin() {
+    let env = Env::new();
+    let plugin = support::plugin_dir(env.dir.path(), "tests/fixed-enricher");
+    std::fs::create_dir_all(env.project().join("src")).unwrap();
+    std::fs::write(
+        env.project().join("src/lib.rs"),
+        "pub fn parse() {\n    let x = 1;\n}\n",
+    )
+    .unwrap();
+    env.configure(&format!(
+        "[graph]\nenrichers = [\"fixed-enricher\"]\n\n[[plugins]]\nname = \"fixed-enricher\"\npath = {:?}\noptions = {{ state = \"s\", path = \"src/lib.rs\", line = 2, score = 0.8 }}\n",
+        plugin.to_string_lossy()
+    ));
+    let indexed = text(&env.run(&["index"]));
+    assert!(
+        indexed.contains(
+            "enricher fixed-enricher: 1 nodes, 1 edges, 1 edges dropped (unresolved endpoints)"
+        ),
+        "{indexed}"
+    );
+    let neighbors = text(&env.run(&["graph", "neighbors", "parse"]));
+    assert!(
+        neighbors.contains("-> relates_to (inferred 0.80 by fixed-enricher) concept The idea  /enrichment/fixed-enricher  id: /enrichment/fixed-enricher#idea"),
+        "{neighbors}"
+    );
+    let again = text(&env.run(&["index"]));
+    assert!(
+        again.contains("enricher fixed-enricher: unchanged"),
+        "{again}"
+    );
+}
+
+fn probe_payload() -> serde_json::Value {
+    json!({"session_id": "s-1", "cwd": "/work", "tool_name": "Probe", "tool_input": {}})
+}
+
+/// Processes running the scripted plugin from `dir` (Linux: read from
+/// `/proc`).
+fn running_plugins(dir: &std::path::Path) -> usize {
+    std::fs::read_dir("/proc").map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|e| std::fs::read_link(e.path().join("cwd")).is_ok_and(|cwd| cwd == dir))
+            .count()
+    })
+}
+
+#[test]
+fn a_process_policy_answers_through_the_daemon_from_one_kept_process() {
+    let env = Env::new();
+    let plugin = support::process_plugin_dir(env.dir.path(), "proc-policy", "policy");
+    env.configure(&format!(
+        "[hook]\npolicies = [\"proc-policy\", \"rules\"]\n\n[[plugins]]\nname = \"proc-policy\"\npath = {:?}\n",
+        plugin.to_string_lossy()
+    ));
+    // Without the daemon the process policy has no opinion and nothing starts.
+    assert_eq!(env.hook(false, "pre-tool-use", &probe_payload()), "");
+    if cfg!(target_os = "linux") {
+        assert_eq!(running_plugins(&plugin), 0);
+    }
+
+    let mut daemon = env
+        .cmd(false)
+        .args(["daemon", "run"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the daemon answers", || {
+        env.run(&["daemon", "status"]).status.success()
+    });
+    let first = env.hook(true, "pre-tool-use", &probe_payload());
+    let second = env.hook(true, "pre-tool-use", &probe_payload());
+    let reason = |answer: &str| -> String {
+        let value: serde_json::Value =
+            serde_json::from_str(answer).unwrap_or_else(|_| panic!("{answer:?}"));
+        value["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (first, second) = (reason(&first), reason(&second));
+    assert!(first.contains("kind=pre_tool_use"), "{first}");
+    assert_eq!(
+        first.split_whitespace().next(),
+        second.split_whitespace().next(),
+        "one plugin process answers both calls"
+    );
+    if cfg!(target_os = "linux") {
+        assert_eq!(running_plugins(&plugin), 1);
+    }
+    assert_eq!(env.error_log(), "");
+    env.run(&["daemon", "stop"]);
+    daemon.wait().unwrap();
+    if cfg!(target_os = "linux") {
+        wait_until("the plugin exits with the daemon", || {
+            running_plugins(&plugin) == 0
+        });
+    }
+}
+
+#[test]
+fn a_hanging_process_plugin_never_holds_a_hook_past_its_timeout() {
+    let env = Env::new();
+    let plugin = support::process_plugin_dir(env.dir.path(), "stuck", "policy");
+    env.configure(&format!(
+        "[hook]\npolicies = [\"stuck\", \"rules\"]\n\n[process]\ncall_timeout_ms = 300\n\n[[plugins]]\nname = \"stuck\"\npath = {:?}\noptions = {{ hang_on = \"evaluate\" }}\n",
+        plugin.to_string_lossy()
+    ));
+    let mut daemon = env
+        .cmd(false)
+        .args(["daemon", "run"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the daemon answers", || {
+        env.run(&["daemon", "status"]).status.success()
+    });
+    let start = Instant::now();
+    assert_eq!(env.hook(true, "pre-tool-use", &probe_payload()), "");
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+    let log = env.error_log();
+    assert!(
+        log.contains("plugin stuck: evaluate: no answer in time"),
+        "{log}"
+    );
+    env.run(&["daemon", "stop"]);
+    daemon.wait().unwrap();
+}
+
+#[test]
+fn index_runs_a_process_extractor_and_enricher() {
+    let env = Env::new();
+    let extractor = support::process_plugin_dir(env.dir.path(), "txt-lang", "extractor");
+    let enricher = support::process_plugin_dir(env.dir.path(), "topics", "enricher");
+    std::fs::write(env.project().join("notes.txt"), "intro\ndef summary\n").unwrap();
+    env.configure(&format!(
+        "[graph]\nlanguages = [\"rust\", \"txt-lang\"]\nenrichers = [\"topics\"]\n\n[[plugins]]\nname = \"txt-lang\"\npath = {:?}\n\n[[plugins]]\nname = \"topics\"\npath = {:?}\n",
+        extractor.to_string_lossy(),
+        enricher.to_string_lossy()
+    ));
+    let indexed = text(&env.run(&["index"]));
+    assert!(indexed.contains("1 extracted"), "{indexed}");
+    assert!(
+        indexed.contains("enricher topics: 1 nodes, 1 edges, 0 edges dropped"),
+        "{indexed}"
+    );
+    let neighbors = text(&env.run(&["graph", "neighbors", "summary"]));
+    assert!(
+        neighbors.contains("-> about (inferred 0.50 by topics) concept Topic"),
+        "{neighbors}"
+    );
+}
+
+/// The graphify adapter, with the manifest naming this machine's Python.
+fn graphify_plugin(parent: &std::path::Path) -> PathBuf {
+    let dir = parent.join("graphify");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = support::repo_root().join("plugins/graphify");
+    std::fs::copy(source.join("adapter.py"), dir.join("adapter.py")).unwrap();
+    let manifest = std::fs::read_to_string(source.join("plugin.toml"))
+        .unwrap()
+        .replace("\"python3\"", &format!("{:?}", support::python()));
+    std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
+    dir
+}
+
+/// A graph.json as graphify writes it, for `src/lib.rs` below.
+fn graphify_graph(score: f64) -> String {
+    json!({
+        "directed": true, "multigraph": false, "graph": {},
+        "nodes": [
+            {"id": "src_lib_parse", "label": "parse", "file_type": "code", "source_file": "src/lib.rs", "source_location": "L1"},
+            {"id": "src_lib_lex", "label": "lex", "file_type": "code", "source_file": "src/lib.rs", "source_location": "L5"},
+            {"id": "tokens", "label": "Tokens", "file_type": "concept", "source_file": ""},
+            {"id": "lonely", "label": "Lonely", "file_type": "concept", "source_file": ""},
+            {"id": "design_md_why", "label": "Why parse first", "file_type": "rationale", "source_file": "DESIGN.md", "source_location": "L3"}
+        ],
+        "links": [
+            {"source": "src_lib_parse", "target": "src_lib_lex", "relation": "calls", "confidence": "INFERRED", "confidence_score": score, "source_file": "src/lib.rs", "source_location": "L2"},
+            {"source": "src_lib_parse", "target": "src_lib_lex", "relation": "references", "confidence": "EXTRACTED", "confidence_score": 1.0},
+            {"source": "src_lib_lex", "target": "tokens", "relation": "conceptually_related_to", "confidence": "AMBIGUOUS", "confidence_score": 0.4},
+            {"source": "design_md_why", "target": "src_lib_parse", "relation": "rationale_for", "confidence": "EXTRACTED", "confidence_score": 1.0},
+            {"source": "src_lib_parse", "target": "nowhere", "relation": "calls", "confidence": "INFERRED", "confidence_score": 0.9}
+        ],
+        "hyperedges": []
+    })
+    .to_string()
+}
+
+#[test]
+fn the_graphify_adapter_brings_inferred_edges_and_concepts() {
+    let env = Env::new();
+    let plugin = graphify_plugin(env.dir.path());
+    std::fs::create_dir_all(env.project().join("src")).unwrap();
+    std::fs::create_dir_all(env.project().join("graphify-out")).unwrap();
+    std::fs::write(
+        env.project().join("src/lib.rs"),
+        "pub fn parse() {\n    lex();\n}\n\npub fn lex() {}\n",
+    )
+    .unwrap();
+    let graph = env.project().join("graphify-out/graph.json");
+    std::fs::write(&graph, graphify_graph(0.8)).unwrap();
+    env.configure(&format!(
+        "[graph]\nenrichers = [\"graphify\"]\n\n[[plugins]]\nname = \"graphify\"\npath = {:?}\n",
+        plugin.to_string_lossy()
+    ));
+    let indexed = text(&env.run(&["index"]));
+    // Kept: the inferred call, the ambiguous link to a concept, the
+    // rationale; the extracted code-to-code reference is not imported, an
+    // edge to an unknown node is skipped by the adapter, and the concept
+    // without edges is left out.
+    assert!(
+        indexed.contains("enricher graphify: 2 nodes, 3 edges, 0 edges dropped"),
+        "{indexed}"
+    );
+    let parse = text(&env.run(&["graph", "neighbors", "parse"]));
+    assert!(
+        parse.contains("-> calls (inferred 0.80 by graphify) function lex"),
+        "{parse}"
+    );
+    assert!(
+        parse.contains(
+            "<- rationale_for (extracted by graphify) rationale Why parse first  DESIGN.md:3-3"
+        ),
+        "{parse}"
+    );
+    assert!(
+        !parse.contains("references (extracted by graphify)"),
+        "{parse}"
+    );
+    let lex = text(&env.run(&["graph", "neighbors", "lex"]));
+    assert!(
+        lex.contains("-> conceptually_related_to (inferred 0.40 by graphify) concept Tokens"),
+        "{lex}"
+    );
+
+    assert!(text(&env.run(&["index"])).contains("enricher graphify: unchanged"));
+    // A rebuilt graph replaces the contribution. Its state is size and
+    // modification time, so the new graph differs in size too: some file
+    // systems keep whole seconds.
+    std::fs::write(&graph, graphify_graph(0.65)).unwrap();
+    assert!(text(&env.run(&["index"])).contains("enricher graphify: 2 nodes, 3 edges"));
+    let parse = text(&env.run(&["graph", "neighbors", "parse"]));
+    assert!(
+        parse.contains("calls (inferred 0.65 by graphify)"),
+        "{parse}"
+    );
+    assert!(!parse.contains("0.80"), "{parse}");
+
+    // Without a graph the adapter contributes nothing.
+    std::fs::remove_file(&graph).unwrap();
+    assert!(
+        text(&env.run(&["index"])).contains("enricher graphify: 0 nodes, 0 edges"),
+        "graph removed"
+    );
+}
+
+#[test]
+fn install_list_and_check_a_process_plugin() {
+    let env = Env::new();
+    let source = support::process_plugin_dir(env.dir.path(), "proc-tool", "enricher");
+    let installed = env.run(&["plugin", "install", &source.to_string_lossy()]);
+    assert!(installed.status.success(), "{}", text(&installed));
+    let target = env.home().join("data").join("plugins").join("proc-tool");
+    assert!(
+        target.join("plugin.py").is_file(),
+        "the whole directory is copied"
+    );
+    assert!(text(&installed).starts_with("installed proc-tool enricher 0.1.0"));
+
+    env.configure(&format!(
+        "[[plugins]]\nname = \"proc-tool\"\npath = {:?}\ncapabilities = [\"network\"]\n",
+        target.to_string_lossy()
+    ));
+    let listed = text(&env.run(&["plugin", "list"]));
+    assert!(
+        listed.starts_with("proc-tool  enabled  enricher process 0.1.0"),
+        "{listed}"
+    );
+    let checked = env.run(&["plugin", "check"]);
+    let report = text(&checked);
+    assert!(checked.status.success(), "{report}");
+    assert!(
+        report.contains("proc-tool  ok  enricher 0.1.0  load "),
+        "{report}"
+    );
+    assert!(report.contains("enrich the project: "), "{report}");
+    assert!(report.contains("(median of 3)"), "{report}");
+    assert!(
+        report.contains("a process plugin: not sandboxed"),
+        "{report}"
+    );
+}

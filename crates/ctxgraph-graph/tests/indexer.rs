@@ -129,6 +129,21 @@ impl GraphStore for CountingStore {
     fn overview(&self, limit: usize) -> Result<GraphOverview> {
         self.inner.overview(limit)
     }
+    fn node_at(&self, path: &Path, line: u64) -> Result<Option<NodeId>> {
+        self.inner.node_at(path, line)
+    }
+    fn enrichment(&self, enricher: &str) -> Result<Option<(String, String)>> {
+        self.inner.enrichment(enricher)
+    }
+    fn enrichments(&self) -> Result<Vec<String>> {
+        self.inner.enrichments()
+    }
+    fn replace_enrichment(&self, e: &str, v: &str, s: &str, g: &FileGraph) -> Result<()> {
+        self.inner.replace_enrichment(e, v, s, g)
+    }
+    fn remove_enrichment(&self, enricher: &str) -> Result<()> {
+        self.inner.remove_enrichment(enricher)
+    }
 }
 
 /// Wraps a built-in extractor to slow it down or change its version.

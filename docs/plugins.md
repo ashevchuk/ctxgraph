@@ -2,12 +2,18 @@
 
 A plugin adds one implementation to ctxgraph: a classifier (finds signal
 lines in tool output), a selector (chooses the lines a trimmed output
-shows), a policy (decides what happens to a hook call) or an extractor (a
-language for the code graph). It is a WebAssembly component that runs in
-a sandbox in the hook and in the daemon alike. Its interface is the WIT
-package `ctxgraph:plugin@0.1.0` in [`wit/ctxgraph-plugin.wit`](../wit/ctxgraph-plugin.wit);
-any language that builds components for it can be used. This guide uses
-the Rust SDK.
+shows), a policy (decides what happens to a hook call), an extractor (a
+language for the code graph) or an enricher (adds to the graph of a whole
+project what no single file shows). It comes in one of two kinds:
+
+- a WebAssembly component, sandboxed, running in the hook and in the
+  daemon alike. Its interface is the WIT package `ctxgraph:plugin@0.1.0`
+  in [`wit/ctxgraph-plugin.wit`](../wit/ctxgraph-plugin.wit); any language
+  that builds components for it can be used, and the next section uses
+  the Rust SDK;
+- a program in any language that speaks JSON-RPC on its standard input
+  and output ([Process plugins](#process-plugins)), not sandboxed, run by
+  the daemon and by commands such as `index`.
 
 ## Write one in Rust
 
@@ -113,6 +119,22 @@ in `info()` whenever the plugin would extract differently: files are
 extracted again when the plugin's `plugin.toml` version or this version
 changes.
 
+**enricher**: `version()` returns the plugin's enricher version;
+`enrich(project_root, previous_state)` runs after every index run and
+returns `unchanged` (its input is the same as when it returned
+`previous_state`) or a contribution: a new state, nodes of its own (key,
+kind, name, qualified name, optionally a file and line range) and edges.
+An edge's endpoints are a node id already in the graph, one of its own
+node keys, or a location (path relative to the project root with `/`,
+and a line), which the host resolves to the innermost definition
+containing that line, or to the file. Edges carry a kind, a confidence
+(`extracted` or `inferred`) and optionally a score from 0 to 1, shown by
+`graph neighbors` as `inferred 0.80 by <plugin>`. A contribution replaces
+the previous one as a whole; edges whose endpoint does not resolve are
+dropped and counted in the index report. Own nodes get the ids
+`/enrichment/<plugin>#<key>`. A WASM enricher reads the project only
+through a `read:` grant.
+
 ## Package and install
 
 A plugin directory holds the component and a `plugin.toml`:
@@ -121,7 +143,7 @@ A plugin directory holds the component and a `plugin.toml`:
 name = "my-classifier"
 version = "0.1.0"
 kind = "wasm"
-interface = "classifier"      # classifier, selector, policy or extractor
+interface = "classifier"      # classifier, selector, policy, extractor or enricher
 interface_version = "0.1.0"
 component = "plugin.wasm"     # file name next to plugin.toml; this is the default
 capabilities = []             # what it asks for; only the configuration grants
@@ -153,15 +175,99 @@ classifiers = ["my-classifier", "cargo", "gcc", "generic"]
 # a selector:  [output] selector = "my-selector"
 # a policy:    [hook] policies = ["my-policy", "rules"]
 # a language:  [graph] languages = ["rust", "python", "my-language"]
+# an enricher: [graph] enrichers = ["my-enricher"]
 ```
 
 Plugin names share each kind's namespace with the built-ins and must not
 repeat one. `ctxgraph plugin list` shows what is configured and installed;
 [configuration.md](configuration.md) describes every key.
 
+## Process plugins
+
+A process plugin's `plugin.toml` has `kind = "process"` and a `command`
+instead of a `component`:
+
+```toml
+name = "my-enricher"
+version = "0.1.0"
+kind = "process"
+interface = "enricher"
+interface_version = "0.1.0"
+command = ["python3", "plugin.py"]   # a bare name is looked up on PATH
+```
+
+A program path containing a separator is taken relative to the plugin's
+directory, where the plugin runs. Where Python 3 is installed as `python`
+(some Windows systems), write that.
+
+The protocol is JSON-RPC 2.0, one message per line: ctxgraph writes
+requests to the plugin's standard input, the plugin writes each answer as
+one line to its standard output, and must exit when its input closes.
+Its standard error goes to ctxgraph's error log. The first request is
+
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "initialize",
+ "params": {"interface_version": "0.1.0", "interface": "enricher",
+            "options": {}, "project_root": "/work/app"}}
+```
+
+answered with `{"interface": "enricher"}` (the interface it implements).
+Then come the interface's methods, named and shaped as in the WIT file
+with `snake_case` fields:
+
+| Interface | Methods |
+|---|---|
+| classifier | `is_fallback` → bool; `classify` `{context: {tool_name, command}, lines}` → `[{line, signal: {kind, severity}}]` |
+| selector | `select` `{lines, signals, budget_bytes, query}` → `[{first, last}]` |
+| policy | `evaluate` `{event: {kind, host, session_id, tool_name, tool_input, output_bytes, cwd, project_root}}` → `null` or `{"action": "pass"}`, `{"action": "trim", "selection_bytes", "manifest_bytes"}`, `{"action": "deny_redirect", "message"}`, `{"action": "outline"}` |
+| extractor | `info` → `{version, extensions}`; `extract` `{path, source}` → `{nodes, edges, references}` |
+| enricher | `version` → string; `enrich` `{project_root, previous_state}` → `{"unchanged": true}` or `{state, nodes, edges}` |
+
+`kind` in `evaluate` is `pre_tool_use`, `post_tool_use` or
+`session_start`; `tool_input` is the tool's input as JSON. `extract` gets
+the file as text, so a file that is not UTF-8 is reported as an error of
+that file. An enricher's endpoint is `{"node": id}`, `{"own": key}` or
+`{"at": {"path", "line"}}`. A JSON-RPC error answer fails that call only;
+the plugin keeps running.
+
+A process plugin starts on first use and keeps running in the process
+that started it. A call that gets no answer within
+`process.call_timeout_ms` (`process.enrich_timeout_ms` for `enrich`), a
+plugin that exits, or an answer that is not JSON-RPC for that request
+kills the plugin; it is started again after `process.restart_delay_ms`,
+doubled for each failure in a row up to a minute. A hook answering in its
+own process never starts a process plugin
+([configuration.md](configuration.md#plugins)).
+`plugins/tests/scripted-process/plugin.py` is a small complete example.
+
+## The graphify adapter
+
+`plugins/graphify/` is a process enricher for the knowledge graphs of
+graphify (the Python package `graphifyy`).
+It reads the project's `graphify-out/graph.json` (option `graph` for
+another path) after each index run and never runs graphify itself; while
+the file is unchanged it answers `unchanged` without reading it.
+
+```toml
+[[plugins]]
+name = "graphify"
+path = "/path/to/ctxgraph/plugins/graphify"
+
+[graph]
+enrichers = ["graphify"]
+```
+
+graphify's code nodes are matched to ctxgraph's definitions by file and
+line; its concepts, documents and rationale become nodes of the adapter
+(only those some kept edge reaches). Its INFERRED and AMBIGUOUS edges come
+in as inferred, with graphify's confidence score; its EXTRACTED edges
+only where they touch such a node, since between code they repeat what
+ctxgraph's own extractors read. `graph neighbors` shows them as
+`calls (inferred 0.80 by graphify)`.
+
 ## Sandbox, limits and failures
 
-A plugin reaches no file, environment variable or network unless its
+A WASM plugin reaches no file, environment variable or network unless its
 entry grants it (`read:<dir>`, `write:<dir>`, `env:<NAME>`, `network`);
 [security.md](security.md) says what each grant exposes. A granted
 directory appears to the plugin at its absolute path written with `/`

@@ -8,6 +8,7 @@ pub mod error;
 pub mod event;
 pub mod graph;
 pub mod output;
+pub mod plugin;
 pub mod signal;
 pub mod traits;
 

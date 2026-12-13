@@ -97,3 +97,20 @@ pub mod extractor {
         Confidence, Edge, FileGraph, Guest, LanguageInfo, Node, Reference, Span,
     };
 }
+
+#[cfg(feature = "enricher")]
+pub mod enricher {
+    wit_bindgen::generate!({
+        path: "../../wit",
+        world: "enricher-plugin",
+        export_macro_name: "export_enricher",
+        pub_export_macro: true,
+        default_bindings_module: "ctxgraph_plugin_sdk::enricher",
+        runtime_path: "ctxgraph_plugin_sdk::wit_bindgen::rt",
+    });
+
+    pub use self::ctxgraph::plugin::host::options;
+    pub use self::exports::ctxgraph::plugin::enricher::{
+        Confidence, Contribution, Edge, Endpoint, Enrichment, Guest, Location, Node, Span,
+    };
+}
