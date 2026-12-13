@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 ctxgraph-core.workspace = true
-wasmtime = { workspace = true, default-features = false, features = [
+wasmtime = { workspace = true, features = [
     "runtime",
     "std",
     "cranelift",
@@ -20,7 +20,7 @@ wasmtime = { workspace = true, default-features = false, features = [
     "cache",
     "parallel-compilation",
 ] }
-wasmtime-wasi = { workspace = true, default-features = false, features = ["p2"] }
+wasmtime-wasi = { workspace = true, features = ["p2"] }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

@@ -30,9 +30,11 @@ tree-sitter-typescript = "0.23"
 tree-sitter-javascript = "0.25"
 tree-sitter-rust = "0.24"
 petgraph = "0.8"
-wasmtime = "51"
-wasmtime-wasi = "51"
-wit-bindgen = "0.64"
+# Without default features here: members cannot turn off a workspace
+# dependency's defaults on older cargo, and each adds what it uses.
+wasmtime = { version = "51", default-features = false }
+wasmtime-wasi = { version = "51", default-features = false }
+wit-bindgen = { version = "0.64", default-features = false }
 rmcp = { version = "3.13", default-features = false }
 tokio = "1.54"
 serde = { version = "1.0", features = ["derive"] }

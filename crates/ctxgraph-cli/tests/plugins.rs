@@ -112,7 +112,8 @@ fn install_list_and_check_a_plugin() {
     let installed = env.run(&["plugin", "install", &source.to_string_lossy()]);
     assert!(installed.status.success(), "{}", text(&installed));
     let report = text(&installed);
-    let target = env.home().join("data/plugins/probe-policy");
+    // Joined part by part: the report prints the platform's separators.
+    let target = env.home().join("data").join("plugins").join("probe-policy");
     assert!(
         report.starts_with(&format!(
             "installed probe-policy policy 0.1.0 into {}",
@@ -178,7 +179,13 @@ fn install_refuses_what_does_not_load_and_check_fails_on_it() {
         "{}",
         text(&refused)
     );
-    assert!(!env.home().join("data/plugins/probe-policy").exists());
+    assert!(
+        !env.home()
+            .join("data")
+            .join("plugins")
+            .join("probe-policy")
+            .exists()
+    );
 
     env.configure(&format!(
         "[[plugins]]\nname = \"broken\"\npath = {:?}\n",
