@@ -12,7 +12,7 @@ use ctxgraph_core::traits::OutputStore;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::open::{StoreOptions, open_database};
-use crate::storage_error;
+use crate::{sql_int, storage_error};
 
 /// The trigram tokenizer cannot match anything shorter.
 const MIN_SUBSTRING_CHARS: usize = 3;
@@ -101,7 +101,7 @@ impl SqliteOutputStore {
              LIMIT ?4"
         );
         let source = query.source.as_ref().map(parse_source_id).transpose()?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let limit = sql_int(limit);
         let mut stmt = self.conn.prepare_cached(&sql).map_err(storage_error)?;
         let rows = stmt
             .query_map(params![fts_query, source, query.session_id, limit], |row| {
@@ -279,9 +279,10 @@ impl OutputStore for SqliteOutputStore {
             )
             .map_err(storage_error)?;
         let rows = stmt
-            .query_map(params![id, range.first, range.last], |row| {
-                Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
-            })
+            .query_map(
+                params![id, sql_int(range.first), sql_int(range.last)],
+                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)),
+            )
             .map_err(storage_error)?;
         let mut lines = Vec::new();
         for row in rows {

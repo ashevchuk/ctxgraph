@@ -18,7 +18,9 @@ ctxgraph-core.workspace = true
 ctxgraph-engine.workspace = true
 ctxgraph-graph.workspace = true
 ctxgraph-host-claude.workspace = true
+ctxgraph-mcp.workspace = true
 directories.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [dev-dependencies]
 assert_cmd.workspace = true

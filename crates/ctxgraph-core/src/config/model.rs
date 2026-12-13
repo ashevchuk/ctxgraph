@@ -29,6 +29,7 @@ pub struct Config {
     pub storage: StorageConfig,
     pub log: LogConfig,
     pub graph: GraphConfig,
+    pub mcp: McpConfig,
     pub plugins: Vec<PluginSpec>,
     /// Options for implementations, keyed by kind (`selector`, `store`, ...)
     /// and then by the name they are registered under. Each table is passed
@@ -69,6 +70,7 @@ impl Default for Config {
             storage: StorageConfig::default(),
             log: LogConfig::default(),
             graph: GraphConfig::default(),
+            mcp: McpConfig::default(),
             plugins: Vec::new(),
             components: BTreeMap::new(),
             classifier: Vec::new(),
@@ -266,6 +268,26 @@ impl Default for LogConfig {
         Self {
             level: "warn".to_owned(),
             path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpConfig {
+    /// Longest tool answer; longer ones are cut with a note saying how to
+    /// ask for the rest.
+    pub max_output_bytes: usize,
+}
+
+/// Below Claude Code's 50,000-character limit, past which an MCP result is
+/// saved to a file instead of shown.
+const DEFAULT_MCP_MAX_OUTPUT_BYTES: usize = 40_000;
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            max_output_bytes: DEFAULT_MCP_MAX_OUTPUT_BYTES,
         }
     }
 }

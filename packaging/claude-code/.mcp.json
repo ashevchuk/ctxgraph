@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ctxgraph": {
+      "command": "ctxgraph",
+      "args": ["mcp"]
+    }
+  }
+}

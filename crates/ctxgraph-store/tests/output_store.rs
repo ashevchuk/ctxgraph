@@ -491,3 +491,30 @@ fn concurrent_first_opens_migrate_once() {
         });
     }
 }
+
+#[test]
+fn a_range_open_to_the_largest_line_number_reads_to_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    let id = put(&store, LOG, "s1", "/p");
+    let all = store
+        .lines(
+            &id,
+            LineRange {
+                first: 1,
+                last: u64::MAX,
+            },
+        )
+        .unwrap();
+    assert_eq!(all, LOG.lines().collect::<Vec<_>>());
+    let past_the_end = store
+        .lines(
+            &id,
+            LineRange {
+                first: u64::MAX,
+                last: u64::MAX,
+            },
+        )
+        .unwrap();
+    assert_eq!(past_the_end, Vec::<String>::new());
+}

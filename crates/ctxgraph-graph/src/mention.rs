@@ -7,9 +7,15 @@ use ctxgraph_core::graph::{Mention, NodeId, NodeKind};
 use ctxgraph_core::traits::{GraphStore, MentionResolver};
 use regex::Regex;
 
-/// Most nodes a symbol may match and still be resolved: a name shared by
-/// several definitions says nothing about which one is meant.
+use crate::query::prefer_definitions;
+
+/// Most definitions a symbol may match and still be resolved: a name shared
+/// by several says nothing about which one is meant.
 const UNIQUE_SYMBOL: usize = 1;
+
+/// Nodes fetched to decide whether a symbol is unique. File nodes sort last
+/// and are dropped, so this only needs room for one more definition.
+const SYMBOL_PROBE: usize = UNIQUE_SYMBOL + 1;
 
 /// Recognizes `path:line[:col]` (rustc `-->`, gcc, eslint, Node stacks),
 /// `path(line,col)` (tsc), `File "path", line N` (Python) and names in
@@ -92,7 +98,7 @@ impl MentionResolver for DefaultMentionResolver {
                     .map(|n| n.id))
             }
             Mention::Symbol(name) => {
-                let found = graph.find_by_name(name, UNIQUE_SYMBOL + 1)?;
+                let found = prefer_definitions(graph.find_by_name(name, SYMBOL_PROBE)?);
                 Ok((found.len() == UNIQUE_SYMBOL)
                     .then(|| found.into_iter().next().map(|n| n.id))
                     .flatten())

@@ -159,6 +159,12 @@ background.
 | `graph.outline_max_entries` | `300` | Most definitions listed when a whole-file read is answered with an outline. |
 | `graph.update_tools` | `["Edit", "Write", "MultiEdit", "NotebookEdit"]` | Tools whose call changed a file (named by `file_path` or `notebook_path` in the tool input); the file is re-extracted right after the call, or queued while an indexer runs. |
 
+### `[mcp]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `mcp.max_output_bytes` | `40000` | Longest answer of an MCP tool. A longer one is cut at a line boundary and ends with a note saying so; Claude Code saves MCP answers over 50,000 characters to a file instead of showing them. |
+
 ### Reserved for later phases
 
 `[[plugins]]` with `name`, `path`, `capabilities`, `enabled` and `options`
@@ -170,7 +176,13 @@ background.
 |---|---|
 | `ctxgraph hook <host> <event>` | Answers a hook call; the payload is read from stdin. Hosts: `claude-code`. Events: `post-tool-use`, `pre-tool-use`, `session-start`. Always exits 0; failures go to the error log and the tool output passes unchanged. |
 | `ctxgraph search <text> [--source ID] [--session ID] [--mode auto\|words\|substring] [--limit N]` | Searches stored outputs. Prints `source:line  snippet`. |
-| `ctxgraph show <source> [--lines A-B] [--raw]` | Prints lines of a stored output, numbered unless `--raw`. |
+| `ctxgraph show <source> [--lines A-B] [--raw]` | Prints lines of a stored output, numbered unless `--raw`; all of them without `--lines`. |
+| `ctxgraph graph node <name> [--limit N]` | Definitions with that name, qualified name (`Lexer::next`) or node id: kind, file, line range and id. |
+| `ctxgraph graph neighbors <node> [--direction out\|in\|both] [--kind K]... [--limit N]` | Definitions connected to one: out is what it calls, imports, contains or inherits, in is what does that to it. `--kind` (repeatable) keeps only those edge kinds. |
+| `ctxgraph graph path <from> <to> [--direction out\|in\|both] [--kind K]... [--max-depth N]` | Shortest chain of edges from one definition to another, at most `--max-depth` (6) edges. |
+| `ctxgraph graph outline <file>` | Definitions in one file with line ranges, indented by nesting. The path is absolute or relative to the project root. |
+| `ctxgraph graph overview [--limit N]` | Files by language, definitions by kind, largest files and most referenced definitions. |
+| `ctxgraph mcp` | Serves the MCP tools below over stdin and stdout. |
 | `ctxgraph stats` | Database path; how many outputs, chunks and bytes it holds; graph files, nodes, edges and references; indexing progress while an indexer runs. |
 | `ctxgraph index` | Indexes the project's source files into the code graph. Files whose content and extractor are unchanged are skipped; files that disappeared leave the graph. Reports and does nothing while another indexer runs. Agent sessions start it in the background (`graph.index_on_session_start`). |
 | `ctxgraph purge --source ID \| --session ID \| --this-project \| --all` | Deletes stored outputs. |
@@ -178,7 +190,45 @@ background.
 | `ctxgraph doctor` | Checks configuration, database and pipeline; exits 1 on a failure. |
 | `ctxgraph setup [--scope user\|project\|local] [--settings PATH] [--binary PATH] [--pre-tool-use] [--remove]` | Installs ctxgraph's hook into Claude Code settings, or removes it. See below. |
 
-Every command takes `--project <dir>`.
+Every command takes `--project <dir>`. Without it the project is the
+working directory; for `hook claude-code` and `mcp`, `CLAUDE_PROJECT_DIR`
+comes before the working directory.
+
+Where a graph command takes one definition (`neighbors`, `path`), it takes
+a node id (it contains `#`, such as `src/lib.rs#Lexer::next`) or a name.
+A name must match one definition; when several do, the command fails and
+lists their ids. A file node (`src/main.rs` for `main`) counts only when no
+definition has the name. While an indexer runs, graph answers start with
+a line saying so and how far it is, since the graph is incomplete.
+
+### MCP tools
+
+`ctxgraph mcp` offers these tools. Each answers with the same text as the
+matching command, cut at `mcp.max_output_bytes`. The server reads the
+configuration when it starts; Claude Code restarts it with each session. A failure (an unknown
+name, an ambiguous name, a missing stored output) is returned as a tool
+error whose text says what was wrong, so the model can correct the call.
+
+| Tool | Arguments | Command |
+|---|---|---|
+| `output_search` | `text`, `source`, `session`, `mode`, `limit` | `ctxgraph search` |
+| `output_show` | `source`, `lines` | `ctxgraph show` |
+| `graph_node` | `name`, `limit` | `ctxgraph graph node` |
+| `graph_neighbors` | `node`, `direction` (`out`, `in`, `both`), `kinds`, `limit` | `ctxgraph graph neighbors` |
+| `graph_path` | `from`, `to`, `direction`, `kinds`, `max_depth` | `ctxgraph graph path` |
+| `graph_outline` | `path` | `ctxgraph graph outline` |
+| `graph_overview` | `limit` | `ctxgraph graph overview` |
+| `stats` | none | `ctxgraph stats` |
+
+Claude Code names them `mcp__ctxgraph__<tool>` (or
+`mcp__plugin_ctxgraph_ctxgraph__<tool>` from the plugin); the default
+`hook.exempt_tools` keeps their answers from being trimmed again.
+
+Claude Code keeps MCP servers in its own state file, which it rewrites
+while it runs, so `ctxgraph setup` does not edit it: it prints the
+`claude mcp add --scope <scope> ctxgraph -- <binary> mcp` command for the
+same scope, and `setup --remove` prints the matching `claude mcp remove`.
+The plugin declares the server in its `.mcp.json`.
 
 ### `ctxgraph setup`
 

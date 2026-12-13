@@ -726,3 +726,248 @@ fn compiler_error_lines_link_to_the_functions_they_point_at() {
     assert!(gcc.contains("  scale util.c:2"), "{gcc}");
     assert!(gcc.contains("  main util.c:3"), "{gcc}");
 }
+
+#[test]
+fn graph_commands_answer_from_the_index() {
+    let env = Env::new();
+    write_log_sources(&env.project);
+    env.run(&["index"]);
+
+    let node = env.run(&["graph", "node", "parse"]);
+    assert_eq!(
+        node.trim(),
+        "function parse  src/parser.rs:1-5  id: src/parser.rs#parse"
+    );
+    let callers = env.run(&[
+        "graph",
+        "neighbors",
+        "parse",
+        "--direction",
+        "in",
+        "--kind",
+        "calls",
+    ]);
+    assert!(
+        callers.contains("  <- calls (inferred) function main  src/main.rs:3-7"),
+        "{callers}"
+    );
+    let path = env.run(&["graph", "path", "src/main.rs#main", "parse"]);
+    assert!(path.starts_with("function main  src/main.rs:3-7"), "{path}");
+    assert!(
+        path.contains("  --calls (inferred)-->\nfunction parse"),
+        "{path}"
+    );
+    let outline = env.run(&["graph", "outline", "util.c"]);
+    assert_eq!(outline, "L2-2  function scale\nL3-8  function main\n");
+    let overview = env.run(&["graph", "overview"]);
+    assert!(overview.starts_with("3 files, "), "{overview}");
+    assert!(
+        overview.contains("  src/parser.rs (1 definition)"),
+        "{overview}"
+    );
+
+    // Two functions are named main; the file node src/main.rs is not a
+    // third candidate.
+    let ambiguous = env
+        .cmd()
+        .args(["graph", "neighbors", "main"])
+        .assert()
+        .failure()
+        .get_output()
+        .stderr
+        .clone();
+    let ambiguous = String::from_utf8(ambiguous).unwrap();
+    assert!(ambiguous.contains("2 nodes are named main"), "{ambiguous}");
+    assert!(ambiguous.contains("id: util.c#main"), "{ambiguous}");
+}
+
+/// Sends `calls` (tool name, arguments) to `ctxgraph mcp` after the MCP
+/// handshake and returns the answers in order: the tool list first, then
+/// one result per call.
+fn mcp_session(
+    mut cmd: assert_cmd::Command,
+    calls: &[(&str, serde_json::Value)],
+) -> (Value, Vec<Value>) {
+    let mut input = vec![
+        serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    ];
+    for (n, (name, arguments)) in calls.iter().enumerate() {
+        input.push(
+            serde_json::json!({"jsonrpc": "2.0", "id": n + 2, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}}),
+        );
+    }
+    let stdin = input.iter().fold(String::new(), |mut all, m| {
+        writeln!(all, "{m}").unwrap();
+        all
+    });
+    let out = cmd
+        .arg("mcp")
+        .timeout(std::time::Duration::from_secs(60))
+        .write_stdin(stdin)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let mut answers: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    answers.sort_by_key(|a| a["id"].as_u64());
+    assert_eq!(answers.len(), calls.len() + 2, "{answers:?}");
+    assert_eq!(answers[0]["result"]["serverInfo"]["name"], "ctxgraph");
+    let list = answers[1]["result"].clone();
+    let results = answers[2..].iter().map(|a| a["result"].clone()).collect();
+    (list, results)
+}
+
+fn tool_text(result: &Value) -> (bool, &str) {
+    (
+        result["isError"].as_bool().unwrap_or(false),
+        result["content"][0]["text"].as_str().unwrap(),
+    )
+}
+
+#[test]
+fn mcp_server_answers_every_tool() {
+    let env = Env::new();
+    write_log_sources(&env.project);
+    env.run(&["index"]);
+    manifest_for_log(&env, "fixtures/logs/cargo-build.log", "cargo build");
+
+    let calls = [
+        ("output_search", serde_json::json!({"text": "cannot add"})),
+        (
+            "output_show",
+            serde_json::json!({"source": "1", "lines": "1-3"}),
+        ),
+        ("graph_node", serde_json::json!({"name": "scale"})),
+        (
+            "graph_neighbors",
+            serde_json::json!({"node": "parse", "direction": "in", "kinds": ["calls"]}),
+        ),
+        (
+            "graph_path",
+            serde_json::json!({"from": "src/main.rs#main", "to": "parse"}),
+        ),
+        ("graph_outline", serde_json::json!({"path": "util.c"})),
+        ("graph_overview", serde_json::json!({})),
+        ("stats", serde_json::json!({})),
+    ];
+    // Started outside the project, as Claude Code may; the project comes
+    // from CLAUDE_PROJECT_DIR.
+    let mut cmd = env.cmd();
+    cmd.current_dir(env.home.parent().unwrap());
+    let (list, results) = mcp_session(cmd, &calls);
+
+    let mut names: Vec<&str> = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    let mut expected: Vec<&str> = calls.iter().map(|(name, _)| *name).collect();
+    expected.sort_unstable();
+    assert_eq!(names, expected);
+
+    let expect = [
+        "1:",
+        "     1  ",
+        "function scale  util.c:2-2  id: util.c#scale",
+        "<- calls (inferred) function main  src/main.rs:3-7",
+        "--calls (inferred)-->\nfunction parse",
+        "L2-2  function scale\nL3-8  function main\n",
+        "3 files, ",
+        "graph:    3 files",
+    ];
+    for ((name, _), (result, wanted)) in calls.iter().zip(results.iter().zip(expect)) {
+        let (is_error, text) = tool_text(result);
+        assert!(!is_error, "{name}: {text}");
+        assert!(text.contains(wanted), "{name}: {text}");
+    }
+}
+
+#[test]
+fn mcp_tool_failures_and_long_answers_are_reported_in_the_answer() {
+    let env = Env::new();
+    write_log_sources(&env.project);
+    env.run(&["index"]);
+    manifest_for_log(&env, "fixtures/logs/cargo-build.log", "cargo build");
+
+    let mut cmd = env.cmd();
+    cmd.env("CTXGRAPH_MCP__MAX_OUTPUT_BYTES", "200");
+    let (_, results) = mcp_session(
+        cmd,
+        &[
+            ("output_show", serde_json::json!({"source": "1"})),
+            ("graph_neighbors", serde_json::json!({"node": "main"})),
+            (
+                "graph_neighbors",
+                serde_json::json!({"node": "parse", "direction": "up"}),
+            ),
+            ("output_show", serde_json::json!({"source": "999"})),
+        ],
+    );
+    let (is_error, cut) = tool_text(&results[0]);
+    assert!(!is_error);
+    assert!(cut.contains("[ctxgraph] Answer cut at "), "{cut}");
+    assert!(cut.len() < 400, "{cut}");
+    for (result, wanted) in results[1..].iter().zip([
+        "2 nodes are named main",
+        "unknown direction \"up\"",
+        "no stored output with id 999",
+    ]) {
+        let (is_error, text) = tool_text(result);
+        assert!(is_error, "{text}");
+        assert!(text.contains(wanted), "{text}");
+    }
+}
+
+/// The plugin runs `ctxgraph` with these arguments; a renamed command or
+/// event would silently disable it.
+#[test]
+fn the_plugin_runs_commands_the_binary_has() {
+    let env = Env::new();
+    let read = |path: &str| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(repo_file(path)).unwrap()).unwrap()
+    };
+    let mut invocations: Vec<Vec<String>> = Vec::new();
+    let hooks = read("packaging/claude-code/hooks/hooks.json");
+    for groups in hooks["hooks"].as_object().unwrap().values() {
+        for group in groups.as_array().unwrap() {
+            for hook in group["hooks"].as_array().unwrap() {
+                let words: Vec<String> = hook["command"]
+                    .as_str()
+                    .unwrap()
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect();
+                assert_eq!(words[0], "ctxgraph");
+                invocations.push(words[1..].to_vec());
+            }
+        }
+    }
+    let mcp = read("packaging/claude-code/.mcp.json");
+    for server in mcp["mcpServers"].as_object().unwrap().values() {
+        assert_eq!(server["command"], "ctxgraph");
+        invocations.push(
+            server["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap().to_owned())
+                .collect(),
+        );
+    }
+    assert_eq!(invocations.len(), 2, "{invocations:?}");
+    for args in invocations {
+        env.cmd().args(&args).arg("--help").assert().success();
+    }
+}

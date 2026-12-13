@@ -59,6 +59,17 @@ fn qualified_depth(qualified: &str) -> usize {
     }
 }
 
+/// Drops file nodes when any other node is present.
+pub fn prefer_definitions(nodes: Vec<Node>) -> Vec<Node> {
+    if nodes.iter().all(|n| n.kind == NodeKind::File) {
+        return nodes;
+    }
+    nodes
+        .into_iter()
+        .filter(|n| n.kind != NodeKind::File)
+        .collect()
+}
+
 /// Graph queries over a store.
 pub struct GraphQueries<'a> {
     store: &'a dyn GraphStore,
@@ -82,6 +93,13 @@ impl<'a> GraphQueries<'a> {
     /// Nodes named `name` (or with that qualified name).
     pub fn find(&self, name: &str, limit: usize) -> Result<Vec<Node>> {
         self.store.find_by_name(name, limit)
+    }
+
+    /// Like [`Self::find`], but a definition hides a file node of the same
+    /// name: `main` means the function, not `main.rs`, unless only the file
+    /// matches.
+    pub fn find_definitions(&self, name: &str, limit: usize) -> Result<Vec<Node>> {
+        Ok(prefer_definitions(self.store.find_by_name(name, limit)?))
     }
 
     pub fn neighbors(

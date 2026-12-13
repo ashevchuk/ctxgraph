@@ -70,7 +70,7 @@ pub trait GraphStore: Send {
 
     fn node(&self, id: &NodeId) -> Result<Option<Node>>;
 
-    /// Nodes whose name or qualified name equals `name`.
+    /// Nodes whose name or qualified name equals `name`, file nodes last.
     fn find_by_name(&self, name: &str, limit: usize) -> Result<Vec<Node>>;
 
     /// Nodes of one file in source order.

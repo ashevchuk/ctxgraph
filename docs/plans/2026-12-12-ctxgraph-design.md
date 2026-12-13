@@ -314,14 +314,35 @@ the error log (anti-goal A2). The hook enforces its own deadline.
 
 ### 5.7 Interfaces
 
-CLI (`ctxgraph`): `hook <host>`, `mcp`, `index [path]`, `search`, `show
+CLI (`ctxgraph`): `hook <host>`, `mcp`, `index`, `search`, `show
 <source> [--lines a-b]`, `graph node|neighbors|path|outline|overview`,
 `stats`, `purge`, `config show`, `plugin list|install|check`, `setup`,
-`doctor`.
+`doctor`. Every command takes `--project <dir>` (so `index` needs no path
+argument).
 
 MCP tools: `output_search`, `output_show`, `graph_node`, `graph_neighbors`,
 `graph_path`, `graph_outline`, `graph_overview`, `stats`.
-*My call:* MCP via the official Rust SDK `rmcp`.
+*My call:* MCP via the official Rust SDK `rmcp`, over stdio.
+
+- The CLI and the MCP server call the same operations
+  (`ctxgraph_engine::ops`), which return the answer text, so a tool and its
+  command never disagree.
+- A tool's failure is a tool error with a message the model can act on
+  (an ambiguous name lists the candidate ids), not a protocol error.
+- Answers are cut at `mcp.max_output_bytes` (40,000 by default) at a line
+  boundary with a note, below Claude Code's 50,000-character limit past
+  which an MCP result is written to a file instead of shown.
+- A name given where one definition is needed must match exactly one;
+  definitions hide file nodes of the same name (`main` is the function,
+  not `main.rs`). Name lookups sort file nodes last so a limit never drops
+  a definition for a file.
+- Graph answers given while an indexer runs start with its progress.
+- The MCP server finds its project like the hook: `--project`, then
+  `CLAUDE_PROJECT_DIR`, then the working directory.
+- `ctxgraph setup` does not register the MCP server: Claude Code keeps MCP
+  servers in its state file (`~/.claude.json`), which it rewrites while
+  running; setup prints the `claude mcp add` command instead. The plugin
+  declares the server in `.mcp.json`.
 
 ### 5.8 Packaging
 

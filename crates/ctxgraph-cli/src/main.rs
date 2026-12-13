@@ -6,16 +6,19 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ctxgraph_core::event::HookKind;
-use ctxgraph_core::output::{LineRange, PurgeScope, SearchMode, SearchQuery, SourceId};
-use ctxgraph_core::traits::{GraphStore, OutputStore};
+use ctxgraph_core::graph::{Direction, EdgeKind};
+use ctxgraph_core::output::{PurgeScope, SearchMode, SourceId};
+use ctxgraph_core::traits::OutputStore;
+use ctxgraph_engine::ops;
 use ctxgraph_engine::setup::{HOME_ENV, env_vars, project_root};
 use ctxgraph_engine::{
     ErrorSink, FileErrorLog, GraphUpdate, HookContext, IndexRun, Paths, Registries,
     SessionStartAction, Setup, run_fail_open,
 };
+use ctxgraph_graph::query::PathOptions;
 
 /// Starts `ctxgraph index` as a detached process unless an indexer is
 /// already running; the hook returns without waiting for it.
@@ -116,6 +119,11 @@ enum Command {
     },
     /// Show what the project's database holds.
     Stats,
+    /// Query the code graph.
+    #[command(subcommand)]
+    Graph(GraphCommand),
+    /// Serve MCP over stdin and stdout: output retrieval and graph queries.
+    Mcp,
     /// Index the project's source files into the code graph. Unchanged
     /// files are skipped; does nothing while another indexer runs.
     Index,
@@ -201,6 +209,70 @@ struct PurgeArgs {
     /// Everything in the project's database.
     #[arg(long)]
     all: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum GraphCommand {
+    /// Find definitions by name, qualified name or node id.
+    Node {
+        name: String,
+        /// Most nodes to print.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Definitions connected to one definition.
+    Neighbors {
+        /// A unique name, a qualified name or a node id.
+        node: String,
+        #[arg(long, value_enum, default_value_t = Dir::Both)]
+        direction: Dir,
+        /// Edge kind to follow (calls, imports, contains, references,
+        /// inherits); repeatable; default all.
+        #[arg(long = "kind")]
+        kinds: Vec<String>,
+        /// Most neighbors to print.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Shortest chain of edges from one definition to another.
+    Path {
+        from: String,
+        to: String,
+        #[arg(long, value_enum, default_value_t = Dir::Out)]
+        direction: Dir,
+        /// Edge kind to follow; repeatable; default all.
+        #[arg(long = "kind")]
+        kinds: Vec<String>,
+        /// Longest path, in edges.
+        #[arg(long, default_value_t = 6)]
+        max_depth: usize,
+    },
+    /// Definitions in one file with their line ranges.
+    Outline { path: PathBuf },
+    /// Languages, definition kinds, largest files, most referenced nodes.
+    Overview {
+        /// Entries per list.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+}
+
+/// Edge direction: out follows what a definition uses, in what uses it.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Dir {
+    Out,
+    In,
+    Both,
+}
+
+impl From<Dir> for Direction {
+    fn from(dir: Dir) -> Self {
+        match dir {
+            Dir::Out => Self::Outgoing,
+            Dir::In => Self::Incoming,
+            Dir::Both => Self::Both,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -297,7 +369,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Setup(args) => return setup(cli.project, args).map(|()| ExitCode::SUCCESS),
         _ => {}
     }
-    let setup = load(cli.project, None)?;
+    // An MCP server started by Claude Code learns the project the same way
+    // a hook does.
+    let announced = matches!(cli.command, Command::Mcp)
+        .then(|| std::env::var_os(CLAUDE_PROJECT_DIR).map(PathBuf::from))
+        .flatten();
+    let setup = load(cli.project, announced)?;
     match cli.command {
         Command::Hook { .. } | Command::Doctor | Command::Setup(_) => {
             unreachable!("handled before")
@@ -309,51 +386,29 @@ fn run(cli: Cli) -> Result<ExitCode> {
             mode,
             limit,
         } => {
-            let hits = setup.open_store()?.search(&SearchQuery {
-                text,
-                mode: match mode {
-                    Mode::Auto => SearchMode::Auto,
-                    Mode::Words => SearchMode::Words,
-                    Mode::Substring => SearchMode::Substring,
-                },
-                source: source.map(SourceId),
-                session_id: session,
-                limit,
-            })?;
-            if hits.is_empty() {
-                println!("No matches.");
-            }
-            for hit in hits {
-                println!(
-                    "{}:{}  {}",
-                    hit.source.0,
-                    hit.lines.first,
-                    hit.snippet.replace('\n', " ")
-                );
-            }
+            let mode = match mode {
+                Mode::Auto => SearchMode::Auto,
+                Mode::Words => SearchMode::Words,
+                Mode::Substring => SearchMode::Substring,
+            };
+            print!(
+                "{}",
+                ops::search(&setup, &text, mode, source, session, limit)?
+            );
         }
         Command::Show { source, lines, raw } => {
-            let store = setup.open_store()?;
-            let id = SourceId(source);
-            if store.meta(&id)?.is_none() {
-                bail!("no stored output with id {}", id.0);
-            }
-            let range = match lines.as_deref() {
-                Some(text) => parse_range(text)?,
-                None => LineRange {
-                    first: 1,
-                    last: u64::MAX,
-                },
-            };
-            for (number, line) in (range.first..).zip(store.lines(&id, range)?) {
-                if raw {
-                    println!("{line}");
-                } else {
-                    println!("{number:>6}  {line}");
-                }
-            }
+            let range = lines.as_deref().map(ops::parse_lines).transpose()?;
+            print!("{}", ops::show(&setup, &source, range, !raw)?);
         }
-        Command::Stats => print_stats(&setup)?,
+        Command::Stats => print!("{}", ops::stats(&setup)?),
+        Command::Graph(command) => print!("{}", graph(&setup, command)?),
+        Command::Mcp => {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(ctxgraph_mcp::serve_stdio(setup))
+                .map_err(|err| anyhow::anyhow!(err))?;
+        }
         Command::Index => index(&setup)?,
         Command::Purge(args) => {
             let scope = if let Some(source) = args.source {
@@ -422,6 +477,10 @@ fn setup(project: Option<PathBuf>, args: &SetupArgs) -> Result<()> {
             ),
             Removal::NothingToDo => println!("No ctxgraph hooks in {}.", settings.display()),
         }
+        println!(
+            "If you added the MCP server, remove it with: claude mcp remove ctxgraph --scope {}",
+            mcp_scope(args.scope)
+        );
         return Ok(());
     }
     let binary = match &args.binary {
@@ -440,24 +499,67 @@ fn setup(project: Option<PathBuf>, args: &SetupArgs) -> Result<()> {
         settings.display(),
         binary.display()
     );
+    // Claude Code keeps MCP servers in its own state file, which it rewrites
+    // while running; its CLI is the safe way to change that file.
+    println!(
+        "To add the MCP server (output retrieval and graph queries), run:\n  \
+         claude mcp add --scope {} ctxgraph -- {} mcp",
+        mcp_scope(args.scope),
+        shell_word(&binary.to_string_lossy())
+    );
     Ok(())
 }
 
-fn print_stats(setup: &Setup) -> Result<()> {
-    let stats = setup.open_store()?.stats()?;
-    let graph = setup.open_graph_store()?.stats()?;
-    println!("database: {}", setup.database_path().display());
-    println!("sources:  {}", stats.sources);
-    println!("chunks:   {}", stats.chunks);
-    println!("bytes:    {}", stats.stored_bytes);
-    println!(
-        "graph:    {} files, {} nodes, {} edges, {} references",
-        graph.files, graph.nodes, graph.edges, graph.references
-    );
-    if let Some(progress) = setup.lock_files().status()? {
-        println!("indexing: {} of {} files", progress.done, progress.total);
+/// The `claude mcp add --scope` value matching a settings scope.
+fn mcp_scope(scope: Scope) -> &'static str {
+    match scope {
+        Scope::User => "user",
+        Scope::Project => "project",
+        Scope::Local => "local",
     }
-    Ok(())
+}
+
+/// Quotes a path for a copy-pasted shell command when it has spaces.
+fn shell_word(text: &str) -> String {
+    if text.contains(char::is_whitespace) {
+        format!("\"{text}\"")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn graph(setup: &Setup, command: GraphCommand) -> Result<String> {
+    let kinds = |names: &[String]| -> Vec<EdgeKind> {
+        names.iter().map(|k| EdgeKind::from_name(k)).collect()
+    };
+    Ok(match command {
+        GraphCommand::Node { name, limit } => ops::graph_node(setup, &name, limit)?,
+        GraphCommand::Neighbors {
+            node,
+            direction,
+            kinds: names,
+            limit,
+        } => ops::graph_neighbors(setup, &node, direction.into(), &kinds(&names), limit)?,
+        GraphCommand::Path {
+            from,
+            to,
+            direction,
+            kinds: names,
+            max_depth,
+        } => ops::graph_path(
+            setup,
+            &from,
+            &to,
+            &PathOptions {
+                direction: direction.into(),
+                kinds: kinds(&names),
+                max_depth,
+                ..PathOptions::default()
+            },
+        )?,
+        GraphCommand::Outline { path } => ops::graph_outline(setup, &path)?,
+        GraphCommand::Overview { limit } => ops::graph_overview(setup, limit)?,
+    })
 }
 
 fn index(setup: &Setup) -> Result<()> {
@@ -484,35 +586,6 @@ fn index(setup: &Setup) -> Result<()> {
         ),
     }
     Ok(())
-}
-
-fn parse_range(text: &str) -> Result<LineRange> {
-    let parse = |s: &str| -> Result<u64> {
-        let n: u64 = s
-            .trim()
-            .parse()
-            .with_context(|| format!("invalid line number {s:?}"))?;
-        if n == 0 {
-            bail!("line numbers start at 1");
-        }
-        Ok(n)
-    };
-    let range = if let Some((first, last)) = text.split_once('-') {
-        LineRange {
-            first: parse(first)?,
-            last: parse(last)?,
-        }
-    } else {
-        let line = parse(text)?;
-        LineRange {
-            first: line,
-            last: line,
-        }
-    };
-    if range.last < range.first {
-        bail!("line range {text:?} ends before it starts");
-    }
-    Ok(range)
 }
 
 /// Prints one line per check; exits 1 if any check fails.

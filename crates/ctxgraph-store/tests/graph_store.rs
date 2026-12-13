@@ -319,3 +319,34 @@ fn graph_and_outputs_share_the_database_independently() {
     outputs.purge(&PurgeScope::All).unwrap();
     assert_eq!(graph.stats().unwrap().nodes, 4);
 }
+
+#[test]
+fn file_nodes_sort_after_definitions_of_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = indexed(dir.path());
+    // A file node named like the function, at a path sorting first.
+    let file = FileGraph {
+        nodes: vec![node("a/tokenize.c", "tokenize", NodeKind::File, (1, 9))],
+        ..FileGraph::default()
+    };
+    store
+        .replace_file(&record("a/tokenize.c", "h3"), &file)
+        .unwrap();
+
+    let found = store.find_by_name("tokenize", 10).unwrap();
+    let kinds: Vec<NodeKind> = found.iter().map(|n| n.kind.clone()).collect();
+    assert_eq!(kinds, [NodeKind::Function, NodeKind::File]);
+    // With room for one node, the definition is the one returned.
+    assert_eq!(
+        store.find_by_name("tokenize", 1).unwrap()[0].kind,
+        NodeKind::Function
+    );
+}
+
+#[test]
+fn limits_beyond_what_sqlite_holds_mean_no_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = indexed(dir.path());
+    assert_eq!(store.find_by_name("parse", usize::MAX).unwrap().len(), 1);
+    assert_eq!(store.overview(usize::MAX).unwrap().largest_files.len(), 2);
+}

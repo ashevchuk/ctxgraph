@@ -18,6 +18,7 @@ ctxgraph-plugin-wasm = { path = "crates/ctxgraph-plugin-wasm" }
 ctxgraph-plugin-proc = { path = "crates/ctxgraph-plugin-proc" }
 ctxgraph-host-claude = { path = "crates/ctxgraph-host-claude" }
 ctxgraph-engine = { path = "crates/ctxgraph-engine" }
+ctxgraph-mcp = { path = "crates/ctxgraph-mcp" }
 
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 tree-sitter = "0.27"
@@ -30,7 +31,7 @@ tree-sitter-rust = "0.24"
 petgraph = "0.8"
 wasmtime = "51"
 wit-bindgen = "0.64"
-rmcp = "3.13"
+rmcp = { version = "3.13", default-features = false }
 tokio = "1.54"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }

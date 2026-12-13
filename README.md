@@ -6,12 +6,22 @@ of the project. Claude Code is the first supported host.
 
 ## Status
 
-Early development. Working: the `ctxgraph hook claude-code post-tool-use`
-hook (trims large output, stores it, replaces it with shown lines plus a
-manifest), and `search`, `show`, `stats`, `purge`, `config show` and
-`doctor`; `ctxgraph setup` (and `setup --remove`) for Claude Code settings,
-and a Claude Code plugin in `packaging/claude-code/`. Not yet: the code
-graph, plugins.
+Early development. Working:
+
+- the Claude Code hook: large output is trimmed, stored and replaced with
+  the most useful lines plus a manifest of what was hidden, with error
+  lines linked to the functions they point at; a whole-file read of
+  indexed code is answered with the file's outline;
+- the code graph: `ctxgraph index` (also started in the background when a
+  session starts, and kept current after edits) and `ctxgraph graph
+  node|neighbors|path|outline|overview`;
+- the MCP server `ctxgraph mcp`, with the same retrieval and graph queries
+  as tools;
+- `search`, `show`, `stats`, `purge`, `config show`, `doctor`, and `setup`
+  (and `setup --remove`) for Claude Code settings; a Claude Code plugin in
+  `packaging/claude-code/`.
+
+Not yet: the background daemon, plugins.
 
 ## Usage
 
@@ -23,9 +33,11 @@ ctxgraph setup            # user settings; --scope project|local for others
 ctxgraph doctor           # checks configuration, database and pipeline
 ```
 
-or load the plugin instead: `claude --plugin-dir packaging/claude-code`
-(with `ctxgraph` on `PATH`). `ctxgraph setup --remove` takes the hook out
-and restores the settings file.
+`ctxgraph setup` prints the `claude mcp add` command that adds the MCP
+server. Or load the plugin instead, which brings the hook and the MCP
+server: `claude --plugin-dir packaging/claude-code` (with `ctxgraph` on
+`PATH`). `ctxgraph setup --remove` takes the hook out and restores the
+settings file.
 
 When a tool prints more than 8 KiB, the model sees the most useful lines
 (every kind of error, warning and failure, the head and tail) followed by a

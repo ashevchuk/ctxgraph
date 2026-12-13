@@ -12,7 +12,7 @@ use ctxgraph_core::traits::GraphStore;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::open::{StoreOptions, open_database};
-use crate::storage_error;
+use crate::{sql_int, storage_error};
 
 const NODE_COLUMNS: &str = "n.id, n.kind, n.name, n.qualified_name, f.path, \
      n.start_byte, n.end_byte, n.start_line, n.end_line";
@@ -291,10 +291,10 @@ impl GraphStore for SqliteGraphStore {
             &format!(
                 "SELECT {NODE_COLUMNS} FROM nodes n JOIN files f ON f.id = n.file_id
                  WHERE n.name = ?1 OR n.qualified_name = ?1
-                 ORDER BY n.qualified_name, f.path
+                 ORDER BY n.kind = 'file', n.qualified_name, f.path
                  LIMIT ?2"
             ),
-            params![name, limit],
+            params![name, sql_int(limit)],
         )
     }
 
@@ -337,7 +337,7 @@ impl GraphStore for SqliteGraphStore {
         let pairs = |sql: &str| -> ctxgraph_core::Result<Vec<(String, u64)>> {
             let mut stmt = self.conn.prepare(sql).map_err(storage_error)?;
             let rows = stmt
-                .query_map([limit], |row| {
+                .query_map([sql_int(limit)], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
                 })
                 .map_err(storage_error)?;
@@ -377,7 +377,7 @@ impl GraphStore for SqliteGraphStore {
         );
         let mut stmt = self.conn.prepare(&sql).map_err(storage_error)?;
         let rows = stmt
-            .query_map([limit], |row| {
+            .query_map([sql_int(limit)], |row| {
                 Ok((node_from_row(row)?, row.get::<_, u64>(9)?))
             })
             .map_err(storage_error)?;
