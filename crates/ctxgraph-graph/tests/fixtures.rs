@@ -263,3 +263,38 @@ fn file_node_contains_top_level_definitions_and_owns_stray_references() {
         ],
     );
 }
+
+/// Ids of the nodes `language`'s extractor finds in `source`, which must
+/// all differ: the store keys nodes by id.
+fn unique_ids(language: &str, file: &str, source: &str) -> Vec<String> {
+    let graph = extractor(language)
+        .extract(Path::new(file), source.as_bytes())
+        .unwrap();
+    let ids: Vec<String> = graph.nodes.iter().map(|n| n.id.0.clone()).collect();
+    let mut sorted = ids.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), ids.len(), "repeated ids in {ids:?}");
+    ids
+}
+
+#[test]
+fn an_anonymous_definition_does_not_take_the_file_id() {
+    let ids = unique_ids(
+        "cpp",
+        "a.cpp",
+        "enum : unsigned char { REQ_A, REQ_B };\nstruct Req { int kind; };\n",
+    );
+    assert!(ids.contains(&"a.cpp#Req".to_owned()), "{ids:?}");
+}
+
+#[test]
+fn repeats_of_one_name_on_one_line_get_distinct_ids() {
+    let ids = unique_ids(
+        "javascript",
+        "min.js",
+        "var a = {set: function(){}}, b = {set: function(){}}, c = {set: function(){}};\n",
+    );
+    let sets: Vec<&String> = ids.iter().filter(|id| id.contains("set")).collect();
+    assert_eq!(sets.len(), 3, "{ids:?}");
+}

@@ -218,6 +218,12 @@ impl QueryExtractor {
             let (Some((role, node)), Some(name)) = (role, name) else {
                 continue;
             };
+            // An anonymous definition (C++ `enum : uint8_t { ... }`) has an
+            // empty name: nothing can refer to it, and its id would be the
+            // file's.
+            if text(name).is_empty() {
+                continue;
+            }
             if let Some(kind) = role.strip_prefix("definition.") {
                 let node = self.expand(node);
                 let captured = Captured {
@@ -469,23 +475,31 @@ impl<'a> Builder<'a> {
     }
 
     /// `path#qualified`, with `@line` added to repeats (overloads, a C++
-    /// declaration and its definition).
+    /// declaration and its definition) and `.2`, `.3`, ... to repeats
+    /// starting on the same line.
     fn assign_ids(&self) -> Vec<NodeId> {
-        let mut used: HashMap<&str, usize> = HashMap::new();
+        let mut used: HashSet<String> = HashSet::new();
         self.definitions
             .iter()
             .zip(&self.qualified)
             .map(|(definition, name)| {
-                let count = used.entry(name).or_insert(0);
-                *count += 1;
-                if *count == 1 {
-                    NodeId(format!("{}#{name}", self.path_text))
+                let plain = format!("{}#{name}", self.path_text);
+                let at_line = format!("{plain}@{}", definition.start_line);
+                let id = if !used.contains(&plain) {
+                    plain
+                } else if !used.contains(&at_line) {
+                    at_line
                 } else {
-                    NodeId(format!(
-                        "{}#{name}@{}",
-                        self.path_text, definition.start_line
-                    ))
-                }
+                    // Several repeats can start on one line (minified code,
+                    // macros): count on from there. Fewer ids exist than
+                    // definitions, so one of these is free.
+                    (2..=self.definitions.len() + 2)
+                        .map(|n| format!("{at_line}.{n}"))
+                        .find(|candidate| !used.contains(candidate))
+                        .expect("more candidates than ids in use")
+                };
+                used.insert(id.clone());
+                NodeId(id)
             })
             .collect()
     }

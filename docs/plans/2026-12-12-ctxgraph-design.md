@@ -297,7 +297,12 @@ the error log (anti-goal A2). The hook enforces its own deadline.
 - Graph: `files` (path, content hash, language, extractor version), `nodes`
   (id, kind, name, qualified name, file, span), `edges` (src, dst, kind,
   provenance EXTRACTED/INFERRED, origin plugin), `refs` (src node, target
-  name, kind, line). An extractor sees one file, so a call or import of
+  name, kind, line). A node's id is `<path>#<qualified name>`; a later
+  definition with the same qualified name in the file adds `@<line>`, and
+  further ones starting on that line `.2`, `.3` and so on (minified code,
+  macros). The file node is `<path>#`; an anonymous definition (an empty
+  name, such as C++ `enum : uint8_t { ... }`) is not a node, since its id
+  would be the file's and nothing can refer to it. An extractor sees one file, so a call or import of
   something defined elsewhere is stored as a reference by name and
   resolved against `nodes` when queried, as an INFERRED edge. Updating a
   file then touches only that file's rows. A reference resolves only to nodes
