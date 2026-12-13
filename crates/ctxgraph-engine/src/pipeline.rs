@@ -29,6 +29,16 @@ pub struct HookContext {
     pub project_dir: Option<PathBuf>,
 }
 
+/// What a hook call needs, judged without side effects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Triage {
+    /// Nothing would happen; this is what to print, if anything.
+    PassThrough(Option<String>),
+    /// The call trims, denies, outlines, updates the graph or starts a
+    /// session.
+    Work,
+}
+
 /// Opens the output store; called on the first trim only.
 pub type StoreFactory = Box<dyn Fn() -> Result<Box<dyn OutputStore>> + Send + Sync>;
 
@@ -83,6 +93,16 @@ pub trait GraphLookup: Send + Sync {
 /// Brings the graph up to date after a tool changed a file.
 pub trait GraphUpdate: Send + Sync {
     fn file_changed(&self, path: &Path) -> Result<()>;
+}
+
+/// Whether `action` does anything at hook point `kind`: deny and redirect
+/// only before a tool runs, trim and outline only after.
+fn acts_at(action: &Action, kind: HookKind) -> bool {
+    match action {
+        Action::Pass => false,
+        Action::DenyRedirect { .. } => kind == HookKind::PreToolUse,
+        Action::Trim { .. } | Action::Outline => kind == HookKind::PostToolUse,
+    }
 }
 
 /// Tool input fields that name the file a tool changed.
@@ -201,26 +221,27 @@ impl Engine {
 
     /// Re-extracts the file a `graph.update_tools` tool changed.
     fn update_graph(&self, event: &HookEvent) -> Result<()> {
-        let Some(update) = &self.graph_update else {
-            return Ok(());
-        };
+        match (&self.graph_update, self.changed_file(event)) {
+            (Some(update), Some(path)) => update.file_changed(&path),
+            _ => Ok(()),
+        }
+    }
+
+    /// The absolute path of the file a `graph.update_tools` tool changed.
+    fn changed_file(&self, event: &HookEvent) -> Option<PathBuf> {
         let tool = event.tool_name.as_deref().unwrap_or_default();
         if !self.config.graph.update_tools.iter().any(|t| t == tool) {
-            return Ok(());
+            return None;
         }
-        let Some(path) = CHANGED_FILE_FIELDS
+        let path = CHANGED_FILE_FIELDS
             .iter()
-            .find_map(|field| event.tool_input.get(*field).and_then(|p| p.as_str()))
-        else {
-            return Ok(());
-        };
+            .find_map(|field| event.tool_input.get(*field).and_then(|p| p.as_str()))?;
         let path = Path::new(path);
-        let absolute = if path.is_absolute() {
+        Some(if path.is_absolute() {
             path.to_path_buf()
         } else {
             event.cwd.join(path)
-        };
-        update.file_changed(&absolute)
+        })
     }
 
     #[must_use]
@@ -317,16 +338,46 @@ impl Engine {
         payload: &[u8],
         context: &HookContext,
     ) -> Result<Option<String>> {
-        let mut event = self.host.decode(kind, payload)?;
-        event.project_root = context
-            .project_dir
-            .clone()
-            .or_else(|| Some(event.cwd.clone()));
+        let event = self.decode(kind, payload, context)?;
         if event.kind == HookKind::PostToolUse {
             self.update_graph(&event)?;
         }
         let decision = self.decide(&event)?;
         self.host.encode(&event, &decision)
+    }
+
+    /// Answers a call that would do nothing, as [`Engine::handle`] would,
+    /// without opening a store or touching the graph.
+    pub fn triage(&self, kind: HookKind, payload: &[u8], context: &HookContext) -> Result<Triage> {
+        let event = self.decode(kind, payload, context)?;
+        if event.kind == HookKind::SessionStart
+            || (event.kind == HookKind::PostToolUse && self.changed_file(&event).is_some())
+            || acts_at(&self.chosen_action(&event)?, event.kind)
+        {
+            return Ok(Triage::Work);
+        }
+        self.host
+            .encode(&event, &Decision::Allow)
+            .map(Triage::PassThrough)
+    }
+
+    fn decode(&self, kind: HookKind, payload: &[u8], context: &HookContext) -> Result<HookEvent> {
+        let mut event = self.host.decode(kind, payload)?;
+        event.project_root = context
+            .project_dir
+            .clone()
+            .or_else(|| Some(event.cwd.clone()));
+        Ok(event)
+    }
+
+    /// The first policy's opinion, or [`Action::Pass`].
+    fn chosen_action(&self, event: &HookEvent) -> Result<Action> {
+        for policy in &self.policies {
+            if let Some(chosen) = policy.evaluate(event)? {
+                return Ok(chosen);
+            }
+        }
+        Ok(Action::Pass)
     }
 
     fn decide(&self, event: &HookEvent) -> Result<Decision> {
@@ -338,16 +389,10 @@ impl Engine {
             }
             return Ok(Decision::Allow);
         }
-        let mut action = Action::Pass;
-        for policy in &self.policies {
-            if let Some(chosen) = policy.evaluate(event)? {
-                action = chosen;
-                break;
-            }
-        }
+        let action = self.chosen_action(event)?;
         // Exemptions only matter when something would happen, so passing
         // calls never compile their patterns.
-        if !matches!(action, Action::Pass) && self.is_exempt(event)? {
+        if !acts_at(&action, event.kind) || self.is_exempt(event)? {
             return Ok(Decision::Allow);
         }
         Ok(match action {

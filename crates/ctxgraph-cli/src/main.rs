@@ -325,6 +325,17 @@ fn hook(project: Option<PathBuf>, host: &str, event: HookEvent) {
     let answer = |spent| {
         ctxgraph_engine::hook::answer_in_process(&setup, host, kind, &payload, &label, spent, emit);
     };
+    // The daemon has nothing to add to a call that does nothing (design 5.11).
+    if setup.resolved.config.daemon.enabled
+        && let Ok(Some(output)) = catch_unwind(AssertUnwindSafe(|| {
+            ctxgraph_engine::hook::pass_through_answer(&setup, host, kind, &payload)
+        }))
+    {
+        if let Some(output) = output {
+            emit(&output);
+        }
+        return;
+    }
     match catch_unwind(AssertUnwindSafe(|| {
         delegate(&setup, host, kind, &payload, caller)
     })) {

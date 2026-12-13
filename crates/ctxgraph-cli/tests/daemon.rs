@@ -55,6 +55,12 @@ impl Env {
 
     /// Runs the hook with a large cargo log; returns its stdout.
     fn hook_with(&self, cmd: &mut Command) -> String {
+        let log = std::fs::read_to_string(repo_file("fixtures/logs/cargo-build.log")).unwrap();
+        self.hook_output(cmd, &log.repeat(20))
+    }
+
+    /// Runs the hook with `stdout` as the tool's output; returns its stdout.
+    fn hook_output(&self, cmd: &mut Command, stdout: &str) -> String {
         use std::io::Write as _;
         let mut payload: Value = serde_json::from_str(
             &std::fs::read_to_string(repo_file("fixtures/claude-code/post-tool-use-bash.json"))
@@ -62,11 +68,7 @@ impl Env {
         )
         .unwrap();
         payload["cwd"] = self.project().to_string_lossy().into_owned().into();
-        payload["tool_response"]["stdout"] =
-            std::fs::read_to_string(repo_file("fixtures/logs/cargo-build.log"))
-                .unwrap()
-                .repeat(20)
-                .into();
+        payload["tool_response"]["stdout"] = stdout.into();
         let mut child = cmd
             .args(["hook", "claude-code", "post-tool-use"])
             .stdin(std::process::Stdio::piped())
@@ -262,13 +264,40 @@ fn without_a_daemon_the_hook_answers_and_starts_one() {
 }
 
 #[test]
+fn a_pass_through_neither_asks_nor_starts_the_daemon() {
+    let env = Env::new();
+    let small = "Finished `dev` profile in 0.1s\n";
+    let without_daemon = env.hook_output(env.cmd().env("CTXGRAPH_DAEMON__ENABLED", "false"), small);
+    assert_eq!(env.hook_output(&mut env.cmd(), small), without_daemon);
+    // A daemon started by the hook would be answering well within this.
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!env.running(), "{}", env.status().1);
+
+    let _daemon = env.start_daemon_with(&env.binary, &[]);
+    wait_until("the daemon answers", || env.running());
+    assert_eq!(env.hook_output(&mut env.cmd(), small), without_daemon);
+    assert!(env.status().1.contains("requests: 0"), "{}", env.status().1);
+    assert!(env.hook().contains("[ctxgraph] Output trimmed"));
+    assert!(env.status().1.contains("requests: 1"), "{}", env.status().1);
+    assert_eq!(env.error_log(), "");
+}
+
+#[test]
 fn the_daemon_answers_with_the_hooks_configuration() {
     let env = Env::new();
-    let mut daemon = env.start_daemon_with(&env.binary, &[]);
+    let raised = ("CTXGRAPH_OUTPUT__TRIM_THRESHOLD_BYTES", "100000000");
+    // Set only for the daemon: it must apply the hook's configuration.
+    let mut daemon = env.start_daemon_with(&env.binary, &[raised]);
     wait_until("the daemon answers", || env.running());
-    // Set only for the hook: the daemon must apply it, not its own.
+    let answer = env.hook();
+    assert!(answer.contains("[ctxgraph] Output trimmed"), "{answer}");
+    let (_, status) = env.status();
+    assert!(status.contains("requests: 1"), "{status}");
+
+    // Set only for the hook: it passes the output through by its own
+    // configuration, without asking the daemon.
     let mut cmd = env.cmd();
-    cmd.env("CTXGRAPH_OUTPUT__TRIM_THRESHOLD_BYTES", "100000000");
+    cmd.env(raised.0, raised.1);
     let answer = env.hook_with(&mut cmd);
     assert_eq!(answer, "", "a raised threshold passes the output through");
     let (_, status) = env.status();

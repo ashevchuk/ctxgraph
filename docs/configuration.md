@@ -176,7 +176,7 @@ daemon is absent, slow, or of another build.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `daemon.enabled` | `true` | Hooks ask the daemon first, and start it (detached, in its own process group) when none runs. `false`: every hook answers in its own process. |
+| `daemon.enabled` | `true` | A hook call with work to do (trim, deny, outline, graph update, session start) asks the daemon first, and starts it (detached, in its own process group) when none runs; a call that passes through is answered by the hook alone. `false`: every hook answers in its own process. |
 | `daemon.idle_secs` | `900` | The daemon exits after this long without a request. It reads this from the project whose hook started it. |
 | `daemon.reply_timeout_ms` | `1000` | How long a hook waits for the daemon's answer before doing the work itself, within what is left of `hook.deadline_ms`. A daemon that was only slow may still finish, so the output can then be stored twice. |
 | `daemon.retained_trees` | `64` | Edited files per language whose parse trees the daemon keeps, so the next edit re-parses only what changed. |

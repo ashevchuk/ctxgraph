@@ -9,7 +9,7 @@ use ctxgraph_core::{Error, Result};
 use ctxgraph_graph::lock::LockFiles;
 
 use crate::failopen::{FileErrorLog, run_fail_open_or_exit};
-use crate::pipeline::{Engine, GraphUpdate, HookContext, SessionStartAction};
+use crate::pipeline::{Engine, GraphUpdate, HookContext, SessionStartAction, Triage};
 use crate::registry::Registries;
 use crate::setup::Setup;
 
@@ -114,11 +114,7 @@ pub fn answer_in_process(
 ) {
     let sink = FileErrorLog::new(setup.error_log_path());
     let deadline = Duration::from_millis(setup.resolved.config.hook.deadline_ms);
-    // The root as `Setup` resolved it (canonical), so stored outputs match
-    // what `purge --this-project` and other commands compute.
-    let context = HookContext {
-        project_dir: Some(setup.project_root.clone()),
-    };
+    let context = hook_context(setup);
     run_fail_open_or_exit(
         label,
         deadline,
@@ -127,4 +123,34 @@ pub fn answer_in_process(
         || hook_engine(setup, host)?.handle(kind, payload, &context),
         emit,
     );
+}
+
+/// The answer to a call that would do nothing, worked out without the graph
+/// or the store. `None` when the call has work to do, the check failed
+/// (whoever then handles the call reports it) or the payload is larger than
+/// `output.trim_threshold_bytes`.
+pub fn pass_through_answer(
+    setup: &Setup,
+    host: &str,
+    kind: HookKind,
+    payload: &[u8],
+) -> Option<Option<String>> {
+    // Such a payload can carry an output to trim; decoding it here as well
+    // as in the daemon costs more than the round trip saves.
+    if payload.len() > setup.resolved.config.output.trim_threshold_bytes {
+        return None;
+    }
+    let engine = setup.engine(host, Registries::with_builtins()).ok()?;
+    match engine.triage(kind, payload, &hook_context(setup)).ok()? {
+        Triage::PassThrough(output) => Some(output),
+        Triage::Work => None,
+    }
+}
+
+fn hook_context(setup: &Setup) -> HookContext {
+    // The root as `Setup` resolved it (canonical), so stored outputs match
+    // what `purge --this-project` and other commands compute.
+    HookContext {
+        project_dir: Some(setup.project_root.clone()),
+    }
 }

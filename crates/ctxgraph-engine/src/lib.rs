@@ -12,7 +12,7 @@ pub mod setup;
 
 pub use failopen::{ErrorSink, FileErrorLog, run_fail_open};
 pub use pipeline::{
-    Engine, GraphLookup, GraphUpdate, HookContext, SessionStartAction, StoreFactory,
+    Engine, GraphLookup, GraphUpdate, HookContext, SessionStartAction, StoreFactory, Triage,
 };
 pub use registry::{Registries, Registry};
 pub use setup::{IndexRun, Paths, Setup};

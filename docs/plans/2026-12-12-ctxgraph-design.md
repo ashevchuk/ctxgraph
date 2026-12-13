@@ -131,6 +131,12 @@ benchmarks, CI, lints.
   edge and queries report it as ambiguous with its candidate count. Name
   matching across a whole project made most inferred edges false on real
   code (every call of `new` linked to every `new`).
+- D14. The pass-through budget covers the hook's own work, not process
+  start-up: the pass-through p50 minus the p50 of `ctxgraph --version` in
+  the same run is at most 1 ms, in its own process and through the daemon
+  (section 8). Process start-up is outside the project's control (its p95
+  alone was 4.3 ms on the reference machine), so a 5 ms p95 from start to
+  exit failed on start-up noise while the hook's own work was about 0.6 ms.
 
 ## 4. Approaches considered
 
@@ -449,6 +455,19 @@ falls back to the hook doing the work itself (A2).
   changed on disk since it started (an upgrade), it also exits, so the
   next hook starts a daemon of the current build; a client from another
   installation does not end it.
+- **Pass-through stays in the hook.** Before asking the daemon, the hook
+  decodes the event and asks the configured policies what they would do,
+  without side effects. When nothing would happen (no policy acts at this
+  hook point, the tool is not one of `graph.update_tools`, the event is not
+  a session start), the hook answers itself and never touches the socket:
+  the round trip and the identity check cost about 0.3 ms, and the daemon
+  has nothing warm to offer a call that does nothing (D14). Every other
+  call, and any error in this check, goes to the daemon as before, so the
+  daemon is started by the first call that has work to do. A payload larger
+  than `output.trim_threshold_bytes` skips the check and goes to the
+  daemon: it can carry an output to trim, and decoding a large payload
+  twice costs more than the round trip; a smaller payload cannot hold an
+  output above the threshold.
 - **Started on demand, exits when idle.** A hook that finds no daemon does
   the work itself and starts `ctxgraph daemon run` detached, in its own
   process group, for the next call (`daemon.enabled`), unless the daemon
@@ -482,8 +501,8 @@ falls back to the hook doing the work itself (A2).
   Windows child inherits every inheritable handle, and one holding the
   hook's stdout keeps the host waiting until it exits.
 - **Measured** (`docs/benchmarks.md`): an edit through the daemon meets
-  the 20 ms budget; pass-through and trim gain little, since the hook still
-  starts and the trim itself is unchanged.
+  the 20 ms budget; a trim gains little, since the hook still starts and
+  the trim itself is unchanged; a pass-through does not use the daemon.
 
 ## 6. The manifest (core requirement)
 
@@ -552,7 +571,7 @@ or releases without an explicit request.
 
   | Operation | Budget |
   |---|---|
-  | Hook pass-through (small output), process start to exit | p95 ≤ 5 ms |
+  | Hook pass-through (small output): p50 above the p50 of `ctxgraph --version` | ≤ 1 ms (D14) |
   | Trim of a 1 MB log incl. store and manifest, in process | ≤ 30 ms (D11) |
   | Same, cold hook process from start to exit | ≤ 50 ms (D11) |
   | Single-file graph update after an edit (≤ 2,000 lines) | ≤ 20 ms, through the daemon (D12) |

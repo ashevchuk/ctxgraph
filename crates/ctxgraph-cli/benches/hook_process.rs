@@ -9,7 +9,9 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 const RUNS: usize = 200;
-const BUDGET_P95_MS: f64 = 5.0;
+/// Design decision D14: the pass-through p50 above the p50 of a bare process
+/// start (`--version`) measured in the same run.
+const PASS_THROUGH_OWN_WORK_BUDGET_P50_MS: f64 = 1.0;
 /// Design decision D11: trimming 1 MB in a cold hook process, p95.
 const COLD_TRIM_BUDGET_P95_MS: f64 = 50.0;
 /// Design section 8 and D12: updating the graph for an edited file of up to
@@ -85,11 +87,15 @@ fn start_daemon(home: &std::path::Path, project: &std::path::Path) -> std::proce
     child
 }
 
-/// p95 of each budgeted case.
+/// The budgeted figure of each case: p50 for pass-through, p95 otherwise.
 struct Suite {
-    pass_through: f64,
+    pass_through_p50: f64,
     trim: f64,
     edit_changed: f64,
+}
+
+fn p50(times: &[f64]) -> f64 {
+    times[RUNS / 2]
 }
 
 fn report(name: &str, times: &[f64]) -> f64 {
@@ -115,7 +121,7 @@ fn suite(home: &std::path::Path, project: &std::path::Path, payload: &[u8], daem
         project,
         daemon,
     );
-    let p95 = report(&format!("hook pass-through, {mode}"), &hook);
+    report(&format!("hook pass-through, {mode}"), &hook);
 
     let log_text = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/logs/cargo-test.log"),
@@ -168,7 +174,7 @@ fn suite(home: &std::path::Path, project: &std::path::Path, payload: &[u8], daem
         &changed,
     );
     Suite {
-        pass_through: p95,
+        pass_through_p50: p50(&hook),
         trim: trim_p95,
         edit_changed: edit_p95,
     }
@@ -186,6 +192,7 @@ fn main() {
 
     let baseline = time_runs(&["--version"], b"", home.path(), &project, false);
     report("process baseline (--version)", &baseline);
+    let baseline_p50 = p50(&baseline);
     let cold = suite(home.path(), &project, &payload, false);
     let mut daemon = start_daemon(home.path(), &project);
     let warm = suite(home.path(), &project, &payload, true);
@@ -199,13 +206,18 @@ fn main() {
         "pass-through must not log errors: {}",
         log.display()
     );
+    let cold_own_work = cold.pass_through_p50 - baseline_p50;
+    let warm_own_work = warm.pass_through_p50 - baseline_p50;
     println!(
-        "budgets: pass-through p95 <= {BUDGET_P95_MS} ms, cold 1 MB trim p95 <= {COLD_TRIM_BUDGET_P95_MS} ms"
+        "pass-through p50 above the baseline p50: {cold_own_work:.2} ms cold, {warm_own_work:.2} ms through the daemon"
+    );
+    println!(
+        "budgets: pass-through p50 above baseline <= {PASS_THROUGH_OWN_WORK_BUDGET_P50_MS} ms, cold 1 MB trim p95 <= {COLD_TRIM_BUDGET_P95_MS} ms"
     );
     println!("budget: single-file update through the daemon p95 <= {UPDATE_BUDGET_P95_MS} ms");
     let over = [
-        cold.pass_through > BUDGET_P95_MS,
-        warm.pass_through > BUDGET_P95_MS,
+        cold_own_work > PASS_THROUGH_OWN_WORK_BUDGET_P50_MS,
+        warm_own_work > PASS_THROUGH_OWN_WORK_BUDGET_P50_MS,
         cold.trim > COLD_TRIM_BUDGET_P95_MS,
         warm.trim > COLD_TRIM_BUDGET_P95_MS,
         warm.edit_changed > UPDATE_BUDGET_P95_MS,

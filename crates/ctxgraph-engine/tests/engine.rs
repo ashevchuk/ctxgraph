@@ -11,7 +11,9 @@ use ctxgraph_core::output::{
 use ctxgraph_core::signal::Severity;
 use ctxgraph_core::traits::{OutputStore, Policy};
 use ctxgraph_core::{Error, Result};
-use ctxgraph_engine::{Engine, ErrorSink, HookContext, Registries, StoreFactory, run_fail_open};
+use ctxgraph_engine::{
+    Engine, ErrorSink, HookContext, Registries, StoreFactory, Triage, run_fail_open,
+};
 use ctxgraph_store::{SqliteOutputStore, StoreOptions};
 use serde_json::{Value, json};
 
@@ -726,4 +728,68 @@ fn update_tools_can_be_configured_away() {
         )
         .unwrap();
     assert_eq!(*recorded.lock().unwrap(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn triage_answers_only_calls_that_do_nothing_and_never_opens_the_store() {
+    let opened = Arc::new(Mutex::new(0));
+    let config = Config {
+        policy: vec![
+            rule(
+                &["Bash"],
+                Some("^find "),
+                ActionSpec::DenyRedirect {
+                    message: "use ctxgraph search".into(),
+                },
+            ),
+            rule(&["Bash"], Some("^cat "), ActionSpec::Outline),
+        ]
+        .into_iter()
+        .chain(Config::default().policy)
+        .collect(),
+        ..Config::default()
+    };
+    let engine = Engine::assemble(
+        &config,
+        Registries::with_builtins(),
+        "claude-code",
+        counting_factory(opened.clone(), false),
+    )
+    .unwrap();
+    let triage = |kind, payload: &[u8]| {
+        engine
+            .triage(kind, payload, &HookContext::default())
+            .unwrap()
+    };
+    let edit = tool_payload("Edit", &json!({"file_path": "/work/a.rs"}));
+
+    let passing = [
+        (HookKind::PostToolUse, bash("ls", "a\nb\n")),
+        (HookKind::PreToolUse, bash("cargo build", "")),
+        (HookKind::PostToolUse, bash("find / -name x", "")),
+        (HookKind::PreToolUse, bash("cat big.rs", "")),
+        (HookKind::PreToolUse, edit.clone()),
+        (
+            HookKind::PostToolUse,
+            tool_payload("Read", &json!({"file_path": "/work/a.rs"})),
+        ),
+    ];
+    for (kind, payload) in &passing {
+        let expected = engine
+            .handle(*kind, payload, &HookContext::default())
+            .unwrap();
+        assert_eq!(triage(*kind, payload), Triage::PassThrough(expected));
+    }
+
+    let working = [
+        (HookKind::PostToolUse, bash("make", &big_output())),
+        (HookKind::PreToolUse, bash("find / -name x", "")),
+        (HookKind::PostToolUse, bash("cat big.rs", &big_output())),
+        (HookKind::PostToolUse, edit),
+        (HookKind::SessionStart, session_start_payload()),
+    ];
+    for (kind, payload) in &working {
+        assert_eq!(triage(*kind, payload), Triage::Work, "{kind:?}");
+    }
+    assert_eq!(*opened.lock().unwrap(), 0);
 }

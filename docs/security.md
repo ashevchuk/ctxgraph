@@ -27,8 +27,10 @@ database (`-wal`, `-shm`) get the same mode as the database. Windows uses
 the default permissions of your profile directory.
 
 The daemon (`ctxgraph daemon run`, started by hooks unless
-`daemon.enabled = false`) receives every hook payload, so it sees the same
-tool output the hook does. On Linux and macOS it listens on a Unix socket
+`daemon.enabled = false`) receives the payload of every hook call that
+has work to do (a trim, deny, outline, graph update or session start), so
+it sees the same tool output the hook does; a call that passes through is
+answered by the hook alone. On Linux and macOS it listens on a Unix socket
 with mode `0600` in a directory with mode `0700` under the state directory;
 when that path is too long for a socket, the directory is
 `ctxgraph-<hash>` in the temporary directory, and the hook refuses to use

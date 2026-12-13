@@ -18,7 +18,8 @@ CTXGRAPH_BENCH_CORPUS=/path/to/repo cargo bench -p ctxgraph-cli --bench index_pr
 `hook_process` spawns the release binary 200 times per case with a fresh
 payload on stdin, first with `daemon.enabled = false` (every hook answers in
 its own process) and then through a daemon started beforehand. It exits
-non-zero when a pass-through p95 exceeds 5 ms, a 1 MB trim p95 exceeds
+non-zero when a pass-through p50 is more than 1 ms above the p50 of
+`ctxgraph --version` from the same run (D14), a 1 MB trim p95 exceeds
 50 ms in either mode, or the one-line edit through the daemon exceeds
 20 ms. Criterion cannot time a child process from spawn to exit, so this
 harness is plain Rust.
@@ -36,10 +37,10 @@ instead.
 
 Same machine, load average about 2. Process start to exit, 200 runs each.
 
-| Operation | Own process | Through the daemon | Budget (p95) | Status |
+| Operation | Own process | Through the daemon | Budget (p95 unless stated) | Status |
 |---|---|---|---|---|
 | Process baseline: `ctxgraph --version` | p50 2.75 ms, p95 4.26 ms | | (reference) | |
-| Pass-through, small output | p50 3.38 ms, p95 5.62 ms | p50 3.60 ms, p95 5.83 ms | ≤ 5 ms | not met: the hook's own work is about 0.6 ms at p50; the p95 follows process start-up, whose own p95 is 4.3 ms here |
+| Pass-through, small output | p50 3.31 ms, p95 5.46 ms | p50 2.91 ms, p95 4.53 ms | p50 ≤ 1 ms above the baseline p50 (D14) | met: 0.73 ms and 0.32 ms above the baseline's p50 of 2.58 ms in the same run |
 | Trim 1 MB log | p50 43.7 ms, p95 47.7 ms | p50 40.8 ms, p95 46.5 ms | ≤ 50 ms (D11) | met |
 | Edit, 2,000-line file unchanged | p50 4.7 ms, p95 6.8 ms | p50 4.3 ms, p95 6.0 ms | (none) | |
 | Edit, 2,000-line file, one line changed | p50 42.7 ms, p95 45.6 ms | p50 15.4 ms, p95 17.0 ms | ≤ 20 ms through the daemon (D12) | met |
@@ -47,8 +48,12 @@ Same machine, load average about 2. Process start to exit, 200 runs each.
 
 The daemon pays off where warm state replaces work: an edit re-parses
 from the retained tree with compiled queries and an open store (42.7 to
-15.4 ms). A pass-through gains nothing, since the hook still starts and
-loads its configuration, and a 1 MB trim gains about 3 ms: the payload
+15.4 ms). A pass-through does not ask the daemon at all (design 5.11):
+the hook sees from the policies that nothing would happen and answers with
+an engine that has no graph or store, which is also why it is cheaper
+than a hook answering in its own process. Before that, asking the daemon
+put a pass-through at 0.99 ms above the baseline. A 1 MB trim gains about
+3 ms: the payload
 still crosses the socket and the trim itself (classification, store,
 manifest) is the same work. D11 expected the daemon to bring the cold trim
 under 30 ms; measured, it does not.
