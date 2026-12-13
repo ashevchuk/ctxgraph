@@ -11,6 +11,7 @@ use ctxgraph_core::graph::{
     Contribution, Edge, Endpoint, Enrichment, FileGraph, Node, NodeId, Span,
 };
 use ctxgraph_core::traits::{Enricher, GraphStore};
+use ctxgraph_graph::index::relative_path;
 
 use crate::registry::Registries;
 
@@ -100,10 +101,10 @@ fn enrich_one(
     }
 }
 
-/// `path` with the platform's separators, as the graph stores paths;
-/// plugins may write `/` everywhere.
-fn native(path: &Path) -> PathBuf {
-    path.components().collect()
+/// `path` as the graph stores file paths: relative, parts joined by `/` on
+/// every platform (the indexer's form), whatever separators a plugin used.
+fn stored(path: &Path) -> PathBuf {
+    relative_path(Path::new(""), path).unwrap_or_default()
 }
 
 /// The id of an enricher's own node.
@@ -132,7 +133,7 @@ fn resolve(
         let (path, start_line, end_line) = node
             .location
             .as_ref()
-            .map_or_else(|| (PathBuf::new(), 0, 0), |(p, a, b)| (native(p), *a, *b));
+            .map_or_else(|| (PathBuf::new(), 0, 0), |(p, a, b)| (stored(p), *a, *b));
         graph.nodes.push(Node {
             id,
             kind: node.kind.clone(),
@@ -154,7 +155,7 @@ fn resolve(
             Endpoint::Node(id) => store.node(id)?.map(|n| n.id),
             Endpoint::Own(key) => own.get(key.as_str()).cloned(),
             Endpoint::At { path, line } => {
-                let key = (native(path), *line);
+                let key = (stored(path), *line);
                 if let Some(found) = located.get(&key) {
                     found.clone()
                 } else {
