@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use ctxgraph_core::event::HookKind;
 use ctxgraph_engine::Setup;
+use ctxgraph_plugin_wasm::granted_env_names;
 
 use crate::client::{CallError, call, spawn_daemon};
 use crate::endpoint::Endpoint;
@@ -53,6 +54,13 @@ pub fn delegate(
         Err(err) => return local(format!("cannot identify this executable: {err}")),
     };
     let endpoint = Endpoint::for_paths(&setup.paths);
+    let granted_env: Vec<&str> = setup
+        .resolved
+        .config
+        .plugins
+        .iter()
+        .flat_map(|plugin| granted_env_names(&plugin.capabilities))
+        .collect();
     let envelope = Envelope {
         protocol: PROTOCOL_VERSION,
         identity: identity.clone(),
@@ -62,7 +70,7 @@ pub fn delegate(
             payload: payload.to_vec(),
             project: caller.project,
             cwd: caller.cwd,
-            env: forwarded_env(&caller.env),
+            env: forwarded_env(&caller.env, &granted_env),
         }),
     };
     match call(

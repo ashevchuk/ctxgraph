@@ -53,11 +53,15 @@ impl BinaryIdentity {
     }
 }
 
-/// The environment entries a hook forwards to the daemon.
-pub fn forwarded_env(env: &[(String, String)]) -> Vec<(String, String)> {
+/// The environment entries a hook forwards to the daemon: what
+/// configuration reads, and the variables granted to plugins (`granted`),
+/// so a plugin sees the same values whichever process runs it.
+pub fn forwarded_env(env: &[(String, String)], granted: &[&str]) -> Vec<(String, String)> {
     env.iter()
         .filter(|(key, _)| {
-            key.starts_with(FORWARDED_PREFIX) || FORWARDED_NAMES.contains(&key.as_str())
+            key.starts_with(FORWARDED_PREFIX)
+                || FORWARDED_NAMES.contains(&key.as_str())
+                || granted.contains(&key.as_str())
         })
         .cloned()
         .collect()
@@ -269,10 +273,21 @@ mod tests {
             ("AWS_SECRET_ACCESS_KEY", "x"),
         ]
         .map(|(k, v)| (k.to_owned(), v.to_owned()));
-        let forwarded: Vec<String> = forwarded_env(&env).into_iter().map(|(k, _)| k).collect();
+        let forwarded = |granted: &[&str]| -> Vec<String> {
+            forwarded_env(&env, granted)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect()
+        };
         assert_eq!(
-            forwarded,
+            forwarded(&[]),
             ["CTXGRAPH_HOOK__DEADLINE_MS", "CLAUDE_PROJECT_DIR"]
+        );
+        // A variable granted to a plugin goes along, so the daemon runs the
+        // plugin with the hook's value.
+        assert_eq!(
+            forwarded(&["HOME"]),
+            ["CTXGRAPH_HOOK__DEADLINE_MS", "CLAUDE_PROJECT_DIR", "HOME"]
         );
     }
 }

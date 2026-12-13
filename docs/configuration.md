@@ -31,9 +31,12 @@ variable that set them.
 | Databases | `~/.local/share/ctxgraph/projects/<dir name>-<hash>.sqlite`, one per project root |
 | Error log | `~/.local/state/ctxgraph/errors.log` |
 | Settings backups made by `setup` | `~/.local/state/ctxgraph/claude-code-backups/` |
+| Plugins installed by `plugin install` | `~/.local/share/ctxgraph/plugins/<name>/` |
+| Compiled WASM plugins (cache) | `~/.cache/ctxgraph/wasm/` |
 
 macOS and Windows use their platform directories. `CTXGRAPH_HOME=<dir>`
-puts everything under `<dir>/config`, `<dir>/data` and `<dir>/state`.
+puts everything under `<dir>/config`, `<dir>/data`, `<dir>/state` and
+`<dir>/cache`.
 
 The project root is `--project` when given, otherwise the directory the
 host announces (`CLAUDE_PROJECT_DIR` for Claude Code), otherwise the
@@ -185,10 +188,35 @@ The daemon loads each request's configuration from the hook's project and
 the environment variables the hook forwards, so a hook's settings apply
 whether or not the daemon answers it.
 
-### Reserved for later phases
+### `[[plugins]]`
 
-`[[plugins]]` with `name`, `path`, `capabilities`, `enabled` and `options`
-(plugins, phases 5 and 6) is accepted and validated but not used yet.
+Each entry loads one plugin; see [plugins.md](plugins.md) for writing and
+installing them. A plugin is used by naming it where built-ins are named:
+a classifier in `output.classifiers`, a selector as `output.selector`, a
+policy in `hook.policies`, an extractor in `graph.languages`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | (required) | The name the plugin is registered under. It must differ from the other plugins' names and from the built-ins of the same kind. |
+| `path` | (required) | Directory holding the plugin's `plugin.toml` and component. |
+| `capabilities` | `[]` | What the plugin may reach: `read:<dir>` and `write:<dir>` (a directory, relative paths against the project root; `write` includes reading), `env:<NAME>` (one environment variable), `network` (any address, and name lookup). Nothing else is reachable. |
+| `enabled` | `true` | `false` keeps the entry without reading the plugin at all. |
+| `options` | `{}` | A table passed to the plugin unchanged, as JSON. |
+
+A plugin is read and compiled the first time the hook, the daemon or a
+command needs it, not when the configuration loads, so a hook that only
+passes output through never loads a classifier plugin. A plugin that fails
+to load or to run makes that hook call pass the tool output unchanged and
+logs one line (the same as any other failure).
+
+### `[wasm]`
+
+Limits on every call into a WASM plugin. A call over either limit fails.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `wasm.fuel_per_call` | `1000000000` | Fuel for one call; WebAssembly instructions use about one unit each, so the default is around a second of work. |
+| `wasm.max_memory_bytes` | `268435456` | Largest memory one plugin instance may grow to (256 MiB). |
 
 ## Commands
 
@@ -206,6 +234,9 @@ whether or not the daemon answers it.
 | `ctxgraph daemon run` | Serves hooks until idle for `daemon.idle_secs`; exits at once when a daemon of this data home already runs. Hooks start it on demand. |
 | `ctxgraph daemon status` | The running daemon's process id, executable, request count, socket and projects; exits 1 when none runs. |
 | `ctxgraph daemon stop` | Asks the running daemon to exit and waits until it has. A daemon of another build refuses, since requests from other builds are refused. |
+| `ctxgraph plugin list` | Configured plugins (enabled or not, interface, kind, version, path, granted capabilities) and installed plugins not in the configuration. |
+| `ctxgraph plugin install <dir>` | Checks a plugin directory (its `plugin.toml` and component load and fit their interface), copies it to the data directory's `plugins/<name>/` (replacing an earlier copy) and prints the `[[plugins]]` entry to add. Copies nothing when the plugin does not load. |
+| `ctxgraph plugin check [name]` | Loads the enabled plugins, or the named one, and reports the load time, the median time of a typical call, and capabilities the plugin asks for but is not granted or is granted without asking. Exits 1 when a plugin fails to load. |
 | `ctxgraph stats` | Database path; how many outputs, chunks and bytes it holds; graph files, nodes, edges and references; indexing progress while an indexer runs. |
 | `ctxgraph index` | Indexes the project's source files into the code graph. Files whose content and extractor are unchanged are skipped; files that disappeared leave the graph. Reports and does nothing while another indexer runs. Agent sessions start it in the background (`graph.index_on_session_start`). |
 | `ctxgraph purge --source ID \| --session ID \| --this-project \| --all` | Deletes stored outputs. |

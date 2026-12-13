@@ -76,14 +76,33 @@ location as well.
 
 ## Plugins
 
-Plugins (phases 5 and 6) receive output content: a classifier sees every
-line it classifies, a selector sees the lines it chooses from. WASM plugins
-get no filesystem, network, clock or environment access unless the
-configuration grants it in their `capabilities`. A plugin granted network
-access could send the output it receives anywhere; one granted filesystem
-access could read or write files within what it was granted. Grant only
-what a plugin needs, and only to plugins you trust. Process plugins run as
-your user with your permissions.
+Plugins receive output content: a classifier sees every line of the
+outputs it classifies, a selector the lines it chooses from, an extractor
+the source files of its language. A policy sees each hook call's tool
+name, tool input and output size, not the output itself.
+
+A WASM plugin runs in a sandbox and reaches only what its `[[plugins]]`
+entry grants in `capabilities`:
+
+- `read:<dir>` and `write:<dir>`: that directory and everything under it,
+  read-only or read-write. Nothing outside granted directories exists for
+  the plugin.
+- `env:<NAME>`: that one environment variable. The hook forwards granted
+  variables to the daemon, so the daemon holds them in memory while it
+  serves the project.
+- `network`: any address the host can reach, and name lookup.
+
+Clocks and random numbers are always available (WASI provides them);
+standard input is empty and output is discarded. Each call starts from a
+fresh instance, so a plugin keeps nothing between calls, and fuel and
+memory limits (`[wasm]`) end a call that runs away.
+
+A plugin granted network access could send the output it receives
+anywhere; one granted a directory could read, or with `write` change, any
+file in it. Grant only what a plugin needs, and only to plugins you trust.
+`ctxgraph plugin check` lists what a plugin asks for against what it is
+granted. Process plugins (a later phase) will run as your user with your
+permissions.
 
 ## Network
 

@@ -247,16 +247,8 @@ fn classify_lines(
     lines: &[&str],
 ) -> Vec<LineSignal> {
     let mut out = Vec::new();
-    let mut found = Vec::new();
-    for (number, line) in (1u64..).zip(lines) {
-        found.clear();
-        for classifier in classifiers {
-            classifier.classify(context, line, &mut found);
-        }
-        out.extend(found.drain(..).map(|signal| LineSignal {
-            line: number,
-            signal,
-        }));
+    for classifier in classifiers {
+        out.extend(classifier.classify_all(context, lines));
     }
     sort_and_dedup(&mut out);
     out

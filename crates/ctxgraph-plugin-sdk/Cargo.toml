@@ -9,3 +9,14 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+wit-bindgen = { workspace = true, default-features = false, features = ["macros", "realloc"] }
+
+# A plugin implements one world (design 5.5.1); each world's bindings carry
+# its component type, so a guest enables exactly one of these.
+[features]
+classifier = []
+selector = []
+policy = []
+extractor = []

@@ -16,9 +16,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-wasip2
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            plugins
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      # Guest plugins: their own workspace, built for WebAssembly.
+      - run: cargo fmt --all --check --manifest-path plugins/Cargo.toml
+      - run: cargo clippy --manifest-path plugins/Cargo.toml --target wasm32-wasip2 -- -D warnings
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   test:
@@ -30,7 +38,14 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
+      # Tests build the guest plugins in plugins/ for WebAssembly.
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            plugins
       - run: cargo build --workspace --all-targets
       - run: cargo test --workspace

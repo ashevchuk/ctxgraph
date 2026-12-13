@@ -141,7 +141,40 @@ pub fn build_extractor(language: &str, options: &ExtractorOptions) -> Result<Que
     QueryExtractor::new(spec, &query)
 }
 
+/// Extensions of extractors that are not built in, for the mention
+/// resolver; called when the resolver is built.
+pub type ExtensionSource = Box<dyn Fn(&Config) -> Result<Vec<String>> + Send + Sync>;
+
 impl Registries {
+    /// Registers the default mention resolver: it recognizes paths with the
+    /// extensions of the configured built-in languages and those `extra`
+    /// sources add.
+    pub fn register_default_resolver(&mut self, extra: Vec<ExtensionSource>) {
+        self.resolvers.register(
+            DefaultMentionResolver::NAME,
+            Box::new(move |config, _| {
+                let mut extensions: Vec<&str> = config
+                    .graph
+                    .languages
+                    .iter()
+                    .filter_map(|l| builtin_spec(l))
+                    .flat_map(|(spec, _)| spec.extensions.iter().copied())
+                    .collect();
+                let mut added = Vec::new();
+                for source in &extra {
+                    added.extend(source(config)?);
+                }
+                extensions.extend(added.iter().map(String::as_str));
+                let resolver =
+                    DefaultMentionResolver::new(&extensions).map_err(|err| Error::Config {
+                        origin: "resolver default".to_owned(),
+                        message: err.to_string(),
+                    })?;
+                Ok(Box::new(resolver))
+            }),
+        );
+    }
+
     pub fn empty() -> Self {
         Self {
             hosts: Registry::new("host"),
@@ -223,25 +256,7 @@ impl Registries {
                 }),
             );
         }
-        r.resolvers.register(
-            DefaultMentionResolver::NAME,
-            Box::new(|config, _| {
-                // Paths with the extensions of the configured languages.
-                let extensions: Vec<&str> = config
-                    .graph
-                    .languages
-                    .iter()
-                    .filter_map(|l| builtin_spec(l))
-                    .flat_map(|(spec, _)| spec.extensions.iter().copied())
-                    .collect();
-                let resolver =
-                    DefaultMentionResolver::new(&extensions).map_err(|err| Error::Config {
-                        origin: "resolver default".to_owned(),
-                        message: err.to_string(),
-                    })?;
-                Ok(Box::new(resolver))
-            }),
-        );
+        r.register_default_resolver(Vec::new());
         r.policies.register(
             RulePolicy::NAME,
             Box::new(|config, _| Ok(Box::new(RulePolicy::from_config(config)?))),

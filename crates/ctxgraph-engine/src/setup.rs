@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use ctxgraph_core::config::{ConfigLayer, ConfigSource, ResolvedConfig, resolve};
+use ctxgraph_core::config::{ConfigLayer, ConfigSource, ENV_PREFIX, ResolvedConfig, resolve};
 use std::time::Duration;
 
 use ctxgraph_core::output::GraphLink;
@@ -38,6 +38,7 @@ pub struct Paths {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub state_dir: PathBuf,
+    pub cache_dir: PathBuf,
 }
 
 impl Paths {
@@ -49,6 +50,7 @@ impl Paths {
                 config_dir: home.join("config"),
                 data_dir: home.join("data"),
                 state_dir: home.join("state"),
+                cache_dir: home.join("cache"),
             });
         }
         let dirs = directories::ProjectDirs::from("", "", "ctxgraph").ok_or_else(|| {
@@ -61,6 +63,7 @@ impl Paths {
                 .state_dir()
                 .unwrap_or_else(|| dirs.data_dir())
                 .to_path_buf(),
+            cache_dir: dirs.cache_dir().to_path_buf(),
         })
     }
 
@@ -231,6 +234,10 @@ pub struct Setup {
     pub project_root: PathBuf,
     pub resolved: ResolvedConfig,
     pub files: Vec<ConfigFile>,
+    /// The variables `env:` plugin grants name, with their values from the
+    /// environment the configuration was read with. Only those are kept:
+    /// `Setup` is cloned several times per hook call.
+    pub env: Vec<(String, String)>,
 }
 
 impl Setup {
@@ -270,12 +277,28 @@ impl Setup {
                 }
             }
         }
-        layers.extend(ConfigLayer::from_env(env));
+        layers.extend(ConfigLayer::from_env(
+            env.iter()
+                .filter(|(name, _)| name.starts_with(ENV_PREFIX))
+                .cloned(),
+        ));
+        let resolved = resolve(layers)?;
+        let granted: Vec<&str> = resolved
+            .config
+            .plugins
+            .iter()
+            .flat_map(|plugin| ctxgraph_plugin_wasm::granted_env_names(&plugin.capabilities))
+            .collect();
+        let env = env
+            .into_iter()
+            .filter(|(name, _)| granted.contains(&name.as_str()))
+            .collect();
         Ok(Self {
             paths,
             project_root,
-            resolved: resolve(layers)?,
+            resolved,
             files,
+            env,
         })
     }
 
@@ -355,10 +378,18 @@ impl Setup {
         };
         let config = &self.resolved.config;
         for language in &config.graph.languages {
-            let handles = builtin_spec(language)
-                .is_some_and(|(spec, _)| spec.extensions.contains(&extension.as_str()));
-            if handles {
-                return registries.extractors.build(language, config).map(Some);
+            match builtin_spec(language) {
+                Some((spec, _)) if spec.extensions.contains(&extension.as_str()) => {
+                    return registries.extractors.build(language, config).map(Some);
+                }
+                Some(_) => {}
+                // A plugin's extensions are known only once it is loaded.
+                None => {
+                    let extractor = registries.extractors.build(language, config)?;
+                    if extractor.extensions().contains(&extension.as_str()) {
+                        return Ok(Some(extractor));
+                    }
+                }
             }
         }
         Ok(None)
@@ -454,6 +485,13 @@ impl Setup {
     }
 
     /// The pipeline for `host`; the database is opened on the first trim.
+    /// The built-in implementations and the configured plugins.
+    pub fn registries(&self) -> Result<Registries> {
+        let mut registries = Registries::with_builtins();
+        crate::plugins::register(&mut registries, self)?;
+        Ok(registries)
+    }
+
     pub fn engine(&self, host: &str, registries: Registries) -> Result<Engine> {
         let setup = self.clone();
         Engine::assemble(

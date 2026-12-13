@@ -1,0 +1,189 @@
+package ctxgraph:plugin@0.1.0;
+
+/// What the host offers every plugin.
+interface host {
+    /// The plugin's `options` table from the configuration, as JSON.
+    options: func() -> string;
+}
+
+interface types {
+    enum severity {
+        info,
+        warning,
+        error,
+        fatal,
+    }
+
+    /// One classification of a line. `kind` is a built-in kind name
+    /// (`error`, `warning`, `failure`, `panic`, `test-summary`, `summary`)
+    /// or a kind of the plugin's own.
+    record signal {
+        kind: string,
+        severity: severity,
+    }
+
+    /// A signal on a 1-based line number.
+    record line-signal {
+        line: u64,
+        signal: signal,
+    }
+
+    /// Inclusive range of 1-based line numbers.
+    record line-range {
+        first: u64,
+        last: u64,
+    }
+}
+
+interface classifier {
+    use types.{line-signal};
+
+    record context {
+        tool-name: string,
+        /// The shell command, for tools that run one.
+        command: option<string>,
+    }
+
+    /// A fallback classifier runs only on outputs in which no other
+    /// classifier recognized any line.
+    is-fallback: func() -> bool;
+
+    /// Signals for all lines of one output, numbered from 1.
+    classify: func(context: context, lines: list<string>) -> list<line-signal>;
+}
+
+interface selector {
+    use types.{line-signal, line-range};
+
+    record input {
+        lines: list<string>,
+        signals: list<line-signal>,
+        budget-bytes: u64,
+        /// Text derived from the tool call; lines matching it are preferred.
+        query: option<string>,
+    }
+
+    /// Lines to show, as sorted, non-overlapping ranges.
+    select: func(input: input) -> list<line-range>;
+}
+
+interface policy {
+    enum hook-kind {
+        pre-tool-use,
+        post-tool-use,
+        session-start,
+    }
+
+    record event {
+        kind: hook-kind,
+        host: string,
+        session-id: string,
+        tool-name: option<string>,
+        /// The tool's input as JSON.
+        tool-input: string,
+        /// Size of the tool's output in bytes; the text itself is not passed.
+        output-bytes: option<u64>,
+        cwd: string,
+        project-root: option<string>,
+    }
+
+    record budget {
+        selection-bytes: u64,
+        manifest-bytes: u64,
+    }
+
+    variant action {
+        pass,
+        trim(budget),
+        deny-redirect(string),
+        outline,
+    }
+
+    /// `none` means no opinion; the next policy is asked.
+    evaluate: func(event: event) -> result<option<action>, string>;
+}
+
+interface extractor {
+    /// The language is named by the plugin's `[[plugins]]` entry.
+    record language-info {
+        /// Changes whenever the plugin would extract differently.
+        version: string,
+        /// File extensions without the dot.
+        extensions: list<string>,
+    }
+
+    record span {
+        start-byte: u64,
+        end-byte: u64,
+        start-line: u64,
+        end-line: u64,
+    }
+
+    /// A definition. `key` is unique within the file; the host makes the
+    /// node id from the file's path and the key. Without a parent the node
+    /// belongs to the file.
+    record node {
+        key: string,
+        parent: option<string>,
+        /// `module`, `type`, `function`, `method`, `constant`, `variable` or
+        /// a kind of the plugin's own.
+        kind: string,
+        name: string,
+        qualified-name: string,
+        span: span,
+    }
+
+    enum confidence {
+        extracted,
+        inferred,
+    }
+
+    /// An edge between two nodes of the file, named by key; the empty key
+    /// is the file itself. Containment edges are added by the host.
+    record edge {
+        %from: string,
+        to: string,
+        kind: string,
+        confidence: confidence,
+    }
+
+    /// A use of a name that is resolved against definitions in the whole
+    /// project when the graph is queried.
+    record reference {
+        %from: string,
+        name: string,
+        kind: string,
+        line: u64,
+    }
+
+    record file-graph {
+        nodes: list<node>,
+        edges: list<edge>,
+        references: list<reference>,
+    }
+
+    info: func() -> language-info;
+
+    /// `path` is relative to the project root.
+    extract: func(path: string, source: list<u8>) -> result<file-graph, string>;
+}
+
+world classifier-plugin {
+    import host;
+    export classifier;
+}
+
+world selector-plugin {
+    import host;
+    export selector;
+}
+
+world policy-plugin {
+    import host;
+    export policy;
+}
+
+world extractor-plugin {
+    import host;
+    export extractor;
+}

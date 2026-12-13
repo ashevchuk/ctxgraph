@@ -1,0 +1,7 @@
+name = "head-selector"
+version = "0.1.0"
+kind = "wasm"
+interface = "selector"
+interface_version = "0.1.0"
+component = "plugin.wasm"
+capabilities = []

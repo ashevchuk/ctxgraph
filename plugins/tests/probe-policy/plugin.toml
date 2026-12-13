@@ -1,0 +1,7 @@
+name = "probe-policy"
+version = "0.1.0"
+kind = "wasm"
+interface = "policy"
+interface_version = "0.1.0"
+component = "plugin.wasm"
+capabilities = ["read:<dir>", "write:<dir>", "env:<NAME>", "network"]

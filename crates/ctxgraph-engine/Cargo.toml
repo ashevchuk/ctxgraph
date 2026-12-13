@@ -13,6 +13,7 @@ ctxgraph-core.workspace = true
 ctxgraph-graph.workspace = true
 ctxgraph-host-claude.workspace = true
 ctxgraph-output.workspace = true
+ctxgraph-plugin-wasm.workspace = true
 ctxgraph-store.workspace = true
 directories.workspace = true
 regex.workspace = true

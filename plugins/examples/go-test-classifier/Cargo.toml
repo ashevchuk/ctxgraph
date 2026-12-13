@@ -1,0 +1,15 @@
+[package]
+name = "go-test-classifier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ctxgraph-plugin-sdk = { workspace = true, features = ["classifier"] }
+
+[lints]
+workspace = true

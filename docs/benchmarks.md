@@ -18,10 +18,15 @@ CTXGRAPH_BENCH_CORPUS=/path/to/repo cargo bench -p ctxgraph-cli --bench index_pr
 `hook_process` spawns the release binary 200 times per case with a fresh
 payload on stdin, first with `daemon.enabled = false` (every hook answers in
 its own process) and then through a daemon started beforehand. It exits
-non-zero when a pass-through p50 is more than 1 ms above the p50 of
+non-zero when a pass-through p50 is more than 1.5 ms above the p50 of
 `ctxgraph --version` from the same run (D14), a 1 MB trim p95 exceeds
 50 ms in either mode, or the one-line edit through the daemon exceeds
-20 ms. Criterion cannot time a child process from spawn to exit, so this
+20 ms. It then repeats pass-through and the 1 MB trim with two plugins
+enabled, the example `go-test-classifier` in the classifier chain and the
+test policy `probe-policy` first in `hook.policies`, and fails when,
+through the daemon, either exceeds twice its built-in budget (section 8,
+D18); the cold-process figures are printed, not budgeted. It builds the
+guest plugins first, so it needs the `wasm32-wasip2` target. Criterion cannot time a child process from spawn to exit, so this
 harness is plain Rust.
 
 `index_process` runs `ctxgraph index` five times on an empty database and
@@ -33,6 +38,36 @@ instead.
 
 ## Results
 
+### Hooks with plugins, 2026-12-13 (phase 5)
+
+Same machine, load average about 3. Process start to exit, 200 runs each.
+
+| Operation | Own process | Through the daemon | Budget | Status |
+|---|---|---|---|---|
+| Process baseline: `ctxgraph --version` | p50 2.91 ms, p95 4.62 ms | | (reference) | |
+| Pass-through, no plugins | 0.85 ms above the baseline p50 | 0.59 ms above | p50 ≤ 1.5 ms above the baseline (D14) | met |
+| Trim 1 MB, no plugins | p95 48.3 ms | p95 46.7 ms | p95 ≤ 50 ms (D11) | met |
+| Edit, 2,000-line file, one line changed | p95 46.5 ms | p95 18.6 ms | p95 ≤ 20 ms through the daemon (D12) | met |
+| Pass-through, policy plugin enabled | 7.01 ms above the baseline p50 | 1.57 ms above | ≤ 3 ms above through the daemon (2x, D18) | met through the daemon |
+| Trim 1 MB, classifier plugin enabled | p95 63.4 ms | p95 51.4 ms | p95 ≤ 100 ms through the daemon (2x, D18) | met |
+
+Loading a plugin in a fresh hook process costs about 7 ms: the wasmtime
+engine, reading the compiled component from the cache and linking it. A
+hook answering in its own process pays it for each plugin its work uses;
+the daemon keeps plugins loaded. A hook with a plugin among
+`hook.policies` therefore asks the daemon even for a pass-through, which
+it would otherwise answer itself (design 5.11). Per call, the example
+classifier adds about 15 ms to a 1 MB trim in its own process (most of
+it the load) and about 2.5 ms through the daemon, where each call still
+gets a fresh instance and copies the output's lines into it.
+
+Linking wasmtime doubled the binary (19.9 to 37.7 MB) and added about
+0.4 ms to a pass-through in its own process even with no plugin
+configured, measured against the phase 4 binary run interleaved with it.
+The hook's own instructions grew by about 5%; the rest is spent in the
+kernel and in memory access to the larger image. D14's budget was raised
+from 1 to 1.5 ms for it.
+
 ### Hooks, 2026-12-13 (phase 4)
 
 Same machine, load average about 2. Process start to exit, 200 runs each.
@@ -40,7 +75,7 @@ Same machine, load average about 2. Process start to exit, 200 runs each.
 | Operation | Own process | Through the daemon | Budget (p95 unless stated) | Status |
 |---|---|---|---|---|
 | Process baseline: `ctxgraph --version` | p50 2.75 ms, p95 4.26 ms | | (reference) | |
-| Pass-through, small output | p50 3.31 ms, p95 5.46 ms | p50 2.91 ms, p95 4.53 ms | p50 ≤ 1 ms above the baseline p50 (D14) | met: 0.73 ms and 0.32 ms above the baseline's p50 of 2.58 ms in the same run |
+| Pass-through, small output | p50 3.31 ms, p95 5.46 ms | p50 2.91 ms, p95 4.53 ms | p50 ≤ 1 ms above the baseline p50 (D14, before phase 5) | met: 0.73 ms and 0.32 ms above the baseline's p50 of 2.58 ms in the same run |
 | Trim 1 MB log | p50 43.7 ms, p95 47.7 ms | p50 40.8 ms, p95 46.5 ms | ≤ 50 ms (D11) | met |
 | Edit, 2,000-line file unchanged | p50 4.7 ms, p95 6.8 ms | p50 4.3 ms, p95 6.0 ms | (none) | |
 | Edit, 2,000-line file, one line changed | p50 42.7 ms, p95 45.6 ms | p50 15.4 ms, p95 17.0 ms | ≤ 20 ms through the daemon (D12) | met |

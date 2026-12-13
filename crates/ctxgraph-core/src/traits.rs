@@ -14,7 +14,7 @@ use crate::output::{
     Chunk, LineRange, Manifest, NewSource, PurgeScope, SearchHit, SearchQuery, Selection,
     SelectionInput, SourceId, SourceMeta, StoreStats,
 };
-use crate::signal::{ClassifyContext, Signal};
+use crate::signal::{ClassifyContext, LineSignal, Signal};
 
 /// Translates between a host's hook wire format and canonical events.
 pub trait Host: Send + Sync {
@@ -109,10 +109,46 @@ pub trait SignalClassifier: Send + Sync {
 
     fn classify(&self, context: &ClassifyContext<'_>, line: &str, signals: &mut Vec<Signal>);
 
+    /// Signals of all `lines` of one output, numbered from 1, in any order.
+    /// Implementations whose per-call cost is high (plugins) classify the
+    /// whole output in one call; the default classifies line by line.
+    fn classify_all(&self, context: &ClassifyContext<'_>, lines: &[&str]) -> Vec<LineSignal> {
+        let mut out = Vec::new();
+        let mut found = Vec::new();
+        for (number, line) in (1u64..).zip(lines) {
+            self.classify(context, line, &mut found);
+            out.extend(found.drain(..).map(|signal| LineSignal {
+                line: number,
+                signal,
+            }));
+        }
+        out
+    }
+
     /// A fallback classifier runs only on outputs in which no other
     /// classifier recognized any line.
     fn is_fallback(&self) -> bool {
         false
+    }
+}
+
+/// A shared classifier is a classifier, so a registry can hand out one
+/// loaded plugin many times.
+impl<T: SignalClassifier + ?Sized> SignalClassifier for std::sync::Arc<T> {
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+
+    fn classify(&self, context: &ClassifyContext<'_>, line: &str, signals: &mut Vec<Signal>) {
+        (**self).classify(context, line, signals);
+    }
+
+    fn classify_all(&self, context: &ClassifyContext<'_>, lines: &[&str]) -> Vec<LineSignal> {
+        (**self).classify_all(context, lines)
+    }
+
+    fn is_fallback(&self) -> bool {
+        (**self).is_fallback()
     }
 }
 
@@ -121,6 +157,16 @@ pub trait Selector: Send + Sync {
     fn name(&self) -> &str;
 
     fn select(&self, input: &SelectionInput<'_>) -> Selection;
+}
+
+impl<T: Selector + ?Sized> Selector for std::sync::Arc<T> {
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+
+    fn select(&self, input: &SelectionInput<'_>) -> Selection {
+        (**self).select(input)
+    }
 }
 
 /// Renders the manifest of hidden content.
@@ -138,6 +184,16 @@ pub trait Policy: Send + Sync {
 
     /// `None` means no opinion; the next policy is asked.
     fn evaluate(&self, event: &HookEvent) -> Result<Option<Action>>;
+}
+
+impl<T: Policy + ?Sized> Policy for std::sync::Arc<T> {
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+
+    fn evaluate(&self, event: &HookEvent) -> Result<Option<Action>> {
+        (**self).evaluate(event)
+    }
 }
 
 /// Turns one source file into graph nodes and edges.

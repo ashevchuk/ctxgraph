@@ -89,7 +89,7 @@ fn index(home: &Path, project: &Path) -> (f64, String) {
     (elapsed, String::from_utf8(output.stdout).unwrap())
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let dir = tempfile::tempdir().unwrap();
     let (project, described) = if let Some(path) = std::env::var_os(CORPUS_ENV) {
         let path = PathBuf::from(path);
@@ -129,6 +129,9 @@ fn main() {
     );
     if full[RUNS / 2] > BUDGET_MS {
         eprintln!("full index median over budget");
-        std::process::exit(1);
+        // Returned, not `process::exit`: the temporary directory (hundreds
+        // of megabytes, often on a RAM-backed /tmp) must be dropped.
+        return std::process::ExitCode::FAILURE;
     }
+    std::process::ExitCode::SUCCESS
 }

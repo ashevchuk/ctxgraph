@@ -1,5 +1,7 @@
 //! The `ctxgraph` command-line tool.
 
+mod plugin;
+
 use std::io::{Read as _, Write as _};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -16,7 +18,7 @@ use ctxgraph_daemon::delegate::{Caller, Delegation, delegate};
 use ctxgraph_engine::hook::{CLAUDE_CODE_HOST, CLAUDE_PROJECT_DIR};
 use ctxgraph_engine::ops;
 use ctxgraph_engine::setup::{HOME_ENV, env_vars, project_root};
-use ctxgraph_engine::{ErrorSink, FileErrorLog, IndexRun, Paths, Registries, Setup};
+use ctxgraph_engine::{ErrorSink, FileErrorLog, IndexRun, Paths, Setup};
 use ctxgraph_graph::query::PathOptions;
 
 /// Claude Code tells hooks the project root through this variable.
@@ -84,6 +86,9 @@ enum Command {
     /// Run, inspect or stop the background daemon that answers hooks.
     #[command(subcommand)]
     Daemon(DaemonCommand),
+    /// List, install or check plugins.
+    #[command(subcommand)]
+    Plugin(PluginCommand),
     /// Index the project's source files into the code graph. Unchanged
     /// files are skipped; does nothing while another indexer runs.
     Index,
@@ -183,6 +188,27 @@ enum DaemonCommand {
     Status,
     /// Ask the running daemon to exit and wait until it has.
     Stop,
+}
+
+// Doc comments here are `--help` text, where backticks would be printed.
+#[allow(clippy::doc_markdown)]
+#[derive(Debug, Subcommand)]
+enum PluginCommand {
+    /// Configured plugins with their state, and installed ones not configured.
+    List,
+    /// Check a plugin directory (plugin.toml and its component), copy it
+    /// into the data directory and print the [[plugins]] entry to add.
+    Install {
+        /// Directory holding plugin.toml and the component it names.
+        dir: PathBuf,
+    },
+    /// Load the enabled plugins (or one) and report their load time, the
+    /// cost of a typical call and capabilities asked for versus granted.
+    /// Exits 1 when one fails to load.
+    Check {
+        /// Only this plugin.
+        name: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -399,6 +425,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Stats => print!("{}", ops::stats(&setup)?),
         Command::Graph(command) => print!("{}", graph(&setup, command)?),
         Command::Daemon(command) => return daemon(&setup, &command),
+        Command::Plugin(PluginCommand::List) => print!("{}", plugin::list(&setup)),
+        Command::Plugin(PluginCommand::Install { dir }) => {
+            print!("{}", plugin::install(&setup, &dir)?);
+        }
+        Command::Plugin(PluginCommand::Check { name }) => {
+            let (report, code) = plugin::check(&setup, name.as_deref())?;
+            print!("{report}");
+            return Ok(code);
+        }
         Command::Mcp => {
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -644,7 +679,7 @@ fn graph(setup: &Setup, command: GraphCommand) -> Result<String> {
 }
 
 fn index(setup: &Setup) -> Result<()> {
-    match setup.index(&Registries::with_builtins())? {
+    match setup.index(&setup.registries()?)? {
         IndexRun::Finished(report) => {
             println!(
                 "Indexed {}: {} files scanned, {} extracted, {} unchanged, {} removed, {} skipped.",
@@ -710,7 +745,8 @@ fn doctor(project: Option<PathBuf>) -> ExitCode {
             report(
                 "extractors",
                 setup
-                    .extractors(&Registries::with_builtins())
+                    .registries()
+                    .and_then(|registries| setup.extractors(&registries))
                     .and_then(|extractors| {
                         extractors.iter().try_for_each(|e| e.prepare())?;
                         Ok(extractors
@@ -724,7 +760,8 @@ fn doctor(project: Option<PathBuf>) -> ExitCode {
             report(
                 "pipeline",
                 setup
-                    .engine(CLAUDE_CODE_HOST, Registries::with_builtins())
+                    .registries()
+                    .and_then(|registries| setup.engine(CLAUDE_CODE_HOST, registries))
                     .and_then(|engine| engine.prepare().map(|()| format!("{engine:?}")))
                     .map_err(Into::into),
             );

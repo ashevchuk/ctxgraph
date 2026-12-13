@@ -133,10 +133,36 @@ benchmarks, CI, lints.
   code (every call of `new` linked to every `new`).
 - D14. The pass-through budget covers the hook's own work, not process
   start-up: the pass-through p50 minus the p50 of `ctxgraph --version` in
-  the same run is at most 1 ms, in its own process and through the daemon
+  the same run is at most 1.5 ms (1 ms until phase 5, see below), in its
+  own process and through the daemon
   (section 8). Process start-up is outside the project's control (its p95
   alone was 4.3 ms on the reference machine), so a 5 ms p95 from start to
   exit failed on start-up noise while the hook's own work was about 0.6 ms.
+  Raised to 1.5 ms in phase 5: linking wasmtime doubled the binary (19.9
+  to 37.7 MB, 15,500 to 27,500 relocations) and added about 0.4 ms to a
+  pass-through answered in its own process, measured against the phase 4
+  binary run interleaved. Its own instructions grew by about 51,000 (5%);
+  the rest is spent outside them, in the kernel and in memory access to
+  the larger image. Through the daemon a pass-through stays near 0.4 ms.
+- D15. WASM plugins reach files, environment and network only through
+  WASI, provided by `wasmtime-wasi` (added to section 9). A plugin's grants
+  become its WASI context: preopened directories (read-only unless granted
+  writing), named environment variables, network access; without grants
+  the context is empty. Guests are ordinary `wasm32-wasip2` components.
+- D16. WASM plugins run wherever the engine runs: in a hook answering in
+  its own process (compiled module loaded from the on-disk cache) and in
+  the daemon (kept loaded). Their cost in a cold hook is measured and
+  recorded; the section 8 fallback (plugin calls only through the daemon)
+  applies if it exceeds the rule there.
+- D17. The example extractor plugin adds a language the built-ins lack:
+  Markdown, headings as nodes and links between them as references, parsed
+  line by line inside the guest without tree-sitter.
+- D18. The section 8 rule for plugins (within twice the built-in budgets)
+  applies to hooks answered through the daemon, where plugins stay loaded.
+  A hook answering in its own process (daemon disabled, or while it
+  starts) pays for loading each plugin it uses, measured and recorded in
+  `docs/benchmarks.md` but not budgeted. Measured in phase 5: loading a
+  plugin in a fresh hook costs about 7 ms.
 
 ## 4. Approaches considered
 
@@ -303,7 +329,8 @@ the error log (anti-goal A2). The hook enforces its own deadline.
 - **WASM (phase 5):** WebAssembly Component Model via `wasmtime`. WIT package
   `ctxgraph:plugin@0.1.0` with one world per extension kind:
   `classifier`, `extractor`, `selector`, `policy`. Data passes by value.
-  No WASI capabilities unless granted per plugin in configuration (A6).
+  No WASI capabilities unless granted per plugin in configuration (A6, D15).
+  Plugins run in the hook and in the daemon alike (D16).
   Compiled modules are cached on disk keyed by module hash and wasmtime
   version. Fuel or epoch limits bound execution time.
 - **Process (phase 6):** JSON-RPC 2.0 over stdio, method set mirroring the
@@ -313,6 +340,78 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   Intended first plugin: a graphify adapter that contributes INFERRED edges.
 - Plugin manifest (`plugin.toml`): name, version, kind (`wasm`/`process`),
   implemented interfaces, interface version, granted capabilities.
+
+#### 5.5.1 WASM plugins in detail (phase 5)
+
+- **Interfaces** (`wit/ctxgraph-plugin.wit`). Every world imports `host`,
+  whose `options` returns the plugin's configured `options` table as JSON.
+  - `classifier`: `is-fallback` and `classify(context, lines)`, all lines
+    of an output in one call, returning line signals numbered from 1. A
+    call per line would cost the WASM boundary once per line; the
+    `SignalClassifier` trait gains `classify_all`, whose default runs
+    `classify` per line, so built-ins are unchanged.
+  - `selector`: `select(input)` with lines, signals, budget and query,
+    returning shown line ranges.
+  - `policy`: `evaluate(event)` returning an optional action. The event
+    carries the output's size, not its text: policies run on every hook
+    call, pass-through included (5.11), and copying a large output into the
+    guest each time would cost more than the decision.
+  - `extractor`: `info` (version, extensions; the language is the
+    plugin's name) and
+    `extract(path, source)`. Nodes carry a key unique in the file and an
+    optional parent key; the host makes ids `<path>#<key>`, adds the file
+    node and the containment edges, and rejects duplicate keys and edges or
+    references to unknown keys. Edges and references name nodes by key.
+    Plugin edges record the plugin as origin.
+- **One world per plugin.** `plugin.toml` names one `interface`; the
+  plugin's implementation is registered in that kind's registry under the
+  `[[plugins]]` entry's name and is then used by naming it where built-ins
+  are named (`output.classifiers`, `output.selector`, `hook.policies`,
+  `graph.languages`).
+- **Manifest** (`plugin.toml`): `name`, `version`, `kind = "wasm"`,
+  `interface`, `interface_version` (must be `0.1.0`), `component` (file
+  name of the `.wasm`, default `plugin.wasm`), `capabilities` (what the
+  plugin asks for; shown by `plugin check`, never granted by itself).
+- **Grants** (`[[plugins]] capabilities`, D15): `read:<dir>`,
+  `write:<dir>` (preopened read-only or read-write, relative paths against
+  the project root; a directory appears to the guest at its absolute path
+  written with `/`, as does every path the host passes, because WASI
+  resolves paths and matches preopened directories by `/` only),
+  `env:<NAME>`, `network`. Nothing else is reachable;
+  clocks and random numbers are always provided (the WASI interfaces std
+  needs), standard input is empty and output discarded. The hook forwards
+  granted variables to the daemon with the configuration variables, so a
+  plugin sees the same values in either process. wasmtime-wasi 51 documents
+  TCP and UDP as allowed by default but turns both off, so the host sets
+  them explicitly either way.
+- **Isolation per call.** Each call gets a fresh store and instance from a
+  pre-linked component: no state survives between calls, a trap cannot
+  leave a broken instance behind, and calls from several threads never
+  share a store. `wasm.fuel_per_call` bounds the instructions of one call
+  and `wasm.max_memory_bytes` its linear memory.
+- **Failures.** A plugin that fails to load is a configuration error naming
+  the plugin (the hook fails open, A2). A trap or limit hit in a fallible
+  call (policy, extractor) is an error of that call; in a classifier or
+  selector, whose traits cannot fail, it panics with the plugin's name, and
+  the fail-open wrapper of the hook and the daemon catches and logs it.
+- **Loading.** A plugin is registered by name when the configuration is
+  read (only its `plugin.toml` is read then) and loaded when its registry
+  first builds it, so a hook pays only for the plugins its work uses. A
+  name that a built-in of the same kind or another plugin already has is a
+  configuration error. A disabled entry is not read.
+- **Compile cache.** wasmtime's own cache, in `<cache dir>/wasm`, keyed by
+  module hash and wasmtime version. Loaded components are kept per process
+  by path, size and modification time, so the daemon compiles once.
+- **CLI.** `plugin list` (configured plugins and their state), `plugin
+  install <dir>` (validates, copies to `<data dir>/plugins/<name>/`,
+  compiles into the cache, prints the `[[plugins]]` entry to add),
+  `plugin check [name]` (loads, reports requested versus granted
+  capabilities and the measured cost of instantiation and of a typical
+  call).
+- **SDK** (`ctxgraph-plugin-sdk`): re-exports the `wit-bindgen` bindings of
+  the four worlds and an `export!` macro per world. Examples in
+  `plugins/examples/` (own cargo workspace, built for `wasm32-wasip2`): a
+  classifier and a Markdown extractor (D17).
 
 ### 5.6 Configuration
 
@@ -467,7 +566,10 @@ falls back to the hook doing the work itself (A2).
   than `output.trim_threshold_bytes` skips the check and goes to the
   daemon: it can carry an output to trim, and decoding a large payload
   twice costs more than the round trip; a smaller payload cannot hold an
-  output above the threshold.
+  output above the threshold. When a plugin is among `hook.policies` the
+  check is skipped too: loading the plugin in a fresh hook process costs
+  about 7 ms (measured in phase 5), well over the round trip, while the
+  daemon keeps it loaded (the section 8 rule for plugins).
 - **Started on demand, exits when idle.** A hook that finds no daemon does
   the work itself and starts `ctxgraph daemon run` detached, in its own
   process group, for the next call (`daemon.enabled`), unless the daemon
@@ -571,7 +673,7 @@ or releases without an explicit request.
 
   | Operation | Budget |
   |---|---|
-  | Hook pass-through (small output): p50 above the p50 of `ctxgraph --version` | ≤ 1 ms (D14) |
+  | Hook pass-through (small output): p50 above the p50 of `ctxgraph --version` | ≤ 1.5 ms (D14) |
   | Trim of a 1 MB log incl. store and manifest, in process | ≤ 30 ms (D11) |
   | Same, cold hook process from start to exit | ≤ 50 ms (D11) |
   | Single-file graph update after an edit (≤ 2,000 lines) | ≤ 20 ms, through the daemon (D12) |
@@ -587,6 +689,9 @@ or releases without an explicit request.
   under a millisecond each. If the WASM phase's benchmarks show the hook
   cannot stay within 2x the built-in budget with typical plugins enabled,
   the hook delegates plugin calls to the daemon, which exists by then (D12).
+  Done in phase 5: a hook with a plugin among `hook.policies` leaves even
+  pass-through to the daemon (5.11), and the rule is checked through the
+  daemon (D18).
 - CI: GitHub Actions, Linux required, macOS/Windows build and test.
 - MSRV: the current stable at project start (1.100), recorded in
   `rust-version`.
@@ -598,7 +703,7 @@ or releases without an explicit request.
 | `rusqlite` (bundled, FTS5) | storage |
 | `tree-sitter` + `tree-sitter-{c,cpp,python,typescript,javascript,rust}` | parsing |
 | `petgraph` | graph algorithms |
-| `wasmtime` (component model), `wit-bindgen` (SDK) | WASM plugins |
+| `wasmtime` (component model), `wasmtime-wasi` (granted capabilities, D15), `wit-bindgen` (SDK) | WASM plugins |
 | `rmcp` | MCP server |
 | `tokio` | MCP server, daemon, process plugins |
 | `serde`, `serde_json`, `toml` | hook payloads, config |

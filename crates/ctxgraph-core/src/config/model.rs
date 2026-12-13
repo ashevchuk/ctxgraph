@@ -35,6 +35,7 @@ pub struct Config {
     pub graph: GraphConfig,
     pub mcp: McpConfig,
     pub daemon: DaemonConfig,
+    pub wasm: WasmConfig,
     pub plugins: Vec<PluginSpec>,
     /// Options for implementations, keyed by kind (`selector`, `store`, ...)
     /// and then by the name they are registered under. Each table is passed
@@ -77,6 +78,7 @@ impl Default for Config {
             graph: GraphConfig::default(),
             mcp: McpConfig::default(),
             daemon: DaemonConfig::default(),
+            wasm: WasmConfig::default(),
             plugins: Vec::new(),
             components: BTreeMap::new(),
             classifier: Vec::new(),
@@ -303,6 +305,31 @@ impl Default for DaemonConfig {
             idle_secs: DEFAULT_DAEMON_IDLE_SECS,
             reply_timeout_ms: DEFAULT_DAEMON_REPLY_TIMEOUT_MS,
             retained_trees: DEFAULT_RETAINED_TREES,
+        }
+    }
+}
+
+/// Limits on one call into a WASM plugin (design section 5.5.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WasmConfig {
+    /// Fuel for one call; WebAssembly instructions consume about one unit
+    /// each, and a call that runs out fails.
+    pub fuel_per_call: u64,
+    /// Largest linear memory a plugin instance may grow to.
+    pub max_memory_bytes: u64,
+}
+
+/// About a second of WebAssembly on the reference machine, well past
+/// any plugin call that fits a hook's deadline.
+const DEFAULT_WASM_FUEL_PER_CALL: u64 = 1_000_000_000;
+const DEFAULT_WASM_MAX_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+
+impl Default for WasmConfig {
+    fn default() -> Self {
+        Self {
+            fuel_per_call: DEFAULT_WASM_FUEL_PER_CALL,
+            max_memory_bytes: DEFAULT_WASM_MAX_MEMORY_BYTES,
         }
     }
 }

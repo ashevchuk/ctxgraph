@@ -20,7 +20,10 @@ ctxgraph-engine.workspace = true
 ctxgraph-graph.workspace = true
 ctxgraph-host-claude.workspace = true
 ctxgraph-mcp.workspace = true
+ctxgraph-plugin-wasm.workspace = true
 directories.workspace = true
+serde_json.workspace = true
+toml.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [dev-dependencies]

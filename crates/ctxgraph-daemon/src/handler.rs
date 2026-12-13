@@ -14,7 +14,7 @@ use ctxgraph_core::{Error, Result};
 use ctxgraph_engine::hook::{announced_project, hook_engine_with};
 use ctxgraph_engine::pipeline::{Engine, GraphUpdate, HookContext, SessionStartAction};
 use ctxgraph_engine::setup::{config_stamp, project_root};
-use ctxgraph_engine::{ErrorSink as _, FileErrorLog, Paths, Registries, Setup, run_fail_open};
+use ctxgraph_engine::{ErrorSink as _, FileErrorLog, Paths, Setup, run_fail_open};
 use ctxgraph_store::SqliteGraphStore;
 
 use crate::protocol::HookRequest;
@@ -38,7 +38,7 @@ impl WarmGraph {
     fn new(setup: &Setup) -> Result<Self> {
         let retained = setup.resolved.config.daemon.retained_trees;
         let extractors: Vec<Arc<dyn Extractor>> = setup
-            .extractors(&Registries::with_builtins())?
+            .extractors(&setup.registries()?)?
             .into_iter()
             .map(Arc::from)
             .collect();
@@ -95,7 +95,10 @@ impl SessionStartAction for IndexInDaemon {
         let spawned = std::thread::Builder::new()
             .name("ctxgraph-index".to_owned())
             .spawn(move || {
-                if let Err(err) = setup.index(&Registries::with_builtins()) {
+                if let Err(err) = setup
+                    .registries()
+                    .and_then(|registries| setup.index(&registries))
+                {
                     FileErrorLog::new(setup.error_log_path()).record(&format!(
                         "daemon index {}: {err}",
                         setup.project_root.display()

@@ -11,6 +11,12 @@ allow = [
     "MPL-2.0",
     "Unicode-3.0",
     "Zlib",
+    # wasmtime and cranelift (design section 9): Apache-2.0 with an extra
+    # permission, compatible with this project's license.
+    "Apache-2.0 WITH LLVM-exception",
+    # zstd (wasmtime's compile cache) and encoding_rs (wasmtime).
+    "BSD-2-Clause",
+    "BSD-3-Clause",
 ]
 confidence-threshold = 0.93
 
@@ -29,6 +35,55 @@ reason = "pulled in by petgraph 0.8"
 [[bans.skip]]
 crate = "foldhash@0.1"
 reason = "pulled in by hashbrown 0.15 for petgraph 0.8"
+
+# cranelift-codegen 0.138 (wasmtime 51) uses sha2 0.10 and its digest
+# stack, rmcp the 0.11 line; gimli 0.33 (cranelift) uses hashbrown 0.16.
+[[bans.skip]]
+crate = "sha2@0.10"
+reason = "pulled in by cranelift-codegen for wasmtime 51"
+
+[[bans.skip]]
+crate = "digest@0.10"
+reason = "pulled in by sha2 0.10 for cranelift-codegen"
+
+[[bans.skip]]
+crate = "block-buffer@0.10"
+reason = "pulled in by digest 0.10 for cranelift-codegen"
+
+[[bans.skip]]
+crate = "crypto-common@0.1"
+reason = "pulled in by digest 0.10 for cranelift-codegen"
+
+[[bans.skip]]
+crate = "cpufeatures@0.2"
+reason = "pulled in by sha2 0.10 for cranelift-codegen"
+
+[[bans.skip]]
+crate = "hashbrown@0.16"
+reason = "pulled in by gimli 0.33 for cranelift-codegen"
+
+# wasmtime 51's bindgen macro and wit-bindgen 0.64 (guest SDK) generate
+# code with different releases of the wasm-tools crates; both only at build
+# time.
+[[bans.skip]]
+crate = "wasm-encoder@0.263"
+reason = "pulled in by wasmtime 51's component bindgen macro"
+
+[[bans.skip]]
+crate = "wasm-metadata@0.263"
+reason = "pulled in by wasmtime 51's component bindgen macro"
+
+[[bans.skip]]
+crate = "wasmparser@0.263"
+reason = "pulled in by wasmtime 51's component bindgen macro"
+
+[[bans.skip]]
+crate = "wit-component@0.263"
+reason = "pulled in by wasmtime 51's component bindgen macro"
+
+[[bans.skip]]
+crate = "wit-parser@0.263"
+reason = "pulled in by wasmtime 51's component bindgen macro"
 
 [sources]
 unknown-registry = "deny"

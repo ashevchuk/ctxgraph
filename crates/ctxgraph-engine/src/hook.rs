@@ -10,7 +10,6 @@ use ctxgraph_graph::lock::LockFiles;
 
 use crate::failopen::{FileErrorLog, run_fail_open_or_exit};
 use crate::pipeline::{Engine, GraphUpdate, HookContext, SessionStartAction, Triage};
-use crate::registry::Registries;
 use crate::setup::Setup;
 
 /// The host whose hooks announce the project in `CLAUDE_PROJECT_DIR`.
@@ -51,7 +50,7 @@ pub struct IndexOnEdit {
 impl GraphUpdate for IndexOnEdit {
     fn file_changed(&self, path: &Path) -> Result<()> {
         self.setup
-            .file_changed(&Registries::with_builtins(), path)
+            .file_changed(&self.setup.registries()?, path)
             .map(|_| ())
     }
 }
@@ -80,10 +79,10 @@ pub fn hook_engine_with(
     graph_update: Box<dyn GraphUpdate>,
 ) -> Result<Engine> {
     Ok(setup
-        .engine(host, Registries::with_builtins())?
+        .engine(host, setup.registries()?)?
         .with_session_start(session_start)
         .with_graph_update(graph_update)
-        .with_graph_lookup(setup.graph_lookup(Registries::with_builtins())?))
+        .with_graph_lookup(setup.graph_lookup(setup.registries()?)?))
 }
 
 /// The project a hook call is about: `--project`, then the directory the
@@ -127,20 +126,32 @@ pub fn answer_in_process(
 
 /// The answer to a call that would do nothing, worked out without the graph
 /// or the store. `None` when the call has work to do, the check failed
-/// (whoever then handles the call reports it) or the payload is larger than
-/// `output.trim_threshold_bytes`.
+/// (whoever then handles the call reports it), the payload is larger than
+/// `output.trim_threshold_bytes`, or a plugin is among `hook.policies`.
 pub fn pass_through_answer(
     setup: &Setup,
     host: &str,
     kind: HookKind,
     payload: &[u8],
 ) -> Option<Option<String>> {
+    let config = &setup.resolved.config;
     // Such a payload can carry an output to trim; decoding it here as well
     // as in the daemon costs more than the round trip saves.
-    if payload.len() > setup.resolved.config.output.trim_threshold_bytes {
+    if payload.len() > config.output.trim_threshold_bytes {
         return None;
     }
-    let engine = setup.engine(host, Registries::with_builtins()).ok()?;
+    // Loading a plugin in a fresh process costs several milliseconds; the
+    // daemon keeps it loaded (design section 8).
+    let plugin_policy = config.hook.policies.iter().any(|policy| {
+        config
+            .plugins
+            .iter()
+            .any(|p| p.enabled && &p.name == policy)
+    });
+    if plugin_policy {
+        return None;
+    }
+    let engine = setup.engine(host, setup.registries().ok()?).ok()?;
     match engine.triage(kind, payload, &hook_context(setup)).ok()? {
         Triage::PassThrough(output) => Some(output),
         Triage::Work => None,

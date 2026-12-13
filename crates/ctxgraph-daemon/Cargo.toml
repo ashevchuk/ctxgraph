@@ -11,6 +11,7 @@ publish.workspace = true
 blake3.workspace = true
 ctxgraph-core.workspace = true
 ctxgraph-engine.workspace = true
+ctxgraph-plugin-wasm.workspace = true
 ctxgraph-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true

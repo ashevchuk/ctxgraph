@@ -6,6 +6,7 @@ pub mod glob;
 pub mod hook;
 pub mod ops;
 pub mod pipeline;
+pub mod plugins;
 pub mod registry;
 pub mod rules;
 pub mod setup;
