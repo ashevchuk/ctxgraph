@@ -15,6 +15,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 ctxgraph-core.workspace = true
+ctxgraph-daemon.workspace = true
 ctxgraph-engine.workspace = true
 ctxgraph-graph.workspace = true
 ctxgraph-host-claude.workspace = true

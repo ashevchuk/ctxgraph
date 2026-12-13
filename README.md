@@ -17,11 +17,13 @@ Early development. Working:
   node|neighbors|path|outline|overview`;
 - the MCP server `ctxgraph mcp`, with the same retrieval and graph queries
   as tools;
+- a per-user daemon (`ctxgraph daemon run|status|stop`) that hooks start
+  on demand and hand their work to, falling back to doing it themselves;
 - `search`, `show`, `stats`, `purge`, `config show`, `doctor`, and `setup`
   (and `setup --remove`) for Claude Code settings; a Claude Code plugin in
   `packaging/claude-code/`.
 
-Not yet: the background daemon, plugins.
+Not yet: plugins.
 
 ## Usage
 

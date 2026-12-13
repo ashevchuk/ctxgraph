@@ -439,6 +439,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "ctxgraph-core",
+ "ctxgraph-daemon",
  "ctxgraph-engine",
  "ctxgraph-graph",
  "ctxgraph-host-claude",
@@ -457,6 +458,19 @@ dependencies = [
  "serde_json",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "ctxgraph-daemon"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "ctxgraph-core",
+ "ctxgraph-engine",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

@@ -2,6 +2,7 @@
 
 pub mod failopen;
 pub mod glob;
+pub mod hook;
 pub mod ops;
 pub mod pipeline;
 pub mod registry;

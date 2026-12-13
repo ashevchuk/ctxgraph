@@ -19,6 +19,7 @@ ctxgraph-plugin-proc = { path = "crates/ctxgraph-plugin-proc" }
 ctxgraph-host-claude = { path = "crates/ctxgraph-host-claude" }
 ctxgraph-engine = { path = "crates/ctxgraph-engine" }
 ctxgraph-mcp = { path = "crates/ctxgraph-mcp" }
+ctxgraph-daemon = { path = "crates/ctxgraph-daemon" }
 
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 tree-sitter = "0.27"

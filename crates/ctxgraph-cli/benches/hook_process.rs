@@ -28,6 +28,7 @@ fn time_runs_with(
             let mut child = Command::new(env!("CARGO_BIN_EXE_ctxgraph"))
                 .args(args)
                 .env("CTXGRAPH_HOME", home)
+                .env("CTXGRAPH_DAEMON__ENABLED", "false")
                 .env("CLAUDE_PROJECT_DIR", project)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

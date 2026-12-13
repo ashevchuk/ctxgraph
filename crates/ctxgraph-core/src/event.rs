@@ -10,6 +10,24 @@ pub enum HookKind {
     SessionStart,
 }
 
+impl HookKind {
+    /// The command-line name: `post-tool-use`, `pre-tool-use`,
+    /// `session-start`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PreToolUse => "pre-tool-use",
+            Self::PostToolUse => "post-tool-use",
+            Self::SessionStart => "session-start",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::PreToolUse, Self::PostToolUse, Self::SessionStart]
+            .into_iter()
+            .find(|kind| kind.name() == name)
+    }
+}
+
 /// A hook payload decoded by a [`crate::traits::Host`].
 #[derive(Debug, Clone)]
 pub struct HookEvent {

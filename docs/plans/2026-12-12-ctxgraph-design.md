@@ -159,6 +159,7 @@ ctxgraph/
     ctxgraph-host-claude/    Claude Code hook protocol adapter
     ctxgraph-engine/         composition root: registries, config loading, wiring
     ctxgraph-mcp/            MCP server exposing engine operations
+    ctxgraph-daemon/         daemon protocol, hook-side client, server (phase 4)
     ctxgraph-cli/            the `ctxgraph` binary
   plugins/examples/          example WASM plugins built with the SDK
   fixtures/                  sample projects and logs for tests and benchmarks
@@ -168,7 +169,7 @@ ctxgraph/
 
 Dependency direction: `core` depends on nothing internal. Every other crate
 depends on `core`. Only `engine` knows all implementations. `cli` and `mcp`
-depend on `engine`. Implementation crates never depend on each other except
+depend on `engine`, and so does `daemon`. Implementation crates never depend on each other except
 through `core` traits.
 
 ### 5.2 Core traits (`ctxgraph-core`)
@@ -415,6 +416,57 @@ written in phase 2 and linked from the README) states plainly:
 - that WASM and process plugins receive output content and what a plugin
   with granted capabilities could do with it.
 
+### 5.11 Daemon (phase 4, D12)
+
+A per-user process that answers hooks with warm state: compiled
+classifiers and tags queries, open databases, and the parse trees of
+recently edited files. The hook works without it, and every daemon failure
+falls back to the hook doing the work itself (A2).
+
+- **One per data home.** `ctxgraph daemon run` serves every project of the
+  `CTXGRAPH_HOME` (or XDG) data home it was started for. A lock file
+  (`daemon.lock`, held with the OS file lock, released when the process
+  dies) admits one daemon; a second exits at once.
+- **Transport.** A Unix socket `daemon.sock` in a 0700 directory under the
+  state directory, or under the temporary directory, named by a hash of the
+  data home, when that path is too long for a socket address. On Windows a
+  named pipe `\\.\pipe\ctxgraph-<hash of the data home and user>`, created
+  as the first instance and rejecting remote clients. Only the same user
+  can connect on Unix; on Windows the pipe's default access lets other
+  local users open it for reading only, which cannot send a request.
+- **Protocol.** Each message is a 4-byte little-endian length and a JSON
+  body. A request carries the protocol version, the hook binary's identity,
+  the host, the event, the payload, the `--project` value, the working
+  directory and the environment variables configuration reads
+  (`CTXGRAPH_*`, `CLAUDE_PROJECT_DIR`, `CLAUDE_CONFIG_DIR`). The answer is
+  the text the hook prints, nothing (pass through), or a refusal.
+- **Version handshake.** The binary's identity is its canonical path, size
+  and modification time. A daemon refuses a request from another identity,
+  and the hook does the work itself. If the daemon's own executable has
+  changed on disk since it started (an upgrade), it also exits, so the
+  next hook starts a daemon of the current build; a client from another
+  installation does not end it.
+- **Started on demand, exits when idle.** A hook that finds no daemon does
+  the work itself and starts `ctxgraph daemon run` detached, in its own
+  process group, for the next call (`daemon.enabled`), unless the daemon
+  lock is held (a daemon is starting). The daemon exits after `daemon.idle_secs` without a
+  request. `ctxgraph daemon status` and `ctxgraph daemon stop` inspect and
+  end it.
+- **Fallback.** The hook waits for the daemon's answer at most
+  `daemon.reply_timeout_ms`, then does the work itself within what is left
+  of `hook.deadline_ms`. A daemon that was only slow may still finish, so
+  an output can then be stored twice (two sources; the manifest names the
+  hook's); a graph update done twice is idempotent.
+- **Warm state.** Per project: the loaded configuration (reloaded when a
+  configuration file's modification time or the request's environment
+  changes), a pool of engines with their compiled classifiers and open
+  store, the graph store, and extractors whose compiled queries and
+  retained parse trees (`daemon.retained_trees` files) let an edited file
+  re-parse incrementally: the edit is the changed byte range between the
+  retained and the new text, and the result is the same graph as a full
+  parse (tested). Session-start indexing runs in the daemon instead of a
+  spawned process, under the same index lock.
+
 ## 6. The manifest (core requirement)
 
 Every `Replace` includes a manifest. Required fields:
@@ -524,6 +576,9 @@ or releases without an explicit request.
 - Runner admission rule: allow-match required, any deny/ask match refuses,
   unparseable commands and settings refuse (section 5.9).
 - Database file permissions `0600`/`0700` (section 5.10).
+- Daemon (section 5.11): one per data home; socket or named pipe; binary
+  identity as path, size and modification time; idle exit; the defaults of
+  `[daemon]`.
 - Within D13: references only target definitions their kind can name
   (section 5.4), and the defaults `file`, `directory`, `project` and 3.
 - Graph built with tree-sitter, deterministic; LLM enrichment only via plugin.

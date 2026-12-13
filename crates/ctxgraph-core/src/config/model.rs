@@ -31,6 +31,7 @@ pub struct Config {
     pub log: LogConfig,
     pub graph: GraphConfig,
     pub mcp: McpConfig,
+    pub daemon: DaemonConfig,
     pub plugins: Vec<PluginSpec>,
     /// Options for implementations, keyed by kind (`selector`, `store`, ...)
     /// and then by the name they are registered under. Each table is passed
@@ -72,6 +73,7 @@ impl Default for Config {
             log: LogConfig::default(),
             graph: GraphConfig::default(),
             mcp: McpConfig::default(),
+            daemon: DaemonConfig::default(),
             plugins: Vec::new(),
             components: BTreeMap::new(),
             classifier: Vec::new(),
@@ -269,6 +271,35 @@ impl Default for LogConfig {
         Self {
             level: "warn".to_owned(),
             path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DaemonConfig {
+    /// Hooks hand their work to the daemon, starting it when it is absent.
+    pub enabled: bool,
+    /// The daemon exits after this long without a request.
+    pub idle_secs: u64,
+    /// How long a hook waits for the daemon before doing the work itself.
+    pub reply_timeout_ms: u64,
+    /// Edited files whose parse trees the daemon keeps for incremental
+    /// re-parsing, per language.
+    pub retained_trees: usize,
+}
+
+const DEFAULT_DAEMON_IDLE_SECS: u64 = 900;
+const DEFAULT_DAEMON_REPLY_TIMEOUT_MS: u64 = 1_000;
+const DEFAULT_RETAINED_TREES: usize = 64;
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            idle_secs: DEFAULT_DAEMON_IDLE_SECS,
+            reply_timeout_ms: DEFAULT_DAEMON_REPLY_TIMEOUT_MS,
+            retained_trees: DEFAULT_RETAINED_TREES,
         }
     }
 }

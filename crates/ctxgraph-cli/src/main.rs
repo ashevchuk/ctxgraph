@@ -2,67 +2,24 @@
 
 use std::io::{Read as _, Write as _};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ctxgraph_core::event::HookKind;
 use ctxgraph_core::graph::{Direction, EdgeKind};
 use ctxgraph_core::output::{PurgeScope, SearchMode, SourceId};
 use ctxgraph_core::traits::OutputStore;
+use ctxgraph_daemon::delegate::{Caller, Delegation, delegate};
+use ctxgraph_engine::hook::{CLAUDE_CODE_HOST, CLAUDE_PROJECT_DIR};
 use ctxgraph_engine::ops;
 use ctxgraph_engine::setup::{HOME_ENV, env_vars, project_root};
-use ctxgraph_engine::{
-    ErrorSink, FileErrorLog, GraphUpdate, HookContext, IndexRun, Paths, Registries,
-    SessionStartAction, Setup, run_fail_open,
-};
+use ctxgraph_engine::{ErrorSink, FileErrorLog, IndexRun, Paths, Registries, Setup};
 use ctxgraph_graph::query::PathOptions;
 
-/// Starts `ctxgraph index` as a detached process unless an indexer is
-/// already running; the hook returns without waiting for it.
-struct SpawnIndexer {
-    project_root: PathBuf,
-    lock_files: ctxgraph_graph::lock::LockFiles,
-}
-
-impl SessionStartAction for SpawnIndexer {
-    fn run(&self, _: &ctxgraph_core::event::HookEvent) -> ctxgraph_core::Result<()> {
-        if self.lock_files.status()?.is_some() {
-            return Ok(());
-        }
-        let exe = std::env::current_exe().map_err(|e| ctxgraph_core::Error::Other(e.into()))?;
-        std::process::Command::new(exe)
-            .arg("--project")
-            .arg(&self.project_root)
-            .arg("index")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| ctxgraph_core::Error::Other(e.into()))
-    }
-}
-
-/// Re-extracts a file an agent tool changed, or queues it for a running
-/// indexer.
-struct IndexOnEdit {
-    setup: Setup,
-}
-
-impl GraphUpdate for IndexOnEdit {
-    fn file_changed(&self, path: &Path) -> ctxgraph_core::Result<()> {
-        self.setup
-            .file_changed(&Registries::with_builtins(), path)
-            .map(|_| ())
-    }
-}
-
 /// Claude Code tells hooks the project root through this variable.
-const CLAUDE_PROJECT_DIR: &str = "CLAUDE_PROJECT_DIR";
-const CLAUDE_CODE_HOST: &str = "claude-code";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -124,6 +81,9 @@ enum Command {
     Graph(GraphCommand),
     /// Serve MCP over stdin and stdout: output retrieval and graph queries.
     Mcp,
+    /// Run, inspect or stop the background daemon that answers hooks.
+    #[command(subcommand)]
+    Daemon(DaemonCommand),
     /// Index the project's source files into the code graph. Unchanged
     /// files are skipped; does nothing while another indexer runs.
     Index,
@@ -209,6 +169,20 @@ struct PurgeArgs {
     /// Everything in the project's database.
     #[arg(long)]
     all: bool,
+}
+
+// Doc comments here are `--help` text, where backticks would be printed.
+#[allow(clippy::doc_markdown)]
+#[derive(Debug, Subcommand)]
+enum DaemonCommand {
+    /// Serve hooks until idle for daemon.idle_secs; hooks start it on
+    /// demand. Exits at once if a daemon already runs.
+    Run,
+    /// Print the running daemon's process, build and projects; exits 1 when
+    /// none runs.
+    Status,
+    /// Ask the running daemon to exit and wait until it has.
+    Stop,
 }
 
 #[derive(Debug, Subcommand)]
@@ -319,9 +293,11 @@ fn hook(project: Option<PathBuf>, host: &str, event: HookEvent) {
         default_log.record(&format!("{label}: cannot read payload: {err}"));
         return;
     }
+    let started = Instant::now();
     let announced = (host == CLAUDE_CODE_HOST)
         .then(|| std::env::var_os(CLAUDE_PROJECT_DIR).map(PathBuf::from))
         .flatten();
+    let project_arg = project.clone();
     let setup = match catch_unwind(AssertUnwindSafe(|| load(project, announced))) {
         Ok(Ok(setup)) => setup,
         Ok(Err(err)) => {
@@ -334,27 +310,31 @@ fn hook(project: Option<PathBuf>, host: &str, event: HookEvent) {
         }
     };
 
-    let sink = FileErrorLog::new(setup.error_log_path());
-    let deadline = Duration::from_millis(setup.resolved.config.hook.deadline_ms);
-    let host = host.to_owned();
-    // The root as `Setup` resolved it (canonical), so stored outputs match
-    // what `purge --this-project` and other commands compute.
-    let context = HookContext {
-        project_dir: Some(setup.project_root.clone()),
+    let kind: HookKind = event.into();
+    let caller = Caller {
+        project: project_arg,
+        cwd: std::env::current_dir().unwrap_or_default(),
+        env: env_vars(),
     };
-    let output = run_fail_open(&label, deadline, &sink, move || {
-        let engine = setup
-            .engine(&host, Registries::with_builtins())?
-            .with_session_start(Box::new(SpawnIndexer {
-                project_root: setup.project_root.clone(),
-                lock_files: setup.lock_files(),
-            }))
-            .with_graph_update(Box::new(IndexOnEdit {
-                setup: setup.clone(),
-            }))
-            .with_graph_lookup(setup.graph_lookup(&Registries::with_builtins())?);
-        engine.handle(event.into(), &payload, &context)
-    });
+    let output = match catch_unwind(AssertUnwindSafe(|| {
+        delegate(&setup, host, kind, &payload, caller)
+    })) {
+        Ok(Delegation::Answered(output)) => output,
+        Ok(Delegation::Local { problem }) => {
+            if let Some(problem) = problem {
+                FileErrorLog::new(setup.error_log_path())
+                    .record(&format!("{label}: {problem}; answered without the daemon"));
+            }
+            // What is left of the hook's deadline after asking the daemon.
+            let deadline = Duration::from_millis(setup.resolved.config.hook.deadline_ms)
+                .saturating_sub(started.elapsed());
+            ctxgraph_engine::hook::answer(setup, host, kind, payload, &label, Some(deadline))
+        }
+        Err(_) => {
+            default_log.record(&format!("{label}: panic while asking the daemon"));
+            ctxgraph_engine::hook::answer(setup, host, kind, payload, &label, None)
+        }
+    };
     if let Some(output) = output {
         let mut stdout = std::io::stdout().lock();
         // A host that stopped reading gets the original output anyway.
@@ -402,6 +382,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Stats => print!("{}", ops::stats(&setup)?),
         Command::Graph(command) => print!("{}", graph(&setup, command)?),
+        Command::Daemon(command) => return daemon(&setup, &command),
         Command::Mcp => {
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -525,6 +506,90 @@ fn shell_word(text: &str) -> String {
         format!("\"{text}\"")
     } else {
         text.to_owned()
+    }
+}
+
+/// How long `daemon status` and `daemon stop` wait for an answer.
+const DAEMON_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long `daemon stop` waits for the process to release its lock.
+const DAEMON_STOP_WAIT: Duration = Duration::from_secs(15);
+
+fn daemon(setup: &Setup, command: &DaemonCommand) -> Result<ExitCode> {
+    use ctxgraph_daemon::client::{CallError, call};
+    use ctxgraph_daemon::endpoint::Endpoint;
+    use ctxgraph_daemon::handler::EngineHandler;
+    use ctxgraph_daemon::protocol::{
+        BinaryIdentity, Envelope, PROTOCOL_VERSION, Request, Response,
+    };
+    use ctxgraph_daemon::server::{Exit, run};
+
+    let endpoint = Endpoint::for_paths(&setup.paths);
+    let identity = BinaryIdentity::current().context("cannot identify this executable")?;
+    let ask = |request: Request| {
+        call(
+            &endpoint,
+            &Envelope {
+                protocol: PROTOCOL_VERSION,
+                identity: identity.clone(),
+                request,
+            },
+            DAEMON_COMMAND_TIMEOUT,
+        )
+    };
+    match command {
+        DaemonCommand::Run => {
+            let idle = Duration::from_secs(setup.resolved.config.daemon.idle_secs);
+            let handler = std::sync::Arc::new(EngineHandler::new(setup.paths.clone()));
+            let exit = run(&endpoint, identity.clone(), handler, idle)?;
+            if exit == Exit::AlreadyRunning {
+                eprintln!("A daemon is already running for this data home.");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DaemonCommand::Status => match ask(Request::Status) {
+            Ok(Response::Status(status)) => {
+                println!("pid:      {}", status.pid);
+                println!("binary:   {}", status.identity.path.display());
+                println!("requests: {}", status.requests);
+                println!("socket:   {}", endpoint.address.display());
+                for project in &status.projects {
+                    println!("project:  {}", project.display());
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            Ok(Response::Refused { reason }) => {
+                println!("A daemon of another build is running: {reason}");
+                Ok(ExitCode::FAILURE)
+            }
+            Ok(other) => bail!("unexpected daemon answer {other:?}"),
+            Err(CallError::NotRunning) => {
+                println!("No daemon is running.");
+                Ok(ExitCode::FAILURE)
+            }
+            Err(err) => bail!("{err}"),
+        },
+        DaemonCommand::Stop => match ask(Request::Stop) {
+            Ok(Response::Stopping) => {
+                let deadline = Instant::now() + DAEMON_STOP_WAIT;
+                while Instant::now() < deadline {
+                    if matches!(ask(Request::Status), Err(CallError::NotRunning)) {
+                        println!("The daemon stopped.");
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                bail!("the daemon did not stop within {DAEMON_STOP_WAIT:?}")
+            }
+            Ok(Response::Refused { reason }) => {
+                bail!("a daemon of another build is running and was not stopped: {reason}")
+            }
+            Ok(other) => bail!("unexpected daemon answer {other:?}"),
+            Err(CallError::NotRunning) => {
+                println!("No daemon is running.");
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(err) => bail!("{err}"),
+        },
     }
 }
 

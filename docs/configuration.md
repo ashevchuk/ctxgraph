@@ -167,6 +167,23 @@ background.
 |---|---|---|
 | `mcp.max_output_bytes` | `40000` | Longest answer of an MCP tool. A longer one is cut at a line boundary and ends with a note saying so; Claude Code saves MCP answers over 50,000 characters to a file instead of showing them. |
 
+### `[daemon]`
+
+Hooks hand their work to a per-user daemon that keeps compiled patterns and
+open databases (design section 5.11), and do it themselves whenever the
+daemon is absent, slow, or of another build.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `daemon.enabled` | `true` | Hooks ask the daemon first, and start it (detached, in its own process group) when none runs. `false`: every hook answers in its own process. |
+| `daemon.idle_secs` | `900` | The daemon exits after this long without a request. It reads this from the project whose hook started it. |
+| `daemon.reply_timeout_ms` | `1000` | How long a hook waits for the daemon's answer before doing the work itself, within what is left of `hook.deadline_ms`. A daemon that was only slow may still finish, so the output can then be stored twice. |
+| `daemon.retained_trees` | `64` | Edited files per language whose parse trees the daemon keeps, so the next edit re-parses only what changed. |
+
+The daemon loads each request's configuration from the hook's project and
+the environment variables the hook forwards, so a hook's settings apply
+whether or not the daemon answers it.
+
 ### Reserved for later phases
 
 `[[plugins]]` with `name`, `path`, `capabilities`, `enabled` and `options`
@@ -185,6 +202,9 @@ background.
 | `ctxgraph graph outline <file>` | Definitions in one file with line ranges, indented by nesting. The path is absolute or relative to the project root. |
 | `ctxgraph graph overview [--limit N]` | Files by language, definitions by kind, largest files and most referenced definitions. |
 | `ctxgraph mcp` | Serves the MCP tools below over stdin and stdout. |
+| `ctxgraph daemon run` | Serves hooks until idle for `daemon.idle_secs`; exits at once when a daemon of this data home already runs. Hooks start it on demand. |
+| `ctxgraph daemon status` | The running daemon's process id, executable, request count, socket and projects; exits 1 when none runs. |
+| `ctxgraph daemon stop` | Asks the running daemon to exit and waits until it has. A daemon of another build refuses, since requests from other builds are refused. |
 | `ctxgraph stats` | Database path; how many outputs, chunks and bytes it holds; graph files, nodes, edges and references; indexing progress while an indexer runs. |
 | `ctxgraph index` | Indexes the project's source files into the code graph. Files whose content and extractor are unchanged are skipped; files that disappeared leave the graph. Reports and does nothing while another indexer runs. Agent sessions start it in the background (`graph.index_on_session_start`). |
 | `ctxgraph purge --source ID \| --session ID \| --this-project \| --all` | Deletes stored outputs. |

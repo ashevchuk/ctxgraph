@@ -50,7 +50,10 @@ impl Env {
         // These tests check behavior, not speed; a loaded CI runner must not
         // turn a slow hook into a fail-open pass-through. Deadlines have
         // their own tests in the engine.
+        // Daemon behavior has its own tests (tests/daemon.rs); here every
+        // hook answers in its own process and starts no daemon.
         cmd.env("CTXGRAPH_HOOK__DEADLINE_MS", "60000")
+            .env("CTXGRAPH_DAEMON__ENABLED", "false")
             .env("CTXGRAPH_HOME", &self.home)
             .env("CLAUDE_PROJECT_DIR", &self.project)
             .current_dir(&self.project);
