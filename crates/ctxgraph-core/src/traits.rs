@@ -157,6 +157,41 @@ pub trait Extractor: Send + Sync {
     fn prepare(&self) -> Result<()> {
         Ok(())
     }
+
+    /// Keeps what the last `files` extractions parsed, so that extracting an
+    /// edited version of one of those files can reuse it. Only worth it in
+    /// a long-lived process; ignored by extractors that cannot reuse work.
+    fn retain_trees(&self, files: usize) {
+        let _ = files;
+    }
+}
+
+/// A shared extractor is an extractor, so one compiled set can serve many
+/// indexers.
+impl<T: Extractor + ?Sized> Extractor for std::sync::Arc<T> {
+    fn language(&self) -> &str {
+        (**self).language()
+    }
+
+    fn version(&self) -> &str {
+        (**self).version()
+    }
+
+    fn extensions(&self) -> &[&str] {
+        (**self).extensions()
+    }
+
+    fn extract(&self, path: &Path, source: &[u8]) -> Result<FileGraph> {
+        (**self).extract(path, source)
+    }
+
+    fn prepare(&self) -> Result<()> {
+        (**self).prepare()
+    }
+
+    fn retain_trees(&self, files: usize) {
+        (**self).retain_trees(files);
+    }
 }
 
 /// Finds references to code in output lines and resolves them to nodes.

@@ -147,6 +147,7 @@ fn trimmed_output_snapshot_and_completeness() {
                 }],
                 graph_links: Vec::new(),
                 link_finder: None,
+                max_mention_lines: 0,
             },
             &selector,
             &renderer,

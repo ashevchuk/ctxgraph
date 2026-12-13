@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use crate::endpoint::Endpoint;
 use crate::protocol::{
     BinaryIdentity, DaemonStatus, Envelope, HookRequest, PROTOCOL_VERSION, Request, Response,
-    read_message_async, write_message_async,
+    read_envelope_async, write_message_async,
 };
 
 /// A client that connects but sends nothing is dropped after this long.
@@ -29,6 +29,11 @@ pub trait Handler: Send + Sync + 'static {
 
     /// Projects with warm state.
     fn projects(&self) -> Vec<PathBuf>;
+
+    /// Background work is running; the daemon does not exit for idleness.
+    fn busy(&self) -> bool {
+        false
+    }
 }
 
 /// Why the daemon stopped.
@@ -133,7 +138,10 @@ async fn serve(endpoint: &Endpoint, state: Arc<State>, idle: Duration) -> io::Re
                 tokio::spawn(async move { connection(stream, state).await });
             }
             () = tokio::time::sleep_until(idle_at.into()) => {
-                if state.in_flight.load(Ordering::SeqCst) == 0 && state.idle_since() + idle <= Instant::now() {
+                if state.in_flight.load(Ordering::SeqCst) == 0
+                    && !state.handler.busy()
+                    && state.idle_since() + idle <= Instant::now()
+                {
                     state.stop(Exit::Idle);
                     break;
                 }
@@ -154,11 +162,8 @@ async fn serve(endpoint: &Endpoint, state: Arc<State>, idle: Duration) -> io::Re
 }
 
 async fn connection<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, state: Arc<State>) {
-    let Ok(Ok(envelope)) = tokio::time::timeout(
-        REQUEST_READ_TIMEOUT,
-        read_message_async::<Envelope>(&mut stream),
-    )
-    .await
+    let Ok(Ok(envelope)) =
+        tokio::time::timeout(REQUEST_READ_TIMEOUT, read_envelope_async(&mut stream)).await
     else {
         return;
     };

@@ -1,5 +1,7 @@
-//! Messages between a hook and the daemon: a 4-byte little-endian length,
-//! then a JSON body.
+//! Messages between a hook and the daemon: frames of a 4-byte little-endian
+//! length and a body. An envelope is a JSON frame; a hook request's payload
+//! follows it as a frame of raw bytes, so a large tool output is not escaped
+//! into a JSON string and parsed out of it again.
 
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -9,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Changes whenever a message changes shape.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Larger frames are refused: a hook payload is the tool output Claude Code
 /// sends, which it caps far below this.
@@ -81,7 +83,9 @@ pub struct HookRequest {
     pub host: String,
     /// `post-tool-use`, `pre-tool-use` or `session-start`.
     pub event: String,
-    pub payload: String,
+    /// Sent as its own frame after the envelope.
+    #[serde(skip)]
+    pub payload: Vec<u8>,
     /// The hook's `--project` argument.
     pub project: Option<PathBuf>,
     pub cwd: PathBuf,
@@ -140,19 +144,49 @@ fn decode<T: DeserializeOwned>(body: &[u8]) -> io::Result<T> {
     serde_json::from_slice(body).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
-pub fn write_message(writer: &mut impl Write, message: &impl Serialize) -> io::Result<()> {
-    let body = serde_json::to_vec(message).map_err(io::Error::other)?;
+fn write_frame(writer: &mut impl Write, body: &[u8]) -> io::Result<()> {
     writer.write_all(&frame_length(body.len())?)?;
-    writer.write_all(&body)?;
-    writer.flush()
+    writer.write_all(body)
 }
 
-pub fn read_message<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<T> {
+fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut header = [0; 4];
     reader.read_exact(&mut header)?;
     let mut body = vec![0; checked_length(header)?];
     reader.read_exact(&mut body)?;
-    decode(&body)
+    Ok(body)
+}
+
+pub fn write_message(writer: &mut impl Write, message: &impl Serialize) -> io::Result<()> {
+    write_frame(
+        writer,
+        &serde_json::to_vec(message).map_err(io::Error::other)?,
+    )?;
+    writer.flush()
+}
+
+pub fn read_message<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<T> {
+    decode(&read_frame(reader)?)
+}
+
+/// An envelope and, for a hook request, its payload frame.
+pub fn write_envelope(writer: &mut impl Write, envelope: &Envelope) -> io::Result<()> {
+    write_frame(
+        writer,
+        &serde_json::to_vec(envelope).map_err(io::Error::other)?,
+    )?;
+    if let Request::Hook(hook) = &envelope.request {
+        write_frame(writer, &hook.payload)?;
+    }
+    writer.flush()
+}
+
+pub fn read_envelope(reader: &mut impl Read) -> io::Result<Envelope> {
+    let mut envelope: Envelope = decode(&read_frame(reader)?)?;
+    if let Request::Hook(hook) = &mut envelope.request {
+        hook.payload = read_frame(reader)?;
+    }
+    Ok(envelope)
 }
 
 pub async fn write_message_async(
@@ -166,15 +200,23 @@ pub async fn write_message_async(
     writer.flush().await
 }
 
-pub async fn read_message_async<T: DeserializeOwned>(
-    reader: &mut (impl tokio::io::AsyncRead + Unpin),
-) -> io::Result<T> {
+async fn read_frame_async(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
     use tokio::io::AsyncReadExt as _;
     let mut header = [0; 4];
     reader.read_exact(&mut header).await?;
     let mut body = vec![0; checked_length(header)?];
     reader.read_exact(&mut body).await?;
-    decode(&body)
+    Ok(body)
+}
+
+pub async fn read_envelope_async(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> io::Result<Envelope> {
+    let mut envelope: Envelope = decode(&read_frame_async(reader).await?)?;
+    if let Request::Hook(hook) = &mut envelope.request {
+        hook.payload = read_frame_async(reader).await?;
+    }
+    Ok(envelope)
 }
 
 #[cfg(test)]
@@ -193,18 +235,17 @@ mod tests {
             request: Request::Hook(HookRequest {
                 host: "claude-code".into(),
                 event: "post-tool-use".into(),
-                payload: "{\"a\": \"é\"}".into(),
+                payload: "{\"a\": \"é\"}".as_bytes().to_vec(),
                 project: None,
                 cwd: PathBuf::from("/p"),
                 env: vec![("CTXGRAPH_X".into(), "1".into())],
             }),
         };
         let mut bytes = Vec::new();
-        write_message(&mut bytes, &envelope).unwrap();
-        assert_eq!(
-            read_message::<Envelope>(&mut bytes.as_slice()).unwrap(),
-            envelope
-        );
+        write_envelope(&mut bytes, &envelope).unwrap();
+        assert_eq!(read_envelope(&mut bytes.as_slice()).unwrap(), envelope);
+        // The payload is raw bytes after the JSON, not inside it.
+        assert!(!String::from_utf8_lossy(&bytes).contains("payload"));
     }
 
     #[test]

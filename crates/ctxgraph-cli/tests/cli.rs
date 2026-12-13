@@ -170,6 +170,30 @@ fn malformed_payload_allows_and_logs_one_line() {
     assert_eq!(env.error_log().len(), 1);
 }
 
+/// A missed deadline ends the hook process: exit status 0, no output (the
+/// tool output passes unchanged), one log line.
+#[test]
+fn a_missed_deadline_passes_the_output_and_logs_one_line() {
+    let env = Env::new();
+    let started = std::time::Instant::now();
+    let out = env
+        .cmd()
+        .env("CTXGRAPH_HOOK__DEADLINE_MS", "1")
+        .args(["hook", "claude-code", "post-tool-use"])
+        .timeout(std::time::Duration::from_secs(30))
+        .write_stdin(large_bash("cargo test"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(String::from_utf8(out).unwrap(), "");
+    let log = env.error_log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("deadline of 1 ms exceeded"), "{log:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+}
+
 #[test]
 fn configured_log_path_is_used() {
     let env = Env::new();

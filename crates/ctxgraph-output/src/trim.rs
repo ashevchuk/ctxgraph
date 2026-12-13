@@ -33,6 +33,9 @@ pub struct TrimInput<'a> {
     /// Called with the hidden signal lines and the lines after them; what it
     /// returns joins `graph_links`.
     pub link_finder: Option<LinkFinder<'a>>,
+    /// Most lines passed to `link_finder`, taken from the most severe
+    /// signals first.
+    pub max_mention_lines: usize,
 }
 
 impl std::fmt::Debug for TrimInput<'_> {
@@ -47,21 +50,35 @@ impl std::fmt::Debug for TrimInput<'_> {
     }
 }
 
-/// Hidden signal lines and the lines that follow them, in order.
+/// Hidden signal lines and the lines that follow them, in output order: at
+/// most `max` lines, from the most severe signals first, so that the errors
+/// of a long log are searched even when they come last.
 fn mention_lines<'a>(
     lines: &[&'a str],
     signals: &[LineSignal],
     selection: &Selection,
+    max: usize,
 ) -> Vec<&'a str> {
-    let mut wanted: Vec<usize> = signals
+    let mut hidden: Vec<&LineSignal> = signals
         .iter()
         .filter(|s| !crate::manifest::is_shown(selection, s.line))
-        .filter_map(|s| usize::try_from(s.line - 1).ok())
-        .flat_map(|i| i..=i + MENTION_CONTEXT_LINES)
-        .filter(|&i| i < lines.len())
         .collect();
-    wanted.sort_unstable();
-    wanted.dedup();
+    hidden.sort_by_key(|s| (std::cmp::Reverse(s.signal.severity), s.line));
+    let mut wanted = std::collections::BTreeSet::new();
+    for signal in hidden {
+        let Ok(first) = usize::try_from(signal.line - 1) else {
+            continue;
+        };
+        for i in (first..=first + MENTION_CONTEXT_LINES).filter(|&i| i < lines.len()) {
+            if wanted.len() == max {
+                break;
+            }
+            wanted.insert(i);
+        }
+        if wanted.len() == max {
+            break;
+        }
+    }
     wanted.into_iter().map(|i| lines[i]).collect()
 }
 
@@ -109,7 +126,12 @@ pub fn trim(
         graph_links: {
             let mut links = input.graph_links.clone();
             if let Some(find) = input.link_finder {
-                links.extend(find(&mention_lines(input.lines, input.signals, &selection)));
+                links.extend(find(&mention_lines(
+                    input.lines,
+                    input.signals,
+                    &selection,
+                    input.max_mention_lines,
+                )));
             }
             links
         },

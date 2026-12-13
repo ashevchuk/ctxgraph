@@ -222,7 +222,7 @@ pub enum Direction {
 }
 
 /// A reference to code found in tool output.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Mention {
     Location {
         path: PathBuf,

@@ -116,7 +116,8 @@ benchmarks, CI, lints.
 - D11. Trimming a 1 MB log has two budgets: 30 ms in process and 50 ms for a
   cold hook process from start to exit (section 8). The daemon (phase 4) is
   expected to bring the cold figure under 30 ms; it is not moved earlier for
-  this.
+  this. (Measured in phase 4: through the daemon a 1 MB trim is about 3 ms
+  faster, not under 30 ms; both modes meet the 50 ms budget.)
 - D12. The daemon comes right after the graph half (phase 4), ahead of the
   WASM plugins: an edit hook in a fresh process pays the tags query compile
   (9 to 85 ms per language) and a full parse, so the single-file update
@@ -434,8 +435,10 @@ falls back to the hook doing the work itself (A2).
   as the first instance and rejecting remote clients. Only the same user
   can connect on Unix; on Windows the pipe's default access lets other
   local users open it for reading only, which cannot send a request.
-- **Protocol.** Each message is a 4-byte little-endian length and a JSON
-  body. A request carries the protocol version, the hook binary's identity,
+- **Protocol.** Frames of a 4-byte little-endian length and a body. An
+  envelope is a JSON frame; a hook request's payload follows as a raw
+  frame, so a large output is not escaped into JSON. A request carries the
+  protocol version, the hook binary's identity,
   the host, the event, the payload, the `--project` value, the working
   directory and the environment variables configuration reads
   (`CTXGRAPH_*`, `CLAUDE_PROJECT_DIR`, `CLAUDE_CONFIG_DIR`). The answer is
@@ -464,8 +467,23 @@ falls back to the hook doing the work itself (A2).
   retained parse trees (`daemon.retained_trees` files) let an edited file
   re-parse incrementally: the edit is the changed byte range between the
   retained and the new text, and the result is the same graph as a full
-  parse (tested). Session-start indexing runs in the daemon instead of a
-  spawned process, under the same index lock.
+  parse (tested; when the re-parsed tree has a syntax error the file is
+  parsed again in full, because error recovery depends on the reused
+  nodes). Session-start indexing runs in the daemon instead of a spawned
+  process, under the same index lock, and the daemon does not exit for
+  idleness while it runs.
+- **Hook process.** A hook that answers itself does the work on its main
+  thread; a watchdog thread ends the process at `hook.deadline_ms` (time
+  spent asking the daemon counted) with one log line and nothing printed.
+  Work on a fresh thread paid for a new allocator arena on every hook.
+- **Detached children.** The daemon and the session-start indexer are
+  started without standard streams, in their own process group, and on
+  Windows after making the hook's own standard handles non-inheritable: a
+  Windows child inherits every inheritable handle, and one holding the
+  hook's stdout keeps the host waiting until it exits.
+- **Measured** (`docs/benchmarks.md`): an edit through the daemon meets
+  the 20 ms budget; pass-through and trim gain little, since the hook still
+  starts and the trim itself is unchanged.
 
 ## 6. The manifest (core requirement)
 

@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
+use crate::retained::RetainedTrees;
 use ctxgraph_core::graph::{
     Confidence, Edge, EdgeKind, FileGraph, Node, NodeId, NodeKind, Reference, Span,
 };
@@ -53,6 +54,7 @@ pub struct QueryExtractor {
     query_source: String,
     query: OnceLock<std::result::Result<Query, String>>,
     version: String,
+    retained: RetainedTrees,
 }
 
 impl std::fmt::Debug for QueryExtractor {
@@ -74,6 +76,7 @@ impl QueryExtractor {
             query_source: query_source.to_owned(),
             query: OnceLock::new(),
             version,
+            retained: RetainedTrees::default(),
         })
     }
 
@@ -140,16 +143,33 @@ impl Extractor for QueryExtractor {
         self.compile()
     }
 
+    fn retain_trees(&self, files: usize) {
+        self.retained.set_capacity(files);
+    }
+
     fn extract(&self, path: &Path, source: &[u8]) -> Result<FileGraph> {
         let mut parser = Parser::new();
         parser
             .set_language(&self.spec.language)
             .map_err(|err| Error::Other(err.to_string().into()))?;
-        let tree = parser.parse(source, None).ok_or_else(|| {
-            Error::Other(format!("{}: parser gave no tree", path.display()).into())
-        })?;
+        let no_tree = || Error::Other(format!("{}: parser gave no tree", path.display()).into());
+        let tree = match self.retained.take_edited(path, source) {
+            Some(previous) => {
+                let tree = parser.parse(source, Some(&previous)).ok_or_else(no_tree)?;
+                // Error recovery depends on the reused nodes, so a tree with
+                // errors can differ from a full parse of the same text.
+                if tree.root_node().has_error() {
+                    parser.reset();
+                    parser.parse(source, None).ok_or_else(no_tree)?
+                } else {
+                    tree
+                }
+            }
+            None => parser.parse(source, None).ok_or_else(no_tree)?,
+        };
         let (definitions, scopes, references) = self.capture(self.query()?, &tree, source);
         let lines = tree.root_node().end_position().row as u64 + 1;
+        self.retained.put(path, source, tree);
         Ok(
             Builder::new(path, self.spec.separator, definitions, &scopes).finish(
                 source.len(),

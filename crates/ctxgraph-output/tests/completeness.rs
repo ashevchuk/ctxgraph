@@ -60,6 +60,7 @@ proptest! {
                 }],
                 graph_links: Vec::new(),
                 link_finder: None,
+                max_mention_lines: 0,
             },
             &DefaultSelector::default(),
             &DefaultManifestRenderer::default(),

@@ -8,7 +8,7 @@ use ctxgraph_core::event::{HookEvent, HookKind};
 use ctxgraph_core::{Error, Result};
 use ctxgraph_graph::lock::LockFiles;
 
-use crate::failopen::{FileErrorLog, run_fail_open};
+use crate::failopen::{FileErrorLog, run_fail_open_or_exit};
 use crate::pipeline::{Engine, GraphUpdate, HookContext, SessionStartAction};
 use crate::registry::Registries;
 use crate::setup::Setup;
@@ -31,13 +31,10 @@ impl SessionStartAction for SpawnIndexer {
             return Ok(());
         }
         let exe = std::env::current_exe().map_err(|e| Error::Other(e.into()))?;
-        std::process::Command::new(exe)
+        crate::detach::detached_command(&exe)
             .arg("--project")
             .arg(&self.project_root)
             .arg("index")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
             .spawn()
             .map(|_| ())
             .map_err(|e| Error::Other(e.into()))
@@ -61,16 +58,32 @@ impl GraphUpdate for IndexOnEdit {
 
 /// The engine a hook runs, with the graph wired in.
 pub fn hook_engine(setup: &Setup, host: &str) -> Result<Engine> {
-    Ok(setup
-        .engine(host, Registries::with_builtins())?
-        .with_session_start(Box::new(SpawnIndexer {
+    hook_engine_with(
+        setup,
+        host,
+        Box::new(SpawnIndexer {
             project_root: setup.project_root.clone(),
             lock_files: setup.lock_files(),
-        }))
-        .with_graph_update(Box::new(IndexOnEdit {
+        }),
+        Box::new(IndexOnEdit {
             setup: setup.clone(),
-        }))
-        .with_graph_lookup(setup.graph_lookup(&Registries::with_builtins())?))
+        }),
+    )
+}
+
+/// [`hook_engine`] with the session-start action and graph update given,
+/// as the daemon supplies its own.
+pub fn hook_engine_with(
+    setup: &Setup,
+    host: &str,
+    session_start: Box<dyn SessionStartAction>,
+    graph_update: Box<dyn GraphUpdate>,
+) -> Result<Engine> {
+    Ok(setup
+        .engine(host, Registries::with_builtins())?
+        .with_session_start(session_start)
+        .with_graph_update(graph_update)
+        .with_graph_lookup(setup.graph_lookup(Registries::with_builtins())?))
 }
 
 /// The project a hook call is about: `--project`, then the directory the
@@ -85,27 +98,33 @@ pub fn announced_project(host: &str, env: &[(String, String)]) -> Option<PathBuf
         .flatten()
 }
 
-/// Answers a hook within `deadline` (`hook.deadline_ms` when `None`);
-/// errors, panics and a missed deadline are logged and answer `None`
-/// (pass through).
-pub fn answer(
-    setup: Setup,
+/// Answers a hook in this process within `hook.deadline_ms`, of which
+/// `spent` (asking the daemon) is already gone, passing the output to
+/// `emit`. Errors and panics are logged and emit nothing (pass through); a
+/// missed deadline ends the process with nothing emitted, after one log
+/// line.
+pub fn answer_in_process(
+    setup: &Setup,
     host: &str,
     kind: HookKind,
-    payload: Vec<u8>,
+    payload: &[u8],
     label: &str,
-    deadline: Option<Duration>,
-) -> Option<String> {
+    spent: Duration,
+    emit: impl FnOnce(&str),
+) {
     let sink = FileErrorLog::new(setup.error_log_path());
-    let deadline =
-        deadline.unwrap_or_else(|| Duration::from_millis(setup.resolved.config.hook.deadline_ms));
-    let host = host.to_owned();
+    let deadline = Duration::from_millis(setup.resolved.config.hook.deadline_ms);
     // The root as `Setup` resolved it (canonical), so stored outputs match
     // what `purge --this-project` and other commands compute.
     let context = HookContext {
         project_dir: Some(setup.project_root.clone()),
     };
-    run_fail_open(label, deadline, &sink, move || {
-        hook_engine(&setup, &host)?.handle(kind, &payload, &context)
-    })
+    run_fail_open_or_exit(
+        label,
+        deadline,
+        spent,
+        &sink,
+        || hook_engine(setup, host)?.handle(kind, payload, &context),
+        emit,
+    );
 }

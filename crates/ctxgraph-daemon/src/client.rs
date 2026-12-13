@@ -2,11 +2,14 @@
 
 use std::io;
 use std::path::Path;
+#[cfg(windows)]
 use std::sync::mpsc;
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use crate::endpoint::Endpoint;
-use crate::protocol::{Envelope, Response, read_message, write_message};
+use crate::protocol::{Envelope, Response, read_message, write_envelope};
 
 #[derive(Debug)]
 pub enum CallError {
@@ -35,17 +38,9 @@ type Stream = std::os::unix::net::UnixStream;
 type Stream = std::fs::File;
 
 #[cfg(unix)]
-fn connect(address: &Path, timeout: Duration) -> Result<Stream, CallError> {
+fn connect(address: &Path) -> Result<Stream, CallError> {
     match Stream::connect(address) {
-        Ok(stream) => {
-            stream
-                .set_read_timeout(Some(timeout))
-                .map_err(CallError::Failed)?;
-            stream
-                .set_write_timeout(Some(timeout))
-                .map_err(CallError::Failed)?;
-            Ok(stream)
-        }
+        Ok(stream) => Ok(stream),
         // A socket file without a listener is left by a daemon that died.
         Err(err)
             if matches!(
@@ -64,7 +59,7 @@ fn connect(address: &Path, timeout: Duration) -> Result<Stream, CallError> {
 const ERROR_PIPE_BUSY: i32 = 231;
 
 #[cfg(windows)]
-fn connect(address: &Path, _: Duration) -> Result<Stream, CallError> {
+fn connect(address: &Path) -> Result<Stream, CallError> {
     match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -77,37 +72,94 @@ fn connect(address: &Path, _: Duration) -> Result<Stream, CallError> {
     }
 }
 
+fn classify(err: io::Error) -> CallError {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ) {
+        CallError::TimedOut
+    } else {
+        CallError::Failed(err)
+    }
+}
+
+/// A socket whose every read and write must finish by one deadline, so the
+/// whole exchange is bounded, not each call.
+#[cfg(unix)]
+struct Bounded {
+    stream: Stream,
+    deadline: Instant,
+}
+
+#[cfg(unix)]
+impl Bounded {
+    fn arm(&self, set: impl Fn(&Stream, Option<Duration>) -> io::Result<()>) -> io::Result<()> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        set(&self.stream, Some(left))
+    }
+}
+
+#[cfg(unix)]
+impl io::Read for Bounded {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.arm(Stream::set_read_timeout)?;
+        self.stream.read(buf)
+    }
+}
+
+#[cfg(unix)]
+impl io::Write for Bounded {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.arm(Stream::set_write_timeout)?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 /// Sends `envelope` and waits at most `timeout` for the answer.
+#[cfg(unix)]
 pub fn call(
     endpoint: &Endpoint,
     envelope: &Envelope,
     timeout: Duration,
 ) -> Result<Response, CallError> {
-    let mut stream = connect(&endpoint.address, timeout)?;
+    let deadline = Instant::now() + timeout;
+    let mut stream = Bounded {
+        stream: connect(&endpoint.address)?,
+        deadline,
+    };
+    write_envelope(&mut stream, envelope).map_err(classify)?;
+    read_message::<Response>(&mut stream).map_err(classify)
+}
+
+/// Sends `envelope` and waits at most `timeout` for the answer. A pipe
+/// opened as a file has no timeouts, so a thread bounds the exchange; one
+/// still blocked when the hook exits ends with the process.
+#[cfg(windows)]
+pub fn call(
+    endpoint: &Endpoint,
+    envelope: &Envelope,
+    timeout: Duration,
+) -> Result<Response, CallError> {
+    let mut stream = connect(&endpoint.address)?;
     let envelope = envelope.clone();
     let (sender, receiver) = mpsc::channel();
-    // A thread bounds the exchange on every platform; a pipe opened as a
-    // file has no read timeout. A thread still blocked when the hook
-    // exits ends with the process.
     std::thread::Builder::new()
         .name("ctxgraph-daemon-call".to_owned())
         .spawn(move || {
-            let result = write_message(&mut stream, &envelope)
+            let result = write_envelope(&mut stream, &envelope)
                 .and_then(|()| read_message::<Response>(&mut stream));
             let _ = sender.send(result);
         })
         .map_err(CallError::Failed)?;
     match receiver.recv_timeout(timeout) {
-        Ok(Ok(response)) => Ok(response),
-        Ok(Err(err))
-            if matches!(
-                err.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ) =>
-        {
-            Err(CallError::TimedOut)
-        }
-        Ok(Err(err)) => Err(CallError::Failed(err)),
+        Ok(result) => result.map_err(classify),
         Err(_) => Err(CallError::TimedOut),
     }
 }
@@ -115,27 +167,10 @@ pub fn call(
 /// Starts `exe daemon run` for `project` (whose configuration supplies the
 /// `[daemon]` settings), detached so that it outlives the hook.
 pub fn spawn_daemon(exe: &Path, project: &Path) -> io::Result<()> {
-    let mut command = std::process::Command::new(exe);
-    command
+    ctxgraph_engine::detach::detached_command(exe)
         .arg("--project")
         .arg(project)
         .args(["daemon", "run"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        // Its own process group: a signal to the host's group does not
-        // reach it.
-        command.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
-    command.spawn().map(|_| ())
+        .spawn()
+        .map(|_| ())
 }

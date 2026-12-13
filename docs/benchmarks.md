@@ -16,9 +16,12 @@ CTXGRAPH_BENCH_CORPUS=/path/to/repo cargo bench -p ctxgraph-cli --bench index_pr
 ```
 
 `hook_process` spawns the release binary 200 times per case with a fresh
-payload on stdin and exits non-zero when the pass-through or the cold 1 MB
-trim p95 exceeds its budget. Criterion cannot time a child process from
-spawn to exit, so this harness is plain Rust.
+payload on stdin, first with `daemon.enabled = false` (every hook answers in
+its own process) and then through a daemon started beforehand. It exits
+non-zero when a pass-through p95 exceeds 5 ms, a 1 MB trim p95 exceeds
+50 ms in either mode, or the one-line edit through the daemon exceeds
+20 ms. Criterion cannot time a child process from spawn to exit, so this
+harness is plain Rust.
 
 `index_process` runs `ctxgraph index` five times on an empty database and
 five times with nothing changed, and exits non-zero when the median full
@@ -28,6 +31,49 @@ file's definitions. `CTXGRAPH_BENCH_CORPUS` indexes a given directory
 instead.
 
 ## Results
+
+### Hooks, 2026-12-13 (phase 4)
+
+Same machine, load average about 2. Process start to exit, 200 runs each.
+
+| Operation | Own process | Through the daemon | Budget (p95) | Status |
+|---|---|---|---|---|
+| Process baseline: `ctxgraph --version` | p50 2.75 ms, p95 4.26 ms | | (reference) | |
+| Pass-through, small output | p50 3.38 ms, p95 5.62 ms | p50 3.60 ms, p95 5.83 ms | ≤ 5 ms | not met: the hook's own work is about 0.6 ms at p50; the p95 follows process start-up, whose own p95 is 4.3 ms here |
+| Trim 1 MB log | p50 43.7 ms, p95 47.7 ms | p50 40.8 ms, p95 46.5 ms | ≤ 50 ms (D11) | met |
+| Edit, 2,000-line file unchanged | p50 4.7 ms, p95 6.8 ms | p50 4.3 ms, p95 6.0 ms | (none) | |
+| Edit, 2,000-line file, one line changed | p50 42.7 ms, p95 45.6 ms | p50 15.4 ms, p95 17.0 ms | ≤ 20 ms through the daemon (D12) | met |
+| Full index, generated 100,419 lines | median 1.28 s | | ≤ 10 s | met |
+
+The daemon pays off where warm state replaces work: an edit re-parses
+from the retained tree with compiled queries and an open store (42.7 to
+15.4 ms). A pass-through gains nothing, since the hook still starts and
+loads its configuration, and a 1 MB trim gains about 3 ms: the payload
+still crosses the socket and the trim itself (classification, store,
+manifest) is the same work. D11 expected the daemon to bring the cold trim
+under 30 ms; measured, it does not.
+
+Found and fixed while measuring phase 4 (all from step 3.6, which had not
+been re-measured):
+
+- Every hook compiled the mention resolver's patterns when the engine was
+  built, about 3.5 ms; they are now compiled on the first trim that looks
+  for links.
+- Link search ran over every hidden signal line and the three after it
+  (about 18,000 lines for a 1 MB cargo log) and resolved each path against
+  the graph, which added 230 ms to a 1 MB trim. It now skips an empty
+  graph, resolves each distinct mention once, and searches at most
+  `graph.max_mention_lines` (1,000) lines, the most severe signals first.
+- Hook work ran on a fresh thread so a deadline could abandon it; the
+  first allocations of a new thread (a new allocator arena, cold memory)
+  made building and dropping the engine 0.36 and 0.17 ms instead of 0.03
+  and 0.02 ms. The hook process now works on its main thread and a
+  watchdog thread ends the process at the deadline.
+- Daemon requests carried the payload as an escaped JSON string and the
+  client exchanged messages on a fresh thread; the payload is now a raw
+  frame and, on Unix, the client uses socket timeouts toward one deadline.
+
+### Earlier results, 2026-12-12
 
 | Operation | Measured | Budget | Status |
 |---|---|---|---|

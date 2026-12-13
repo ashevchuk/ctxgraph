@@ -1,6 +1,7 @@
 //! Locating files and loading configuration for one project.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use ctxgraph_core::config::{ConfigLayer, ConfigSource, ResolvedConfig, resolve};
 use std::time::Duration;
@@ -124,15 +125,37 @@ const MAX_GRAPH_LINKS: usize = 20;
 /// [`GraphLookup`] on the project's graph store, opened per lookup.
 struct ProjectGraph {
     setup: Setup,
-    resolver: Box<dyn MentionResolver>,
+    registries: Registries,
+    resolver: OnceLock<std::result::Result<Box<dyn MentionResolver>, String>>,
+}
+
+impl ProjectGraph {
+    fn resolver(&self) -> Result<&dyn MentionResolver> {
+        let config = &self.setup.resolved.config;
+        self.resolver
+            .get_or_init(|| {
+                self.registries
+                    .resolvers
+                    .build(&config.graph.mention_resolver, config)
+                    .map_err(|err| err.to_string())
+            })
+            .as_deref()
+            .map_err(|message| Error::Config {
+                origin: "graph.mention_resolver".to_owned(),
+                message: message.clone(),
+            })
+    }
 }
 
 impl std::fmt::Debug for ProjectGraph {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProjectGraph")
             .field("root", &self.setup.project_root)
-            .field("resolver", &self.resolver.name())
-            .finish()
+            .field(
+                "resolver",
+                &self.setup.resolved.config.graph.mention_resolver,
+            )
+            .finish_non_exhaustive()
     }
 }
 
@@ -148,14 +171,21 @@ impl GraphLookup for ProjectGraph {
 
     fn links(&self, lines: &[&str]) -> Result<Vec<GraphLink>> {
         let store = self.setup.open_graph_store()?;
+        // Nothing to link to before the first index.
+        if store.stats()?.files == 0 {
+            return Ok(Vec::new());
+        }
+        let resolver = self.resolver()?;
+        let mut mentions = std::collections::HashSet::new();
         let mut seen = std::collections::HashSet::new();
         let mut found = Vec::new();
         for line in lines {
-            for mention in self.resolver.find_mentions(line) {
-                let Some(id) = self
-                    .resolver
-                    .resolve(&mention, &store, &self.setup.project_root)?
-                else {
+            for mention in resolver.find_mentions(line) {
+                // Logs repeat the same locations; each is resolved once.
+                if !mentions.insert(mention.clone()) {
+                    continue;
+                }
+                let Some(id) = resolver.resolve(&mention, &store, &self.setup.project_root)? else {
                     continue;
                 };
                 if !seen.insert(id.clone()) {
@@ -347,27 +377,56 @@ impl Setup {
                 None => return Ok(EditOutcome::Applied(FileOutcome::NotIndexed)),
             }
         };
-        let store = self.open_graph_store()?;
+        self.file_changed_with(extractors, &self.open_graph_store()?, path)
+    }
+
+    /// [`Self::file_changed`] with extractors and a store the caller keeps
+    /// between edits, as the daemon does.
+    pub fn file_changed_with(
+        &self,
+        extractors: Vec<Box<dyn Extractor>>,
+        store: &SqliteGraphStore,
+        path: &Path,
+    ) -> Result<EditOutcome> {
         let indexer = Indexer::new(
             &self.project_root,
-            &store,
+            store,
             extractors,
             IndexOptions {
                 max_file_bytes: self.resolved.config.graph.max_file_bytes,
             },
         );
-        update_or_queue(&indexer, &files, path)
+        update_or_queue(&indexer, &self.lock_files(), path)
+    }
+
+    /// The configuration files' modification times and sizes; a change in
+    /// them means the configuration must be loaded again.
+    pub fn config_stamp(&self) -> Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)> {
+        config_stamp(
+            &self
+                .files
+                .iter()
+                .map(|f| f.path.clone())
+                .collect::<Vec<_>>(),
+        )
     }
 
     /// Graph lookups for outlines and manifest links, with the resolver
     /// named by `graph.mention_resolver`.
-    pub fn graph_lookup(&self, registries: &Registries) -> Result<Box<dyn GraphLookup>> {
-        let config = &self.resolved.config;
+    ///
+    /// The resolver is built on the first manifest that needs links: its
+    /// patterns take milliseconds to compile, which a hook that passes the
+    /// output through should not pay. An unknown resolver name is still an
+    /// error here.
+    pub fn graph_lookup(&self, registries: Registries) -> Result<Box<dyn GraphLookup>> {
+        let name = &self.resolved.config.graph.mention_resolver;
+        if !registries.resolvers.contains(name) {
+            registries.resolvers.build(name, &self.resolved.config)?;
+        }
         Ok(Box::new(ProjectGraph {
             setup: self.clone(),
-            resolver: registries
-                .resolvers
-                .build(&config.graph.mention_resolver, config)?,
+            registries,
+            resolver: OnceLock::new(),
         }))
     }
 
@@ -404,6 +463,19 @@ impl Setup {
             Box::new(move || Ok(Box::new(setup.open_store()?) as Box<dyn OutputStore>)),
         )
     }
+}
+
+/// Modification time and size of each of `paths`, `None` for a missing one.
+pub fn config_stamp(paths: &[PathBuf]) -> Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)> {
+    paths
+        .iter()
+        .map(|path| {
+            let stamp = std::fs::metadata(path)
+                .ok()
+                .and_then(|m| Some((m.modified().ok()?, m.len())));
+            (path.clone(), stamp)
+        })
+        .collect()
 }
 
 #[cfg(test)]

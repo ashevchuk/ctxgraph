@@ -482,6 +482,7 @@ impl Engine {
                 retrieval,
                 graph_links: Vec::new(),
                 link_finder: Some(&find_links),
+                max_mention_lines: self.config.graph.max_mention_lines,
             },
             self.selector.as_ref(),
             self.renderer.as_ref(),

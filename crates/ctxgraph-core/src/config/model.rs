@@ -19,6 +19,9 @@ const DEFAULT_PARALLEL_MIN_LINES: usize = 4096;
 const DEFAULT_MAX_INDEXED_FILE_BYTES: u64 = 1024 * 1024;
 const DEFAULT_STALE_LOCK_SECS: u64 = 120;
 const DEFAULT_OUTLINE_MAX_ENTRIES: usize = 300;
+/// Searching 1,000 lines costs about a millisecond; a 1 MB cargo log has
+/// about 18,000 hidden signal and context lines.
+const DEFAULT_MAX_MENTION_LINES: usize = 1_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -345,6 +348,9 @@ pub struct GraphConfig {
     pub mention_resolver: String,
     /// Most definitions listed in a file outline.
     pub outline_max_entries: usize,
+    /// Most output lines searched for mentions of code when trimming, from
+    /// the most severe signals first.
+    pub max_mention_lines: usize,
     /// Where a reference looks for definitions of its name, nearest first;
     /// the first scope holding any decides (design D13).
     pub reference_scopes: Vec<ReferenceScope>,
@@ -384,6 +390,7 @@ impl Default for GraphConfig {
                 .to_vec(),
             mention_resolver: "default".to_owned(),
             outline_max_entries: DEFAULT_OUTLINE_MAX_ENTRIES,
+            max_mention_lines: DEFAULT_MAX_MENTION_LINES,
             reference_scopes: ReferenceRules::default().scopes,
             max_reference_candidates: ReferenceRules::default().max_candidates,
             language_families: vec![

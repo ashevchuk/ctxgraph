@@ -48,11 +48,6 @@ pub fn delegate(
     if !config.enabled {
         return local(None);
     }
-    // Hook payloads are JSON; anything else is left to the local path,
-    // which reports it.
-    let Ok(payload) = std::str::from_utf8(payload) else {
-        return local(None);
-    };
     let identity = match BinaryIdentity::current() {
         Ok(identity) => identity,
         Err(err) => return local(format!("cannot identify this executable: {err}")),
@@ -64,7 +59,7 @@ pub fn delegate(
         request: Request::Hook(HookRequest {
             host: host.to_owned(),
             event: kind.name().to_owned(),
-            payload: payload.to_owned(),
+            payload: payload.to_vec(),
             project: caller.project,
             cwd: caller.cwd,
             env: forwarded_env(&caller.env),

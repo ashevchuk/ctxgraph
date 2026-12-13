@@ -316,30 +316,35 @@ fn hook(project: Option<PathBuf>, host: &str, event: HookEvent) {
         cwd: std::env::current_dir().unwrap_or_default(),
         env: env_vars(),
     };
-    let output = match catch_unwind(AssertUnwindSafe(|| {
+    let emit = |output: &str| {
+        let mut stdout = std::io::stdout().lock();
+        // A host that stopped reading gets the original output anyway.
+        let _ = stdout.write_all(output.as_bytes());
+        let _ = stdout.flush();
+    };
+    let answer = |spent| {
+        ctxgraph_engine::hook::answer_in_process(&setup, host, kind, &payload, &label, spent, emit);
+    };
+    match catch_unwind(AssertUnwindSafe(|| {
         delegate(&setup, host, kind, &payload, caller)
     })) {
-        Ok(Delegation::Answered(output)) => output,
+        Ok(Delegation::Answered(output)) => {
+            if let Some(output) = output {
+                emit(&output);
+            }
+        }
         Ok(Delegation::Local { problem }) => {
             if let Some(problem) = problem {
                 FileErrorLog::new(setup.error_log_path())
                     .record(&format!("{label}: {problem}; answered without the daemon"));
             }
-            // What is left of the hook's deadline after asking the daemon.
-            let deadline = Duration::from_millis(setup.resolved.config.hook.deadline_ms)
-                .saturating_sub(started.elapsed());
-            ctxgraph_engine::hook::answer(setup, host, kind, payload, &label, Some(deadline))
+            // Asking the daemon used part of the hook's deadline.
+            answer(started.elapsed());
         }
         Err(_) => {
             default_log.record(&format!("{label}: panic while asking the daemon"));
-            ctxgraph_engine::hook::answer(setup, host, kind, payload, &label, None)
+            answer(started.elapsed());
         }
-    };
-    if let Some(output) = output {
-        let mut stdout = std::io::stdout().lock();
-        // A host that stopped reading gets the original output anyway.
-        let _ = stdout.write_all(output.as_bytes());
-        let _ = stdout.flush();
     }
 }
 
