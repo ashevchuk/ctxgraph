@@ -31,5 +31,9 @@ tempfile.workspace = true
 name = "hook_process"
 harness = false
 
+[[bench]]
+name = "index_process"
+harness = false
+
 [lints]
 workspace = true

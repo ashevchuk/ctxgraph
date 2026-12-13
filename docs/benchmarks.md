@@ -11,12 +11,21 @@ cargo bench -p ctxgraph-cli --bench hook_process   # process-level, fails over b
 cargo bench -p ctxgraph-engine --bench trim         # criterion
 cargo bench -p ctxgraph-store --bench search        # criterion
 cargo bench -p ctxgraph-graph --bench update        # criterion
+cargo bench -p ctxgraph-cli --bench index_process   # process-level, fails over budget
+CTXGRAPH_BENCH_CORPUS=/path/to/repo cargo bench -p ctxgraph-cli --bench index_process
 ```
 
 `hook_process` spawns the release binary 200 times per case with a fresh
 payload on stdin and exits non-zero when the pass-through or the cold 1 MB
 trim p95 exceeds its budget. Criterion cannot time a child process from
 spawn to exit, so this harness is plain Rust.
+
+`index_process` runs `ctxgraph index` five times on an empty database and
+five times with nothing changed, and exits non-zero when the median full
+index exceeds 10 s. Its corpus is generated: 198 files of about 500 lines
+in Rust, Python, TypeScript, JavaScript, C and C++, each calling the next
+file's definitions. `CTXGRAPH_BENCH_CORPUS` indexes a given directory
+instead.
 
 ## Results
 
@@ -32,6 +41,9 @@ spawn to exit, so this harness is plain Rust.
 | Graph update of one edited 2,000-line Rust file, in process (`update`) | 25.4 ms | ≤ 20 ms | not met; to be met through the daemon (phase 4, D12) |
 | Edit hook, 2,000-line file changed, cold process | p50 45.2 ms, p95 48.5 ms | (none yet) | |
 | Edit hook, file unchanged, cold process | p50 5.3 ms, p95 7.6 ms | (none yet) | |
+| Full index, generated corpus: 100,419 lines, 198 files, six languages, cold process (`index_process`) | median 1.27 s, max 1.29 s | ≤ 10 s | met |
+| Full index, real code: 132,558 lines, 285 files (below), cold process | median 1.35 s, max 1.36 s | ≤ 10 s | met |
+| Re-index with nothing changed, the same two corpora | median 12 ms and 19 ms | (none) | |
 
 The search corpus is 200 stored outputs of about 47 KB each (9.5 MB, 6,400
 chunks) built from `fixtures/logs/`.
@@ -45,6 +57,12 @@ A cold 1 MB trim adds to the in-process figure the process start, reading
 (built in parallel, about 1 ms). Both budgets are set by design decision
 D11; the phase 4 daemon (D12), which keeps classifiers compiled and the database
 open, is expected to bring the cold figure under 30 ms.
+
+Results of 2026-12-13 for the full index. The real-code corpus was the
+`src` directory of the `regex-automata` 0.4.19 crate (72 Rust files),
+Python 3.14's `asyncio` and `email` packages (64 files), npm's `lib`
+directory (135 JavaScript files) and 14 C headers (`sqlite3.h`, `zlib.h`,
+curl's); it produced 6,439 nodes, 6,154 edges and 16,469 references.
 
 ### Graph update of one file
 
