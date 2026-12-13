@@ -8,6 +8,17 @@ change the design. A change of design goes into the design document first.
 Each step lists what it produces and the check that marks it done. A step is
 done only when its check has been run and passed.
 
+## Status (2026-12-13)
+
+Phases 1 to 6 are done, each with its checks run and CI green on Linux,
+macOS and Windows. Phase 7 is open.
+
+Known gap: the `SessionStart` hook that starts background indexing (phase
+3, step 3) works when called, but `ctxgraph setup` and the packaged Claude
+Code plugin do not install it, so a project is indexed only by `ctxgraph
+index` until then. To be fixed first: install and remove the hook in both,
+with tests that check the installed settings.
+
 ## Phase 1: feasibility spike (throwaway)
 
 Code lives in `spike/` and is deleted at the end of the phase; only the

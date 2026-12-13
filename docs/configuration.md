@@ -148,14 +148,16 @@ Options for one implementation, passed to it unchanged.
 
 ### `[graph]`
 
-`ctxgraph index` builds the code graph; agent sessions start it in the
-background.
+`ctxgraph index` builds the code graph. A `SessionStart` hook
+(`ctxgraph hook claude-code session-start`) starts it in the background,
+but `ctxgraph setup` and the packaged plugin do not install that hook yet;
+add it to Claude Code's settings by hand to use it.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `graph.languages` | `c`, `cpp`, `python`, `typescript`, `tsx`, `javascript`, `rust` | Extractors by name; files of other languages are not indexed. |
 | `graph.max_file_bytes` | `1048576` | Larger files (generated or minified code) are not indexed. |
-| `graph.index_on_session_start` | `true` | Start a background index when an agent session starts. |
+| `graph.index_on_session_start` | `true` | Start a background index when an agent session starts; needs the `SessionStart` hook (see above). |
 | `graph.stale_lock_secs` | `120` | An index lock not updated for this long belongs to a crashed indexer and is taken over. |
 | `graph.language_families` | `[["c", "cpp"], ["javascript", "typescript", "tsx"]]` | Languages whose code calls each other. A reference (a call, import or type use found by name) resolves only to definitions in its own family; a language in no family is its own. |
 | `graph.reference_scopes` | `["file", "directory", "project"]` | Where a reference (a call, import or type use found by name) looks for definitions of its name, nearest first: the referring file, its directory, the whole project, always within the language family. The first scope holding any definition decides; scopes left out are not tried, so `["file"]` links only within files. Only definitions the reference can name count: a call names a function, method or type, inheritance a type. Resolution has names, not types, so a method call on a library value (`items.append(x)`) can still link to the project's only `append`. |
@@ -255,7 +257,7 @@ Limits on every call into a WASM plugin. A call over either limit fails.
 | `ctxgraph plugin install <dir>` | Checks a plugin directory (its `plugin.toml` and component or program load and fit their interface), copies it to the data directory's `plugins/<name>/` (replacing an earlier copy; a WASM plugin's manifest and component, a process plugin's whole directory) and prints the `[[plugins]]` entry to add. Copies nothing when the plugin does not load. |
 | `ctxgraph plugin check [name]` | Loads the enabled plugins, or the named one, and reports the load time, the median time of a typical call (an enricher's run over the project), and for a WASM plugin the capabilities it asks for but is not granted or is granted without asking; a process plugin is reported as not sandboxed. Exits 1 when a plugin fails to load. |
 | `ctxgraph stats` | Database path; how many outputs, chunks and bytes it holds; graph files, nodes, edges and references; indexing progress while an indexer runs. |
-| `ctxgraph index` | Indexes the project's source files into the code graph. Files whose content and extractor are unchanged are skipped; files that disappeared leave the graph. Reports and does nothing while another indexer runs. Agent sessions start it in the background (`graph.index_on_session_start`). Afterwards the enrichers in `graph.enrichers` run, and each one's outcome is printed. |
+| `ctxgraph index` | Indexes the project's source files into the code graph. Files whose content and extractor are unchanged are skipped; files that disappeared leave the graph. Reports and does nothing while another indexer runs. A `SessionStart` hook starts it in the background (`graph.index_on_session_start`), where that hook is installed (see `[graph]`). Afterwards the enrichers in `graph.enrichers` run, and each one's outcome is printed. |
 | `ctxgraph purge --source ID \| --session ID \| --this-project \| --all` | Deletes stored outputs. |
 | `ctxgraph config show` | Effective configuration with the source of each value. |
 | `ctxgraph doctor` | Checks configuration, database and pipeline; exits 1 on a failure. |

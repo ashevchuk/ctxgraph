@@ -1,83 +1,171 @@
 # ctxgraph
 
-A tool for coding agents. It trims large tool output into a local index and
-always shows a manifest of what was hidden, and it keeps a tree-sitter graph
-of the project. Claude Code is the first supported host.
+ctxgraph keeps a coding agent's context small without hiding anything from
+it. When a tool prints a large output, the agent sees the lines that matter
+(errors, failures, warnings, the head and tail) and a manifest of
+everything that was left out, with the exact command to fetch it; the full
+output stays in a local, searchable store. Alongside, ctxgraph keeps a
+graph of the project's code (definitions, calls, imports, inheritance),
+built with tree-sitter and kept current as the agent edits, so the agent
+can ask where something is defined, what calls it and how two things
+connect instead of reading whole files.
 
-## Status
+Claude Code is the first supported host. Everything runs locally; ctxgraph
+itself makes no network connections (a plugin can, only if granted).
 
-Early development. Working:
+## What it does
 
-- the Claude Code hook: large output is trimmed, stored and replaced with
-  the most useful lines plus a manifest of what was hidden, with error
-  lines linked to the functions they point at; a whole-file read of
-  indexed code is answered with the file's outline;
-- the code graph: `ctxgraph index` (also started in the background when a
-  session starts, and kept current after edits) and `ctxgraph graph
-  node|neighbors|path|outline|overview`;
-- the MCP server `ctxgraph mcp`, with the same retrieval and graph queries
-  as tools;
-- a per-user daemon (`ctxgraph daemon run|status|stop`) that hooks start
-  on demand and hand their work to, falling back to doing it themselves;
-- `search`, `show`, `stats`, `purge`, `config show`, `doctor`, and `setup`
-  (and `setup --remove`) for Claude Code settings; a Claude Code plugin in
-  `packaging/claude-code/`;
-- plugins (`ctxgraph plugin list|install|check`) that add classifiers,
-  selectors, policies, languages and graph enrichers: WASM components,
-  sandboxed and granted only what their configuration allows, and
-  programs in any language speaking JSON-RPC to the daemon; see
-  [docs/plugins.md](docs/plugins.md);
-- a graphify adapter (`plugins/graphify/`) that adds graphify's inferred
-  edges, concepts and documents to the code graph.
+- **Trims large output, always with a manifest.** Output over 8 KiB is
+  stored in full and replaced by a selection within a byte budget plus a
+  manifest: how much was shown, every kind of hidden signal with its line
+  range and first example, the summary line, and how to retrieve the rest.
+  Error lines are linked to the functions they point at. Nothing is ever
+  trimmed without a manifest, and any failure lets the output through
+  unchanged.
+- **Answers whole-file reads with an outline.** Reading a large indexed
+  source file returns its definitions with line ranges, so the agent reads
+  only the part it needs.
+- **Keeps a code graph** of C, C++, Python, JavaScript, TypeScript and Rust
+  (and any language a plugin adds): built by `ctxgraph index`,
+  re-extracted after each edit, queried with `ctxgraph graph
+  node|neighbors|path|outline|overview`.
+- **Serves both through MCP** (`ctxgraph mcp`), so the agent retrieves
+  hidden lines and queries the graph as tools.
+- **Stays fast.** A per-user daemon keeps compiled patterns, open databases
+  and parse trees warm; hooks hand it their work and fall back to doing it
+  themselves when it is absent or slow. Measured budgets are in
+  [docs/benchmarks.md](docs/benchmarks.md).
+- **Is extensible.** Classifiers, selectors, policies, languages and graph
+  enrichers can be added as sandboxed WebAssembly components or as
+  programs in any language speaking JSON-RPC; most behavior is also
+  configurable without code (declarative classifiers, policy rules).
+- **Imports graphify.** An adapter brings
+  graphify's inferred edges, concepts and documents into the graph, with
+  their confidence scores.
 
-## Usage
+## Install
 
-Build and install the binary, then add the hook to Claude Code:
+ctxgraph builds from source with Rust 1.100 or newer:
 
 ```sh
 cargo install --path crates/ctxgraph-cli
+```
+
+Then add it to Claude Code, either through its settings:
+
+```sh
 ctxgraph setup            # user settings; --scope project|local for others
 ctxgraph doctor           # checks configuration, database and pipeline
+ctxgraph index            # in each project: builds its code graph
 ```
 
-`ctxgraph setup` prints the `claude mcp add` command that adds the MCP
-server. Or load the plugin instead, which brings the hook and the MCP
-server: `claude --plugin-dir packaging/claude-code` (with `ctxgraph` on
-`PATH`). `ctxgraph setup --remove` takes the hook out and restores the
-settings file.
+`ctxgraph setup` installs the hooks and prints the `claude mcp add` command
+for the MCP server; `ctxgraph setup --remove` takes the hooks out and
+restores the settings file. Or load the bundled Claude Code plugin, which
+brings the hooks and the MCP server at once (with `ctxgraph` on `PATH`):
 
-When a tool prints more than 8 KiB, the model sees the most useful lines
-(every kind of error, warning and failure, the head and tail) followed by a
-manifest of what was hidden:
+```sh
+claude --plugin-dir packaging/claude-code
+```
+
+## What the agent sees
+
+A `cargo test` run that printed 12 KiB comes back as the selected lines
+followed by:
 
 ```
-[ctxgraph] Output trimmed: showing 126 of 420 lines (6144 of 15189 bytes). Full output stored as source 1.
+[ctxgraph] Output trimmed: showing 135 of 336 lines (6144 of 12152 bytes). Full output stored as source 1.
 Hidden signals:
-  error: 6 (lines 168-378), first: error: test failed, to rerun pass `--bin demo`
-  failure: 11 (lines 184-394), first: test parser::tests::rejects_garbage ... FAILED
+  error: 1 (lines 294-294), first: error: test failed, to rerun pass `--bin demo`
+  warning: 8 (lines 52-296), first: warning: `demo` (bin "demo" test) generated 1 warning (run `cargo fix --bin "demo" -p demo --tests` to apply 1 suggestion)
+  failure: 3 (lines 268-310), first: test parser::tests::rejects_garbage ... FAILED
+  test-summary: 2 (lines 250-292), first: test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 Summary: test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 Retrieve hidden lines:
   Lines: ctxgraph show 1 --lines A-B
   Search: ctxgraph search "<text>" --source 1
 ```
 
-The full output stays searchable:
+The full output stays available, from the shell or the MCP tools:
 
 ```sh
 ctxgraph search "rejects_garbage" --source 1
-ctxgraph show 1 --lines 180-200
+ctxgraph show 1 --lines 260-300
 ctxgraph purge --this-project
 ```
 
-Stored outputs are kept in plain text until purged; read
-[docs/security.md](docs/security.md) before use.
+## The code graph
+
+```sh
+ctxgraph index                         # build or bring up to date
+ctxgraph graph node parse              # where `parse` is defined
+ctxgraph graph neighbors Lexer::next   # what it calls and what calls it
+ctxgraph graph path main parse         # how one reaches the other
+ctxgraph graph outline src/lib.rs      # definitions of a file with line ranges
+ctxgraph graph overview                # languages, sizes, most referenced
+```
+
+Run `ctxgraph index` once in a project; after that, files the agent edits
+are re-extracted as it goes. (ctxgraph can also index in the background
+when a session starts, through a `SessionStart` hook, but neither
+`ctxgraph setup` nor the packaged plugin installs that hook yet.)
+
+Calls and imports across files are resolved by name to the nearest
+definitions; a name with too many candidates is reported as ambiguous
+rather than guessed. Each edge says how it was established, for example
+`calls (inferred 0.80 by graphify)`.
+
+## Plugins
+
+```sh
+ctxgraph plugin install path/to/plugin   # checks it loads, copies it, prints the entry to add
+ctxgraph plugin list
+ctxgraph plugin check                     # load time, cost of a typical call, capabilities
+```
+
+A WASM plugin reaches no file, environment variable or network unless its
+configuration grants it; a process plugin runs with your permissions.
+[docs/plugins.md](docs/plugins.md) explains writing one (with the Rust SDK
+or in any language), the interfaces, the process protocol and the graphify
+adapter. Examples are in `plugins/examples/`, the adapter in
+`plugins/graphify/`.
+
+## Stored data
+
+Stored outputs are kept in plain text, without redaction or expiry, until
+purged. Read [docs/security.md](docs/security.md) before use: it lists what
+is stored where, who can read it and how to remove it.
+
+## Status
+
+Phases 1 to 6 of the [implementation plan](docs/plans/2026-12-12-ctxgraph-plan.md)
+are done: output trimming, the code graph, MCP, the daemon, WASM plugins,
+process plugins and graph enrichers. CI builds and tests on Linux, macOS
+and Windows. Planned next (phase 7, each to be designed first): community
+detection and a graph overview by community, a journal for resuming after
+context compaction, Codex and Gemini CLI as hosts, and Java, Perl and
+shell as languages.
+
+## Development
+
+```sh
+cargo test --workspace
+cargo bench -p ctxgraph-cli --bench hook_process   # fails over budget
+```
+
+The tests build the guest plugins in `plugins/` for WebAssembly, so they
+need the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`), and
+they run the process plugins with Python 3. Design decisions are recorded
+in the [design document](docs/plans/2026-12-12-ctxgraph-design.md); a
+change of behavior goes there first.
 
 ## Documents
 
 - [Design](docs/plans/2026-12-12-ctxgraph-design.md)
 - [Implementation plan](docs/plans/2026-12-12-ctxgraph-plan.md)
-- [Claude Code hook behavior](docs/claude-code-hooks.md)
 - [Configuration and commands](docs/configuration.md)
+- [Plugins](docs/plugins.md)
+- [Claude Code hook behavior](docs/claude-code-hooks.md)
 - [Security and stored data](docs/security.md)
 - [Benchmarks](docs/benchmarks.md)
 
