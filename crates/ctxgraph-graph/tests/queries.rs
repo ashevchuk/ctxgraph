@@ -147,11 +147,11 @@ fn references_resolve_within_their_language_family() {
     );
     assert_eq!(
         callees("c/parser.c#parse"),
-        // C and C++ form one family.
+        // C and C++ form one family, but a name alone is no method of a
+        // class that does not enclose the call.
         [
             "c/parser.c#advance",
             "c/tok.h#tokenize",
-            "cpp/parser.cpp#text::Parser::advance",
             "cpp/tok.hpp#text::tokenize"
         ]
     );

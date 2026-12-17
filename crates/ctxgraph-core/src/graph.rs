@@ -70,7 +70,7 @@ impl EdgeKind {
     /// calling it. Plugin kinds are allowed.
     pub fn can_target(&self, target: &NodeKind) -> bool {
         match (self, target) {
-            (_, NodeKind::File) => false,
+            (kind, NodeKind::File) => *kind == Self::Imports,
             (Self::Calls, kind) => matches!(
                 kind,
                 NodeKind::Function | NodeKind::Method | NodeKind::Type | NodeKind::Custom(_)
@@ -265,6 +265,8 @@ pub enum Receiver {
     NameOrMember,
     /// The object whose method makes the call (`self.parse()`).
     Enclosing,
+    /// Nothing: the path of a file, given as the qualifier.
+    File,
     /// A value of unknown type, in a language where only methods are called
     /// this way (`tokens.len()` in Rust).
     Value,
@@ -286,6 +288,7 @@ impl Receiver {
             Self::Name => "name",
             Self::NameOrMember => "name_or_member",
             Self::Enclosing => "enclosing",
+            Self::File => "file",
             Self::Value => "value",
             Self::ValueOrModule => "value_or_module",
             Self::Macro => "macro",
@@ -298,6 +301,7 @@ impl Receiver {
             "name" => Self::Name,
             "name_or_member" => Self::NameOrMember,
             "enclosing" => Self::Enclosing,
+            "file" => Self::File,
             "value" => Self::Value,
             "value_or_module" => Self::ValueOrModule,
             "macro" => Self::Macro,
@@ -306,8 +310,15 @@ impl Receiver {
     }
 
     fn can_reach(self, target: &NodeKind) -> bool {
+        if (self == Self::File) != (*target == NodeKind::File) {
+            return false;
+        }
         match self {
-            Self::None | Self::NameOrMember | Self::Enclosing | Self::ValueOrModule => true,
+            Self::File
+            | Self::None
+            | Self::NameOrMember
+            | Self::Enclosing
+            | Self::ValueOrModule => true,
             Self::Name => *target != NodeKind::Method,
             Self::Value => matches!(target, NodeKind::Method | NodeKind::Custom(_)),
             Self::Macro => matches!(target, NodeKind::Custom(kind) if kind == MACRO_KIND),
@@ -655,7 +666,10 @@ pub struct ReferenceSite<'a> {
     pub scope: &'a str,
     pub kind: &'a EdgeKind,
     pub receiver: Receiver,
+    /// For a call on a value or module, the name of what it is made on.
     pub qualifier: Option<&'a Qualifier>,
+    /// What is known of each part of `scope`.
+    pub enclosing: &'a [&'a Qualifier],
 }
 
 /// What stands before a qualified name, and what the project knows of it.
@@ -683,7 +697,80 @@ impl Qualifier {
             None => candidates.clear(),
         }
     }
+
+    /// Keeps the members of the project's module, type or file of this name,
+    /// if any. Returns whether a definition of that name has them, which
+    /// rules out a library's.
+    fn narrow_members(&self, candidates: &mut Vec<&Candidate>) -> bool {
+        let is_member =
+            |c: &Candidate| c.lies_in(&self.name) || self.bases.iter().any(|base| c.lies_in(base));
+        if !self.definitions.is_empty() && candidates.iter().any(|c| is_member(c)) {
+            candidates.retain(|c| is_member(c));
+            return true;
+        }
+        let in_file = |c: &Candidate| {
+            c.local_to.is_none() && c.node.path.file_stem() == Some(self.name.as_ref())
+        };
+        if candidates.iter().any(|c| in_file(c)) {
+            candidates.retain(|c| in_file(c));
+        } else {
+            // A member of another named module is reached through its name.
+            candidates.retain(|c| c.in_module.is_none());
+        }
+        false
+    }
 }
+
+/// Keeps the files an import of `path`, made in `from`, can name. A last
+/// segment ending in [`ANY_EXTENSION`] leaves the extension open.
+fn narrow_to_imported(candidates: &mut Vec<&Candidate>, path: &str, from: &std::path::Path) {
+    use std::path::{Component, Path, PathBuf};
+
+    let without_extension = path.strip_suffix(ANY_EXTENSION);
+    let comparable = |file: &Path| match without_extension {
+        Some(_) => file.with_extension(""),
+        None => file.to_path_buf(),
+    };
+    let wanted = Path::new(without_extension.unwrap_or(path));
+    candidates.retain(|c| c.node.path != from);
+
+    let is_relative = matches!(
+        wanted.components().next(),
+        Some(Component::CurDir | Component::ParentDir)
+    );
+    if is_relative || without_extension.is_none() {
+        let mut exact = PathBuf::new();
+        for part in from
+            .parent()
+            .unwrap_or(Path::new(""))
+            .join(wanted)
+            .components()
+        {
+            match part {
+                Component::ParentDir => {
+                    exact.pop();
+                }
+                Component::CurDir => {}
+                part => exact.push(part),
+            }
+        }
+        let is_exact = |c: &&Candidate| comparable(&c.node.path) == exact;
+        // An include may also be relative to a directory given to the
+        // compiler.
+        if without_extension.is_some() || candidates.iter().any(is_exact) {
+            candidates.retain(is_exact);
+            return;
+        }
+    }
+    let tail: PathBuf = wanted
+        .components()
+        .filter(|part| matches!(part, Component::Normal(_)))
+        .collect();
+    candidates.retain(|c| comparable(&c.node.path).ends_with(&tail));
+}
+
+/// Ends the path of an import that leaves out the file's extension.
+pub const ANY_EXTENSION: &str = ".*";
 
 /// A definition a reference may mean.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -691,12 +778,24 @@ pub struct Candidate {
     pub node: Node,
     /// Qualified name of the function it is local to.
     pub local_to: Option<String>,
+    /// Qualified name of the module it is a member of: in a JavaScript
+    /// object, reached through the object's name.
+    pub in_module: Option<String>,
 }
 
 impl Candidate {
     /// A local function can be handed out, so only a reference that is known
     /// not to be made on a value rules it out.
     fn is_visible_from(&self, site: &ReferenceSite<'_>) -> bool {
+        // A Rust `use` makes a module's member a name of its own.
+        let reached_by_name_only = !self.node.qualified_name.contains("::");
+        if let Some(module) = &self.in_module
+            && reached_by_name_only
+            && site.receiver == Receiver::Name
+            && !(self.node.path == site.path && encloses(module, site.scope))
+        {
+            return false;
+        }
         let Some(function) = &self.local_to else {
             return true;
         };
@@ -722,11 +821,20 @@ impl Candidate {
     /// name, so it is known where the class is.
     fn known_in(&self) -> &str {
         let container = self.container();
-        if self.node.kind == NodeKind::Method && container.ends_with(&self.node.name) {
+        if self.is_constructor() {
             outer_of(container, &self.node.name)
         } else {
             container
         }
+    }
+
+    /// Whether it is a method of exactly the type `name`.
+    fn is_method_of(&self, name: &str) -> bool {
+        self.node.kind == NodeKind::Method && last_part(self.container()) == name
+    }
+
+    fn is_constructor(&self) -> bool {
+        self.is_method_of(&self.node.name)
     }
 
     fn lies_in(&self, qualifier: &str) -> bool {
@@ -791,6 +899,11 @@ fn outer_of<'a>(qualified: &'a str, name: &str) -> &'a str {
         .unwrap_or_default()
 }
 
+/// `Database` for `app::index::Database`.
+fn last_part(qualified: &str) -> &str {
+    qualified.rsplit([':', '.']).next().unwrap_or_default()
+}
+
 /// Whether `inner` is `outer` or lies inside it, both qualified names.
 fn encloses(outer: &str, inner: &str) -> bool {
     outer.is_empty()
@@ -817,8 +930,17 @@ pub fn resolve_reference<'a>(
         .filter(|c| site.kind.can_target(&c.node.kind) && site.receiver.can_reach(&c.node.kind))
         .filter(|c| c.is_visible_from(site))
         .collect();
+    let on_value = matches!(site.receiver, Receiver::Value | Receiver::ValueOrModule);
+    let mut is_known_member = false;
     if let Some(qualifier) = site.qualifier {
-        qualifier.narrow(&mut possible);
+        match site.receiver {
+            Receiver::File => narrow_to_imported(&mut possible, &qualifier.name, site.path),
+            _ if on_value => is_known_member = qualifier.narrow_members(&mut possible),
+            _ => qualifier.narrow(&mut possible),
+        }
+    }
+    if matches!(site.receiver, Receiver::NameOrMember | Receiver::Enclosing) {
+        narrow_to_own_members(&mut possible, site);
     }
     // A C++ constructor carries its class's name and often sits nearer.
     prefer(&mut possible, *site.kind == EdgeKind::References, |c| {
@@ -849,14 +971,14 @@ pub fn resolve_reference<'a>(
             let nearest = in_scope.iter().map(|c| c.nearness(site, *scope)).max();
             in_scope.retain(|c| Some(c.nearness(site, *scope)) == nearest);
         }
-        let library_method = matches!(site.receiver, Receiver::Value | Receiver::ValueOrModule)
-            && rules.library_methods.contains(&in_scope[0].node.name);
+        let library_method =
+            on_value && !is_known_member && rules.library_methods.contains(&in_scope[0].node.name);
         return if library_method {
             Resolution::Ambiguous {
                 candidates: in_scope.len(),
                 reason: Ambiguity::LibraryMethod,
             }
-        } else if in_scope.len() > rules.max_candidates {
+        } else if meanings(&in_scope) > rules.max_candidates {
             Resolution::Ambiguous {
                 candidates: in_scope.len(),
                 reason: Ambiguity::TooManyDefinitions,
@@ -868,8 +990,44 @@ pub fn resolve_reference<'a>(
     Resolution::Unresolved
 }
 
+/// How many different things the candidates are: overloads in one file, and
+/// a class with its constructors, are one.
+fn meanings(candidates: &[&Candidate]) -> usize {
+    let different: std::collections::BTreeSet<_> = candidates
+        .iter()
+        .map(|c| {
+            let name = if c.is_constructor() {
+                c.container()
+            } else {
+                &c.node.qualified_name
+            };
+            (&c.node.path, name)
+        })
+        .collect();
+    different.len()
+}
+
+/// Keeps the methods of the enclosing types, or failing that, those they
+/// inherit. Without either, a name alone means no method at all, while what
+/// the enclosing object has may come from a type nobody named.
+fn narrow_to_own_members(candidates: &mut Vec<&Candidate>, site: &ReferenceSite<'_>) {
+    let own = |c: &Candidate| site.enclosing.iter().any(|part| c.is_method_of(&part.name));
+    let inherited = |c: &Candidate| {
+        let mut bases = site.enclosing.iter().flat_map(|part| &part.bases);
+        bases.any(|base| c.is_method_of(base))
+    };
+    let is_method = |c: &Candidate| c.node.kind == NodeKind::Method && !c.is_constructor();
+    if candidates.iter().any(|c| own(c) && is_method(c)) {
+        candidates.retain(|c| own(c));
+    } else if candidates.iter().any(|c| inherited(c) && is_method(c)) {
+        candidates.retain(|c| inherited(c));
+    } else if site.receiver == Receiver::NameOrMember {
+        candidates.retain(|c| !is_method(c));
+    }
+}
+
 /// With `applies`, keeps only the candidates `wanted` accepts, if any.
-fn prefer(candidates: &mut Vec<&Candidate>, applies: bool, wanted: fn(&Candidate) -> bool) {
+fn prefer(candidates: &mut Vec<&Candidate>, applies: bool, wanted: impl Fn(&Candidate) -> bool) {
     if applies && candidates.iter().any(|c| wanted(c)) {
         candidates.retain(|c| wanted(c));
     }
@@ -917,6 +1075,7 @@ mod tests {
             kind,
             receiver,
             qualifier: None,
+            enclosing: &[],
         };
         resolve_reference(&site, candidates.leak(), rules)
     }
@@ -925,6 +1084,7 @@ mod tests {
         Candidate {
             node,
             local_to: None,
+            in_module: None,
         }
     }
 
@@ -961,12 +1121,25 @@ mod tests {
         qualifier: Option<&Qualifier>,
         candidates: &[Candidate],
     ) -> Vec<String> {
+        let enclosing: Vec<Qualifier> = scope
+            .split(['.', ':'])
+            .map(|part| Qualifier {
+                name: part.to_owned(),
+                bases: vec![format!("{part}Base")],
+                ..Qualifier::default()
+            })
+            .collect();
         let site = ReferenceSite {
             path: std::path::Path::new(path),
             scope,
-            kind: &EdgeKind::Calls,
+            kind: if receiver == Receiver::File {
+                &EdgeKind::Imports
+            } else {
+                &EdgeKind::Calls
+            },
             receiver,
             qualifier,
+            enclosing: &enclosing.iter().collect::<Vec<_>>(),
         };
         match resolve_reference(&site, candidates, &ReferenceRules::default()) {
             Resolution::Unresolved => Vec::new(),
@@ -1061,6 +1234,140 @@ mod tests {
         let with_real = [candidates[0].clone(), item("p.h", NodeKind::Type, "Object")];
         let linked = called("m.cpp", "getData", Receiver::NameOrMember, None, &with_real);
         assert_eq!(linked.len(), 2);
+    }
+
+    #[test]
+    fn a_name_alone_in_cpp_is_a_member_only_of_the_enclosing_class_or_its_bases() {
+        use NodeKind::{Function, Method};
+        let call = |scope, candidates: &[Candidate]| {
+            called("m.cpp", scope, Receiver::NameOrMember, None, candidates)
+        };
+        let unrelated = item("m.cpp", Method, "Random::read");
+        let inherited = item("b.h", Method, "FileBase::read");
+        let own = item("f.h", Method, "app::File::read");
+        let free = item("m.cpp", Function, "read");
+        assert_eq!(call("main", std::slice::from_ref(&unrelated)), [""; 0]);
+        assert_eq!(
+            call("main", &[unrelated.clone(), free.clone()]),
+            ["m.cpp#read"]
+        );
+        assert_eq!(
+            call(
+                "app::File::load",
+                &[unrelated.clone(), free.clone(), inherited.clone()]
+            ),
+            ["b.h#FileBase::read"]
+        );
+        assert_eq!(
+            call("app::File::load", &[unrelated, free, inherited, own]),
+            ["f.h#app::File::read"]
+        );
+        // Naming a class calls its constructor.
+        let constructor = item("r.h", Method, "Random::Random");
+        assert_eq!(call("main", &[constructor]), ["r.h#Random::Random"]);
+    }
+
+    #[test]
+    fn overloads_and_constructors_are_one_meaning() {
+        use NodeKind::{Function, Method, Type};
+        let class = [
+            item("s.h", Type, "Text"),
+            item("s.h", Method, "Text::Text"),
+            item("s.h", Method, "Text::Text"),
+            item("s.h", Method, "Text::Text"),
+        ];
+        let call = |candidates: &[Candidate]| {
+            called("m.cpp", "f", Receiver::NameOrMember, None, candidates).len()
+        };
+        assert_eq!(call(&class), 4);
+        let overloads: Vec<Candidate> = (0..5).map(|_| item("o.h", Function, "put")).collect();
+        assert_eq!(call(&overloads), 5);
+    }
+
+    #[test]
+    fn an_import_of_a_file_links_to_that_file_only() {
+        let file = |path: &str| {
+            let mut file = item(path, NodeKind::File, "json");
+            file.node.qualified_name = path.to_owned();
+            file
+        };
+        let candidates = [
+            file("src/json.hpp"),
+            file("src/json.cpp"),
+            file("lib/fmt/json.hpp"),
+            file("web/json.js"),
+            item("tests/t.cpp", NodeKind::Type, "json"),
+        ];
+        let import = |from, path| called(from, "", Receiver::File, Some(path), &candidates);
+        assert_eq!(import("src/a.cpp", "json.hpp"), ["src/json.hpp#json"]);
+        assert_eq!(import("src/json.cpp", "json.hpp"), ["src/json.hpp#json"]);
+        assert_eq!(import("src/a.cpp", "nlohmann/json.hpp"), [""; 0]);
+        assert_eq!(
+            import("src/a.cpp", "fmt/json.hpp"),
+            ["lib/fmt/json.hpp#json"]
+        );
+        assert_eq!(
+            import("src/a.cpp", "../fmt/json.hpp"),
+            ["lib/fmt/json.hpp#json"]
+        );
+        assert_eq!(import("src/a.cpp", "json"), [""; 0]);
+        assert_eq!(import("web/pages/a.js", "../json.*"), ["web/json.js#json"]);
+        assert_eq!(import("web/pages/a.js", "./json.*"), [""; 0]);
+        assert_eq!(import("web/pages/a.js", "node_modules/json.*"), [""; 0]);
+    }
+
+    #[test]
+    fn a_call_on_a_module_of_the_project_means_its_member() {
+        use NodeKind::{Function, Module};
+        let candidates = [
+            item("chat.js", Function, "WikiChat.get"),
+            item("common.js", Function, "WikiCommon.get"),
+            item("tok.py", Function, "get"),
+        ];
+        let module = Qualifier {
+            name: "WikiCommon".to_owned(),
+            definitions: vec![item("common.js", Module, "WikiCommon").node],
+            ..Qualifier::default()
+        };
+        let call = |name: &Qualifier| {
+            called_in(
+                "chat.js",
+                "f",
+                Receiver::ValueOrModule,
+                Some(name),
+                &candidates,
+            )
+        };
+        // `get` is also a library method, but the module is the project's.
+        assert_eq!(call(&module), ["common.js#WikiCommon.get"]);
+
+        let in_module = |path, qualified, module: &str| Candidate {
+            in_module: Some(module.to_owned()),
+            ..item(path, Function, qualified)
+        };
+        let members = [
+            in_module("m.js", "WikiMermaid.render", "WikiMermaid"),
+            in_module("q.js", "WikiQuery.load", "WikiQuery"),
+        ];
+        let unknown = Qualifier {
+            name: "WikiOther".to_owned(),
+            ..Qualifier::default()
+        };
+        let on = |name: &Qualifier| {
+            called_in("e.js", "f", Receiver::ValueOrModule, Some(name), &members)
+        };
+        assert_eq!(on(&unknown), [""; 0]);
+        let alone = |path, scope| called(path, scope, Receiver::Name, None, &members);
+        assert_eq!(alone("e.js", "f"), [""; 0]);
+        assert_eq!(
+            alone("m.js", "WikiMermaid.init"),
+            ["m.js#WikiMermaid.render"]
+        );
+        let rust = [in_module("lib.rs", "inner::helper", "inner")];
+        assert_eq!(
+            called("main.rs", "run", Receiver::Name, None, &rust),
+            ["lib.rs#inner::helper"]
+        );
     }
 
     #[test]

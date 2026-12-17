@@ -50,6 +50,8 @@ fn typescript_spec(tsx: bool) -> crate::extract::LanguageSpec {
         member_access: &["member_expression"],
         member_receiver: ctxgraph_core::graph::Receiver::ValueOrModule,
         bare_receiver: ctxgraph_core::graph::Receiver::Name,
+        imports: crate::extract::Imports::Script,
+        prepare: None,
     }
 }
 
@@ -74,6 +76,8 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 member_receiver: ctxgraph_core::graph::Receiver::Value,
                 // A `.h` file read as C may be C++.
                 bare_receiver: ctxgraph_core::graph::Receiver::NameOrMember,
+                imports: crate::extract::Imports::Include,
+                prepare: Some(|source| crate::macros::hide(source, false)),
             },
             query(&[tree_sitter_c::TAGS_QUERY, include_str!("../queries/c.scm")]),
         )),
@@ -89,6 +93,8 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 member_access: &["field_expression"],
                 member_receiver: ctxgraph_core::graph::Receiver::Value,
                 bare_receiver: ctxgraph_core::graph::Receiver::NameOrMember,
+                imports: crate::extract::Imports::Include,
+                prepare: Some(|source| crate::macros::hide(source, true)),
             },
             query(&[
                 tree_sitter_cpp::TAGS_QUERY,
@@ -107,6 +113,8 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 member_access: &["attribute"],
                 member_receiver: ctxgraph_core::graph::Receiver::ValueOrModule,
                 bare_receiver: ctxgraph_core::graph::Receiver::Name,
+                imports: crate::extract::Imports::Dotted,
+                prepare: None,
             },
             query(&[
                 tree_sitter_python::TAGS_QUERY,
@@ -134,6 +142,8 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 member_access: &["member_expression"],
                 member_receiver: ctxgraph_core::graph::Receiver::ValueOrModule,
                 bare_receiver: ctxgraph_core::graph::Receiver::Name,
+                imports: crate::extract::Imports::Script,
+                prepare: None,
             },
             query(&[
                 tree_sitter_javascript::TAGS_QUERY,
@@ -152,6 +162,8 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 member_access: &["field_expression"],
                 member_receiver: ctxgraph_core::graph::Receiver::Value,
                 bare_receiver: ctxgraph_core::graph::Receiver::Name,
+                imports: crate::extract::Imports::Names,
+                prepare: None,
             },
             query(&[
                 tree_sitter_rust::TAGS_QUERY,

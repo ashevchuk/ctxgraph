@@ -25,14 +25,15 @@ use std::sync::OnceLock;
 
 use crate::retained::RetainedTrees;
 use ctxgraph_core::graph::{
-    Confidence, Edge, EdgeKind, FileGraph, Node, NodeId, NodeKind, Receiver, Reference, Span,
+    ANY_EXTENSION, Confidence, Edge, EdgeKind, FileGraph, Node, NodeId, NodeKind, Receiver,
+    Reference, Span,
 };
 use ctxgraph_core::traits::Extractor;
 use ctxgraph_core::{Error, Result};
 use tree_sitter::{Language, Parser, Query, QueryCursor, QueryMatch, StreamingIterator};
 
 /// Bumped whenever the extraction logic changes output for the same query.
-const REVISION: u32 = 3;
+const REVISION: u32 = 4;
 /// How the built-in languages write the object a method runs on.
 const ENCLOSING_OBJECTS: &[&str] = &["self", "this", "cls"];
 /// Objects whose method is the parent's, not the enclosing type's own.
@@ -44,8 +45,36 @@ const ENCLOSING_TYPE: &str = "Self";
 /// C++'s namespace for it; nothing in it is the project's.
 const STANDARD_LIBRARY: &str = "std";
 const LOCAL_TYPE: &str = "local.type";
+const LOCAL_ALIAS: &str = "local.alias";
+/// Bodies of functions, classes and namespaces in C and C++.
+const BODIES: &[&str] = &[
+    "compound_statement",
+    "field_declaration_list",
+    "declaration_list",
+];
+/// Qt's macros around the name of a member of the object given next to it.
+const MEMBER_MACROS: &[&str] = &["SIGNAL", "SLOT"];
+/// Where a bare JavaScript package name leads.
+const PACKAGES: &str = "node_modules";
 /// Hex digits of the query hash in an extractor version.
 const QUERY_HASH_DIGITS: usize = 12;
+
+/// What the imports of a language name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Imports {
+    /// Definitions, by name (Rust).
+    Names,
+    /// Files, as `<dir/file.h>` (C and C++).
+    Include,
+    /// Files without their extension, as `"./dir/file"`; other names are
+    /// packages (JavaScript and TypeScript).
+    Script,
+    /// Files without their extension, as `dir.file` (Python).
+    Dotted,
+}
+
+/// Returns the changed source, or `None` if nothing needs changing.
+pub type Prepare = fn(&[u8]) -> Option<Vec<u8>>;
 
 /// What an extractor needs to know about one language.
 #[derive(Debug, Clone)]
@@ -68,6 +97,9 @@ pub struct LanguageSpec {
     pub member_receiver: Receiver,
     /// What using a name alone says about its target.
     pub bare_receiver: Receiver,
+    pub imports: Imports,
+    /// Rewrites what the grammar cannot read, keeping every byte offset.
+    pub prepare: Option<Prepare>,
 }
 
 /// Extracts nodes, containment edges and references with a tags query.
@@ -189,6 +221,8 @@ impl Extractor for QueryExtractor {
     }
 
     fn extract(&self, path: &Path, source: &[u8]) -> Result<FileGraph> {
+        let prepared = self.spec.prepare.and_then(|prepare| prepare(source));
+        let source = prepared.as_deref().unwrap_or(source);
         let mut parser = Parser::new();
         parser
             .set_language(&self.spec.language)
@@ -234,10 +268,15 @@ impl QueryExtractor {
         let mut scopes = Vec::new();
         let mut references: Vec<RefCapture> = Vec::new();
         let mut local_types = Vec::new();
+        let mut aliases = Vec::new();
 
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(query, tree.root_node(), source.bytes);
         while let Some(found) = matches.next() {
+            if let Some(alias) = read_alias(found, names, &source) {
+                aliases.push(alias);
+                continue;
+            }
             let Some(found) = self.read_match(found, names, &source) else {
                 continue;
             };
@@ -279,6 +318,11 @@ impl QueryExtractor {
                 .any(|t| t.name == r.name && contains(t.range, r.name_range));
             !redundant && !local
         });
+        for reference in &mut references {
+            if reference.kind == EdgeKind::Calls && reference.receiver == Receiver::Name {
+                expand_alias(reference, &aliases);
+            }
+        }
         (definitions.into_values().collect(), scopes, references)
     }
 
@@ -317,6 +361,12 @@ impl QueryExtractor {
         }
         if scopes.is_empty() {
             scopes.clone_from(&qualifiers);
+        }
+        // Around a syntax error the parser can take half a statement for a
+        // qualifier.
+        let is_name = |scope: &String| !scope.contains(char::is_whitespace);
+        if role.starts_with("definition.") && !scopes.iter().all(is_name) {
+            return None;
         }
         Some(Match {
             role,
@@ -373,6 +423,10 @@ impl QueryExtractor {
             EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits => {
                 self.written_on(node, source)
             }
+            EdgeKind::Imports => match imported_file(&source.text(node), self.spec.imports) {
+                Some(path) => (Receiver::File, Some(path)),
+                None => (Receiver::None, use_path(node, source)),
+            },
             _ => (Receiver::None, None),
         };
         Some(RefCapture {
@@ -419,10 +473,19 @@ impl QueryExtractor {
             .parent(member)
             .filter(|parent| self.spec.member_access.contains(&parent.kind()))
             .and_then(|access| access.named_child(0));
-        let receiver = object.map_or(self.spec.bare_receiver, |object| {
-            self.member_of(&source.text(object))
-        });
-        (receiver, None)
+        let Some(object) = object else {
+            let receiver = if is_in_member_macro(name, source) {
+                Receiver::Value
+            } else {
+                self.spec.bare_receiver
+            };
+            return (receiver, None);
+        };
+        let receiver = self.member_of(&source.text(object));
+        let object_name = (receiver == Receiver::ValueOrModule)
+            .then(|| name_of_object(object))
+            .flatten();
+        (receiver, object_name.map(|node| source.text(node)))
     }
 
     fn member_of(&self, object: &str) -> Receiver {
@@ -480,6 +543,10 @@ impl QueryExtractor {
         while let Some(parent) = source.parent(current) {
             if self.spec.expand_to.contains(&parent.kind()) {
                 return parent;
+            }
+            // What stands in a body is not what the body belongs to.
+            if BODIES.contains(&parent.kind()) {
+                return node;
             }
             current = parent;
         }
@@ -552,14 +619,15 @@ fn is_local_declarator<'tree>(node: tree_sitter::Node<'tree>, source: &Source<'t
     if node.kind() != "function_declarator" {
         return false;
     }
-    let mut statement = source.parent(node);
-    while let Some(parent) = statement.filter(|n| n.kind().ends_with("_declarator")) {
-        statement = source.parent(parent);
+    let mut inner = node;
+    while let Some(parent) = source.parent(inner) {
+        match parent.kind() {
+            "compound_statement" | "case_statement" | "argument_list" => return true,
+            "function_definition" | "field_declaration_list" | "declaration_list" => return false,
+            _ => inner = parent,
+        }
     }
-    statement
-        .filter(|statement| statement.kind() == "declaration")
-        .and_then(|statement| source.parent(statement))
-        .is_some_and(|block| matches!(block.kind(), "compound_statement" | "case_statement"))
+    false
 }
 
 /// Whether `name` is declared by a statement of its own (`class Foo;`), as
@@ -605,6 +673,114 @@ fn in_standard_library<'tree>(name: tree_sitter::Node<'tree>, source: &Source<'t
     qualifiers_above(name, source)
         .and_then(|scopes| scopes.into_iter().next_back())
         .is_some_and(|outermost| outermost == STANDARD_LIBRARY)
+}
+
+/// `tok` for what `lib.tok.read()` is called on; `None` for something
+/// without a name, such as the result of a call.
+fn name_of_object(object: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    match object.kind() {
+        "identifier" => Some(object),
+        "member_expression" => object.child_by_field_name("property"),
+        "attribute" => object.child_by_field_name("attribute"),
+        _ => None,
+    }
+}
+
+/// Whether the call of `name` is what `SIGNAL(name(int))` is given.
+fn is_in_member_macro<'tree>(name: tree_sitter::Node<'tree>, source: &Source<'tree>) -> bool {
+    source
+        .parent(name)
+        .filter(|call| call.kind() == "call_expression")
+        .and_then(|call| source.parent(call))
+        .filter(|arguments| arguments.kind() == "argument_list")
+        .and_then(|arguments| source.parent(arguments))
+        .and_then(|call| call.child_by_field_name("function"))
+        .is_some_and(|function| MEMBER_MACROS.contains(&source.text(function).as_str()))
+}
+
+/// What the name in a Rust `use` is qualified with.
+fn use_path<'tree>(name: tree_sitter::Node<'tree>, source: &Source<'tree>) -> Option<String> {
+    let mut path = source.parent(name)?;
+    if path.kind() == "use_list" {
+        path = source.parent(path)?;
+    }
+    let last = last_of_path(path.child_by_field_name("path")?)?;
+    qualified_by(Some(source.text(last))).1
+}
+
+/// The path of the file an import names, for [`Receiver::File`].
+fn imported_file(raw: &str, imports: Imports) -> Option<String> {
+    let path = raw.trim_matches(|c| matches!(c, '"' | '\'' | '`' | '<' | '>'));
+    let without_extension = match path.rsplit_once('.') {
+        Some((stem, extension)) if SOURCE_EXTENSIONS.contains(&extension) => stem,
+        _ => path,
+    };
+    match imports {
+        Imports::Names => None,
+        Imports::Include => Some(path.to_owned()),
+        Imports::Dotted => Some(format!("{}{ANY_EXTENSION}", path.replace('.', "/"))),
+        Imports::Script if path.contains('/') => {
+            // `@app/lib/tok` starts with an alias the project configures.
+            let in_project = match without_extension.split_once('/') {
+                Some((alias, rest)) if alias.starts_with(['@', '~']) => rest,
+                _ => without_extension,
+            };
+            Some(format!("{in_project}{ANY_EXTENSION}"))
+        }
+        Imports::Script => Some(format!("{PACKAGES}/{path}{ANY_EXTENSION}")),
+    }
+}
+
+/// `var local = object.property`, or the same by destructuring.
+struct Alias {
+    local: String,
+    property: String,
+    object: String,
+    /// The function it is declared in, or the whole file.
+    range: (usize, usize),
+}
+
+fn read_alias<'tree>(
+    found: &QueryMatch<'_, 'tree>,
+    capture_names: &[&str],
+    source: &Source<'tree>,
+) -> Option<Alias> {
+    let captured = |wanted: &str| {
+        found
+            .captures()
+            .iter()
+            .find(|capture| capture_names[capture.index as usize] == wanted)
+            .map(|capture| capture.node)
+    };
+    let declaration = captured(LOCAL_ALIAS)?;
+    let local = captured("name")?;
+    let mut scope = declaration;
+    while let Some(parent) = source.parent(scope) {
+        scope = parent;
+        if scope.kind().contains("function") || scope.kind() == "method_definition" {
+            break;
+        }
+    }
+    Some(Alias {
+        local: source.text(local),
+        property: source.text(captured("alias.property").unwrap_or(local)),
+        object: source.text(name_of_object(captured("alias.object")?)?),
+        range: (scope.start_byte(), scope.end_byte()),
+    })
+}
+
+/// Turns the call of an alias into a call of what the innermost one around
+/// it stands for.
+fn expand_alias(call: &mut RefCapture, aliases: &[Alias]) {
+    let alias = aliases
+        .iter()
+        .filter(|alias| alias.local == call.name && contains(alias.range, call.name_range))
+        .min_by_key(|alias| alias.range.1 - alias.range.0);
+    if let Some(alias) = alias {
+        call.name.clone_from(&alias.property);
+        call.receiver = Receiver::ValueOrModule;
+        call.qualifier = Some(alias.object.clone());
+    }
 }
 
 /// The last name in a Rust path: `graph` in `crate::graph`, `Vec` in

@@ -863,6 +863,177 @@ fn a_nested_cpp_namespace_is_part_of_the_names_inside_it() {
     );
 }
 
+/// References as `name qualifier receiver`.
+fn references_in(language: &str, path: &str, source: &str, kind: &EdgeKind) -> Vec<String> {
+    let graph = builtin(language)
+        .unwrap()
+        .unwrap()
+        .extract(Path::new(path), source.as_bytes())
+        .unwrap();
+    let of_kind = graph.references.into_iter().filter(|r| r.kind == *kind);
+    of_kind
+        .map(|r| {
+            let qualifier = r.qualifier.as_deref().unwrap_or("-");
+            format!("{} {qualifier} {}", r.name, r.receiver.name())
+        })
+        .collect()
+}
+
+#[test]
+fn an_import_records_the_file_it_names() {
+    for (language, path, source, expected) in [
+        (
+            "cpp",
+            "a.cpp",
+            "#include <nlohmann/json.hpp>\n#include <string>\n",
+            &["json nlohmann/json.hpp file", "string string file"][..],
+        ),
+        (
+            "typescript",
+            "a.ts",
+            "import a from './lib/tok.js';\nimport b from 'path';\nimport c from '@app/lib/tok';\n",
+            &[
+                "tok ./lib/tok.* file",
+                "path node_modules/path.* file",
+                "tok lib/tok.* file",
+            ],
+        ),
+        (
+            "python",
+            "a.py",
+            "import pkg.tok\nfrom lib import x\n",
+            &["tok pkg/tok.* file", "lib lib.* file"],
+        ),
+        (
+            "rust",
+            "a.rs",
+            "use crate::graph::Node;\nuse serde::{Serialize};\nuse super::up;\n",
+            &["Node graph none", "Serialize serde none", "up - none"],
+        ),
+    ] {
+        assert_eq!(
+            references_in(language, path, source, &EdgeKind::Imports),
+            expected,
+            "{language}"
+        );
+    }
+}
+
+#[test]
+fn javascript_modules_and_aliases_of_their_members_are_followed() {
+    let source = "\
+window.Common = (function () {
+  function base() {}
+  return { base: base };
+})();
+const api = { get() {}, put: function () {} };
+(function () {
+  var base = Common.base;
+  const { el, text: label } = window.Dom;
+  function page() { base(); el(); label(); other(); api.get(); window.Dom.row(); }
+})();
+function outside() { base(); }
+";
+    assert_eq!(
+        extracted("javascript", "a.js", source).0,
+        [
+            "module Common",
+            "function Common.base",
+            "module api",
+            "function api.get",
+            "function api.put",
+            "function page",
+            "function outside",
+        ]
+    );
+    assert_eq!(
+        references_in("javascript", "a.js", source, &EdgeKind::Calls),
+        [
+            "base Common value_or_module",
+            "el Dom value_or_module",
+            "text Dom value_or_module",
+            "other - name",
+            "get api value_or_module",
+            "row Dom value_or_module",
+            "base - name",
+        ]
+    );
+}
+
+#[test]
+fn qt_macros_do_not_cut_a_class_short() {
+    let source = "\
+LIB_BEGIN_NAMESPACE
+class Segment : public QObject
+{
+\tQ_OBJECT
+
+public:
+\tstruct Sample { float min; };
+\tvoid append();
+private Q_SLOTS:
+\tvoid on_data();
+Q_SIGNALS:
+\tvoid changed();
+};
+void Segment::append() { connect(a, SIGNAL(changed()), this, SLOT(on_data())); }
+LIB_END_NAMESPACE
+";
+    assert_eq!(
+        extracted("cpp", "a.cpp", source).0,
+        [
+            "type Segment",
+            "type Segment::Sample",
+            "method Segment::append",
+            "method Segment::on_data",
+            "method Segment::changed",
+            "method Segment::append",
+        ]
+    );
+    assert_eq!(
+        references_in("cpp", "a.cpp", source, &EdgeKind::Calls),
+        [
+            "connect - name_or_member",
+            "SIGNAL - name_or_member",
+            "changed - value",
+            "SLOT - name_or_member",
+            "on_data - value",
+        ]
+    );
+}
+
+#[test]
+fn a_type_inside_a_function_spans_only_itself() {
+    let source = "\
+void App::run() {
+  struct Guard {
+    ~Guard() { leave(); }
+  };
+  enter();
+}
+";
+    let graph = builtin("cpp")
+        .unwrap()
+        .unwrap()
+        .extract(Path::new("a.cpp"), source.as_bytes())
+        .unwrap();
+    let guard = graph.nodes.iter().find(|n| n.name == "Guard").unwrap();
+    assert_eq!((guard.span.start_line, guard.span.end_line), (2, 4));
+    let callers: Vec<(&str, &str)> = graph
+        .references
+        .iter()
+        .filter(|r| r.kind == EdgeKind::Calls)
+        .map(|r| (r.name.as_str(), r.from.0.as_str()))
+        .collect();
+    assert_eq!(
+        callers,
+        [
+            ("leave", "a.cpp#App::run::Guard::~Guard"),
+            ("enter", "a.cpp#App::run"),
+        ]
+    );
+}
+
 #[test]
 fn a_qt_translation_is_not_typescript() {
     let project = tempfile::tempdir().unwrap();

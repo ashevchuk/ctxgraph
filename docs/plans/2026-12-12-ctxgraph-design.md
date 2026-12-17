@@ -369,7 +369,27 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   the innermost block that encloses the reference, and a call on the
   enclosing object (`self.parse()`) means that object's own method. A name
   alone is never a method outside C++ (`Receiver::Name`); in C++ it can be a
-  member (`Receiver::NameOrMember`).
+  member (`Receiver::NameOrMember`), but only of an enclosing class or of one
+  it inherits from. A name inside Qt's `SIGNAL(...)` or `SLOT(...)` is a
+  member of the object given next to it.
+- An import that names a file (`#include`, JavaScript, TypeScript, Python)
+  links to that file's node (`Receiver::File`), never to a definition that
+  shares its name. A path starting with `./` or `../` is taken from the
+  importing file; another matches the end of a project path. A bare
+  JavaScript package name is a path in `node_modules`.
+- What a member is called on is stored when it has a name (`WikiMath.render()`,
+  `tok.read()`). If the project has a module, type or file of that name with
+  such a member, the call means that one. JavaScript objects and immediately
+  called functions assigned to a name or to a property of `window` are
+  modules, reached only through their name or from inside them (a Rust
+  module's members, which `use` names directly, are not), and `var f = Module.f` makes a bare `f()` a call of `Module.f`.
+- Macros without a semicolon (`Q_OBJECT`, `LIB_BEGIN_NAMESPACE`, a
+  `LIB_INLINE` or `LIB_DEPRECATED(...)` in front of a declaration) and Qt's
+  `slots`, `signals`, `Q_PROPERTY(...)` and the types in `SIGNAL(...)` break
+  C and C++ parsing: classes end early and members lose their class. They
+  are blanked before parsing, byte for byte, so positions stay true.
+- Overloads in one file, and a class with its constructors, count as one
+  definition against `graph.max_reference_candidates`.
 - A Rust macro call names only a macro (`matches!` is not a method
   `matches`). The grammar leaves a macro's arguments unparsed, so a name
   before parentheses there counts as a call; tests make most of theirs

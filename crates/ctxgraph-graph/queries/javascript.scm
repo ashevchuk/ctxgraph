@@ -9,3 +9,44 @@
 (field_definition
   property: (property_identifier) @name
   value: [(arrow_function) (function_expression)]) @definition.method
+
+; An object with functions, or a function called at once, under a name.
+(variable_declarator
+  name: (identifier) @name
+  value: [
+    (object (method_definition))
+    (object (pair value: [(arrow_function) (function_expression)]))
+    (call_expression function: (parenthesized_expression [(function_expression) (arrow_function)]))
+    (parenthesized_expression (call_expression function: (function_expression)))
+  ]) @definition.module
+
+((assignment_expression
+  left: (member_expression
+    object: (identifier) @_global
+    property: (property_identifier) @name)
+  right: [
+    (object (method_definition))
+    (object (pair value: [(arrow_function) (function_expression)]))
+    (call_expression function: (parenthesized_expression [(function_expression) (arrow_function)]))
+    (parenthesized_expression (call_expression function: (function_expression)))
+  ]) @definition.module
+  (#any-of? @_global "window" "globalThis" "self" "global"))
+
+; A name for a member of something else.
+(variable_declarator
+  name: (identifier) @name
+  value: (member_expression
+    object: [(identifier) (member_expression)] @alias.object
+    property: (property_identifier) @alias.property)) @local.alias
+
+(variable_declarator
+  name: (object_pattern
+    (shorthand_property_identifier_pattern) @name)
+  value: [(identifier) (member_expression)] @alias.object) @local.alias
+
+(variable_declarator
+  name: (object_pattern
+    (pair_pattern
+      key: (property_identifier) @alias.property
+      value: (identifier) @name))
+  value: [(identifier) (member_expression)] @alias.object) @local.alias

@@ -7,6 +7,8 @@ mod header;
 pub mod index;
 pub mod languages;
 pub mod lock;
+#[cfg(any(feature = "lang-c", feature = "lang-cpp"))]
+mod macros;
 pub mod mention;
 pub mod query;
 mod retained;
