@@ -47,6 +47,8 @@ fn typescript_spec(tsx: bool) -> crate::extract::LanguageSpec {
         separator: ".",
         expand_to: &[],
         recognizes: None,
+        member_access: &["member_expression"],
+        member_receiver: ctxgraph_core::graph::Receiver::ValueOrModule,
     }
 }
 
@@ -66,6 +68,8 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 separator: "::",
                 expand_to: C_FAMILY_EXPAND,
                 recognizes: None,
+                member_access: &["field_expression"],
+                member_receiver: ctxgraph_core::graph::Receiver::Value,
             },
             query(&[tree_sitter_c::TAGS_QUERY, include_str!("../queries/c.scm")]),
         )),
@@ -78,6 +82,8 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 separator: "::",
                 expand_to: C_FAMILY_EXPAND,
                 recognizes: Some(crate::header::is_cpp),
+                member_access: &["field_expression"],
+                member_receiver: ctxgraph_core::graph::Receiver::Value,
             },
             query(&[
                 tree_sitter_cpp::TAGS_QUERY,
@@ -93,6 +99,8 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 separator: ".",
                 expand_to: &[],
                 recognizes: None,
+                member_access: &["attribute"],
+                member_receiver: ctxgraph_core::graph::Receiver::ValueOrModule,
             },
             query(&[
                 tree_sitter_python::TAGS_QUERY,
@@ -117,6 +125,8 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 separator: ".",
                 expand_to: &[],
                 recognizes: None,
+                member_access: &["member_expression"],
+                member_receiver: ctxgraph_core::graph::Receiver::ValueOrModule,
             },
             query(&[
                 tree_sitter_javascript::TAGS_QUERY,
@@ -132,6 +142,8 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 separator: "::",
                 expand_to: &[],
                 recognizes: None,
+                member_access: &["field_expression"],
+                member_receiver: ctxgraph_core::graph::Receiver::Value,
             },
             query(&[
                 tree_sitter_rust::TAGS_QUERY,

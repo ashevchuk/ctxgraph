@@ -1,6 +1,6 @@
 //! Typed configuration. Every field has a built-in default.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -475,6 +475,9 @@ pub struct GraphConfig {
     /// More definitions than this in the deciding scope leave a reference
     /// ambiguous, without edges.
     pub max_reference_candidates: usize,
+    /// Method names that usually belong to a library type; called on a value
+    /// of unknown type they are not linked to the project's definitions.
+    pub library_methods: BTreeSet<String>,
     /// Community detector by name, finding the parts of the project.
     pub community_detector: String,
     /// Enrichers by name, run after every index run (design 5.5.2).
@@ -486,6 +489,7 @@ impl GraphConfig {
         ReferenceRules {
             scopes: self.reference_scopes.clone(),
             max_candidates: self.max_reference_candidates,
+            library_methods: self.library_methods.clone(),
         }
     }
 }
@@ -516,6 +520,7 @@ impl Default for GraphConfig {
             max_mention_lines: DEFAULT_MAX_MENTION_LINES,
             reference_scopes: ReferenceRules::default().scopes,
             max_reference_candidates: ReferenceRules::default().max_candidates,
+            library_methods: ReferenceRules::default().library_methods,
             community_detector: "louvain".to_owned(),
             enrichers: Vec::new(),
             language_families: vec![

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use ctxgraph_core::graph::{Direction, EdgeKind, Node, NodeId};
+use ctxgraph_core::graph::{Ambiguity, Direction, EdgeKind, Node, NodeId};
 use ctxgraph_core::journal::JournalInput;
 use ctxgraph_core::output::{LineRange, SearchMode, SearchQuery, SourceId};
 use ctxgraph_core::traits::{GraphStore, OutputStore};
@@ -293,9 +293,15 @@ pub fn graph_neighbors(
         let max = setup.resolved.config.graph.max_reference_candidates;
         for reference in store.ambiguous_references(&center.id)? {
             if kinds.is_empty() || kinds.contains(&reference.kind) {
+                let reason = match reference.reason {
+                    Ambiguity::TooManyDefinitions => format!("more than {max}"),
+                    Ambiguity::LibraryMethod => {
+                        "called on a value, and library types have such a method too".to_owned()
+                    }
+                };
                 let _ = writeln!(
                     out,
-                    "  -> {} {}: ambiguous, {} definitions of that name (more than {max}); not linked",
+                    "  -> {} {}: ambiguous, {} definitions of that name ({reason}); not linked",
                     reference.kind, reference.name, reference.candidates
                 );
             }

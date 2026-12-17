@@ -145,7 +145,8 @@ impl<'a> Indexer<'a> {
                 .iter()
                 .find(|&&i| self.extractors[i].recognizes(source))
                 .or(several.first()),
-        };
+        }
+        .filter(|&&i| !self.extractors[i].rejects(source));
         chosen.map(|&i| self.extractors[i].as_ref())
     }
 
@@ -205,7 +206,7 @@ impl<'a> Indexer<'a> {
             return unindexable(FileOutcome::LongLines);
         }
         let Some(extractor) = self.extractor_for(&relative, &source) else {
-            return Ok(FileOutcome::NotIndexed);
+            return unindexable(FileOutcome::NotIndexed);
         };
         let hash = blake3::hash(&source).to_hex().to_string();
         if let Some(recorded) = self.store.file(&relative)?

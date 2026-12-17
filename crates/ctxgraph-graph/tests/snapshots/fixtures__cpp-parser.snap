@@ -5,12 +5,14 @@ expression: parser
 node file parser.cpp L1-24
 node module text L3-23
 node type text::Base L4-7
+node method text::Base::~Base L6-6
 node type text::Parser L9-16
 node method text::Parser::parse L11-11
 node method text::Parser::advance L14-14
 node method text::Parser::parse L18-22
 edge contains # -> #text
 edge contains #text -> #text::Base
+edge contains #text::Base -> #text::Base::~Base
 edge contains #text -> #text::Parser
 edge contains #text::Parser -> #text::Parser::parse
 edge contains #text::Parser -> #text::Parser::advance

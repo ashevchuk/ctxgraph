@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use ctxgraph_core::graph::{
     AmbiguousReference, Confidence, Direction, Edge, EdgeKind, FileGraph, FileLink, FileLinks,
-    FileRecord, GraphOverview, GraphStats, Node, NodeId, NodeKind, ReferenceRules, Resolution,
-    Score, Span, resolve_reference,
+    FileRecord, GraphOverview, GraphStats, Node, NodeId, NodeKind, Receiver, ReferenceRules,
+    Resolution, Score, Span, resolve_reference,
 };
 use ctxgraph_core::traits::GraphStore;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -114,17 +114,23 @@ impl SqliteGraphStore {
         id: &NodeId,
     ) -> ctxgraph_core::Result<(Vec<Neighbor>, Vec<AmbiguousReference>)> {
         let sql = format!(
-            "SELECT DISTINCT r.name, r.kind, rf.path, {}
+            "SELECT DISTINCT r.name, r.kind, rf.path, {}, r.receiver
              FROM refs r JOIN files rf ON rf.id = r.file_id
              WHERE r.src = ?1
-             ORDER BY r.name, r.kind",
+             ORDER BY r.name, r.kind, r.receiver",
             self.family("rf")
         );
-        let references: Vec<(String, String, String, String)> = {
+        let references: Vec<(String, String, String, String, String)> = {
             let mut stmt = self.conn.prepare_cached(&sql).map_err(storage_error)?;
             let rows = stmt
                 .query_map([&id.0], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
                 })
                 .map_err(storage_error)?;
             rows.collect::<Result<_, _>>().map_err(storage_error)?
@@ -133,21 +139,29 @@ impl SqliteGraphStore {
         let mut edges = Vec::new();
         let mut ambiguous = Vec::new();
         let mut seen = BTreeSet::new();
-        for (name, kind, path, family) in references {
+        for (name, kind, path, family, receiver) in references {
             let key = (name, family);
             if !candidates.contains_key(&key) {
                 let found = self.candidates(&key.0, &key.1)?;
                 candidates.insert(key.clone(), found);
             }
             let kind = EdgeKind::from_name(&kind);
-            match resolve_reference(Path::new(&path), &kind, &candidates[&key], &self.rules) {
+            let resolution = resolve_reference(
+                Path::new(&path),
+                &kind,
+                Receiver::from_name(&receiver),
+                &candidates[&key],
+                &self.rules,
+            );
+            match resolution {
                 Resolution::Unresolved => {}
-                Resolution::Ambiguous { candidates } => {
+                Resolution::Ambiguous { candidates, reason } => {
                     if seen.insert((key.0.clone(), kind.to_string())) {
                         ambiguous.push(AmbiguousReference {
                             name: key.0.clone(),
                             kind,
                             candidates,
+                            reason,
                         });
                     }
                 }
@@ -185,7 +199,7 @@ impl SqliteGraphStore {
             .map_err(storage_error)?;
         let candidates = self.candidates(&target.name, &family)?;
         let sql = format!(
-            "SELECT DISTINCT {NODE_COLUMNS}, r.kind, rf.path
+            "SELECT DISTINCT {NODE_COLUMNS}, r.kind, rf.path, r.receiver
              FROM refs r
              JOIN files rf ON rf.id = r.file_id
              JOIN nodes n ON n.id = r.src
@@ -201,21 +215,27 @@ impl SqliteGraphStore {
                     node_from_row(row)?,
                     EdgeKind::from_name(&row.get::<_, String>(9)?),
                     row.get::<_, String>(10)?,
+                    Receiver::from_name(&row.get::<_, String>(11)?),
                 ))
             })
             .map_err(storage_error)?;
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         for row in rows {
-            let (source, kind, path) = row.map_err(storage_error)?;
+            let (source, kind, path, receiver) = row.map_err(storage_error)?;
             if source.id == target.id {
                 continue;
             }
-            let links_here =
-                match resolve_reference(Path::new(&path), &kind, &candidates, &self.rules) {
-                    Resolution::Targets(targets) => targets.iter().any(|t| t.id == target.id),
-                    Resolution::Unresolved | Resolution::Ambiguous { .. } => false,
-                };
+            let links_here = match resolve_reference(
+                Path::new(&path),
+                &kind,
+                receiver,
+                &candidates,
+                &self.rules,
+            ) {
+                Resolution::Targets(targets) => targets.iter().any(|t| t.id == target.id),
+                Resolution::Unresolved | Resolution::Ambiguous { .. } => false,
+            };
             if links_here && seen.insert((source.id.0.clone(), kind.to_string())) {
                 out.push((inferred_edge(&source.id, &target.id, kind), source));
             }
@@ -310,7 +330,7 @@ impl SqliteGraphStore {
             }
         }
         let sql = format!(
-            "SELECT r.name, rf.path, {}, r.src, r.kind FROM refs r JOIN files rf ON rf.id = r.file_id",
+            "SELECT r.name, rf.path, {}, r.src, r.kind, r.receiver FROM refs r JOIN files rf ON rf.id = r.file_id",
             self.family("rf")
         );
         let mut stmt = self.conn.prepare(&sql).map_err(storage_error)?;
@@ -322,16 +342,17 @@ impl SqliteGraphStore {
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     EdgeKind::from_name(&row.get::<_, String>(4)?),
+                    Receiver::from_name(&row.get::<_, String>(5)?),
                 ))
             })
             .map_err(storage_error)?;
         for row in rows {
-            let (name, path, family, source, kind) = row.map_err(storage_error)?;
+            let (name, path, family, source, kind, receiver) = row.map_err(storage_error)?;
             let Some(found) = candidates.get(&(name, family)) else {
                 continue;
             };
             if let Resolution::Targets(targets) =
-                resolve_reference(Path::new(&path), &kind, found, &self.rules)
+                resolve_reference(Path::new(&path), &kind, receiver, found, &self.rules)
             {
                 visit(&path, &source, &targets);
             }
@@ -788,7 +809,8 @@ fn insert_graph(
         }
         let mut insert_ref = tx
             .prepare_cached(
-                "INSERT INTO refs (src, name, kind, line, file_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO refs (src, name, kind, line, file_id, receiver)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )
             .map_err(storage_error)?;
         for reference in &graph.references {
@@ -799,6 +821,7 @@ fn insert_graph(
                     reference.kind.to_string(),
                     reference.line,
                     file_id,
+                    reference.receiver.name(),
                 ])
                 .map_err(storage_error)?;
         }

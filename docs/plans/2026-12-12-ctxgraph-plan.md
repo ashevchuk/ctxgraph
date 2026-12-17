@@ -216,3 +216,14 @@ real projects and sessions.
    ones that only look like it, and on an output Claude Code cut; the
    recorded sessions replayed before and after.
 2. Check: a pass-through hook stays within its budget (`hook_process`).
+
+### Definitions and calls the graph misses or invents (design 5.4)
+
+1. C++ destructors, operators, members defined through several qualifiers or
+   of templates, aliases, qualified and template calls, `new`; TypeScript
+   enums, aliases, function fields and types inside other types; Rust impls
+   for qualified and borrowed types. Check: a test per shape; snapshots
+   reviewed line by line.
+2. `Receiver` on references, `graph.library_methods`, the reason of an
+   ambiguous reference. Check: resolution tests; links of four projects
+   compared before and after, samples read.

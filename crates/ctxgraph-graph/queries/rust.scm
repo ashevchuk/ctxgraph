@@ -6,7 +6,21 @@
 
 (impl_item
   type: (generic_type
-    type: (type_identifier) @name)) @scope.impl
+    type: [
+      (type_identifier) @name
+      (scoped_type_identifier name: (type_identifier) @name)
+    ])) @scope.impl
+
+(impl_item
+  type: (scoped_type_identifier
+    name: (type_identifier) @name)) @scope.impl
+
+(impl_item
+  type: (reference_type
+    type: [
+      (type_identifier) @name
+      (generic_type type: (type_identifier) @name)
+    ])) @scope.impl
 
 (call_expression
   function: (scoped_identifier

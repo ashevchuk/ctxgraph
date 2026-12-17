@@ -339,10 +339,22 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   `graph.max_mean_line_bytes` on average, minified libraries above all, are
   not indexed: their one-letter and common names attract calls from the
   whole project.
-- Known limit: resolution has names, not types. A method call on a value
-  of a library type (`items.append(x)` in Python, `.clone()` in Rust)
-  still links to the project's only definition of that name when there is
-  one; proximity keeps such links rare inside a module but not across it. Resolution happens in Rust over the candidates SQL
+- Resolution has names, not types, so a call made on a value
+  (`items.append(x)`) does not show whose method it is. Each call therefore
+  records what it is made on (`Receiver`): nothing, a qualifier or the
+  enclosing object; a value; or, in Python, JavaScript and TypeScript, a
+  value or a module. A call on a value never names a free function in C,
+  C++ and Rust, where only methods are called that way. If its name is in
+  `graph.library_methods`, the methods of standard collections, strings,
+  iterators, files and the DOM, it is left ambiguous and `neighbors` says
+  why. Over four projects (Rust, C++, Python, JavaScript) this removes 1,697
+  of 29,115 resolved calls. Read one by one, about 50 of 60 removed links
+  were wrong and about 53 of 60 remaining links of such calls are right.
+  The cost: a project's own `get` or `bind` called on a value is listed,
+  not linked.
+- A file starting like a markup document is rejected by the built-in
+  extractors (`Extractor::rejects`): Qt translations are XML named `.ts`.
+- Resolution happens in Rust over the candidates SQL
   returns, so the scope rules stay in one function
   (`ctxgraph_core::graph::resolve_reference`) shared by every query.
 - Graph algorithms (paths, neighborhoods, later communities) load the needed

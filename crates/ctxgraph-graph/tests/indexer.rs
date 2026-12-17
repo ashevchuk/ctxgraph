@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use ctxgraph_core::Result;
 use ctxgraph_core::graph::{
     AmbiguousReference, Direction, Edge, EdgeKind, FileGraph, FileLinks, FileRecord, GraphOverview,
-    GraphStats, Node, NodeId, NodeKind,
+    GraphStats, Node, NodeId, NodeKind, Receiver,
 };
 use ctxgraph_core::traits::{Extractor, GraphStore};
 use ctxgraph_graph::index::{
@@ -580,5 +580,250 @@ fn calls_into_the_standard_library_are_not_calls_of_the_project() {
             "fn f() { std::mem::take(a); core::swap(b); vault::copy(c); stdio::read(d); }"
         ),
         ["copy", "read"]
+    );
+}
+
+/// Qualified names of the definitions, and the references as `kind name`.
+fn extracted(language: &str, path: &str, source: &str) -> (Vec<String>, Vec<String>) {
+    let extractor = builtin(language).unwrap().unwrap();
+    let graph = extractor
+        .extract(Path::new(path), source.as_bytes())
+        .unwrap();
+    (
+        graph
+            .nodes
+            .iter()
+            .filter(|n| n.kind != NodeKind::File)
+            .map(|n| format!("{} {}", n.kind, n.qualified_name))
+            .collect(),
+        graph
+            .references
+            .iter()
+            .map(|r| format!("{} {}", r.kind, r.name))
+            .collect(),
+    )
+}
+
+#[test]
+fn cpp_members_are_named_by_their_class_wherever_they_are_defined() {
+    let source = "\
+namespace app {
+class Base {
+    Base();
+    virtual ~Base() = default;
+    bool operator==(const Base& other) const;
+    Base& operator=(const Base&) { return *this; }
+};
+using Alias = Box<int>;
+}
+app::Base::~Base() {}
+bool app::Base::operator==(const Base& other) const { return true; }
+template <typename T> T app::Box<T>::get() { return T(); }
+int* app::Base::raw() { return nullptr; }
+void one::two::Three::four() {}
+";
+    assert_eq!(
+        extracted("cpp", "a.cpp", source).0,
+        [
+            "module app",
+            "type app::Base",
+            "method app::Base::Base",
+            "method app::Base::~Base",
+            "method app::Base::operator==",
+            "method app::Base::operator=",
+            "type app::Alias",
+            "method app::Base::~Base",
+            "method app::Base::operator==",
+            "method app::Box::get",
+            "method app::Base::raw",
+            "method one::two::Three::four",
+        ]
+    );
+}
+
+#[test]
+fn cpp_calls_are_seen_through_qualifiers_templates_and_new() {
+    let source = "\
+struct Box : detail::Holder<int>, Plain<int>, std::exception {};
+void f() {
+    make<int>(); b->cast<int>(); util::pick<int>(); a::b::deep(); a::b::c::deepest();
+    new Widget(1); new ui::Panel(); new ui::Grid<int>();
+    std::chrono::now(); std::make_unique<int>(); new std::string(); static_cast<int>(x);
+}
+";
+    assert_eq!(
+        extracted("cpp", "a.cpp", source).1,
+        [
+            "inherits Holder",
+            "inherits Plain",
+            "calls make",
+            "calls cast",
+            "calls pick",
+            "calls deep",
+            "calls deepest",
+            "calls Widget",
+            "calls Panel",
+            "calls Grid",
+        ]
+    );
+}
+
+#[test]
+fn typescript_types_are_seen_wherever_they_are_written() {
+    let source = "\
+type Kind = First | Second[];
+enum Level { Low }
+interface Shape extends Other, Wide<Item> { pair: [Left, Right]; map: Map<string, Entry>; }
+class Lexer implements Iface<Arg> {
+  tokens: Token[] = [];
+  handler = () => { go(); };
+  run(a: ns.Qual): Promise<Out[]> { return x as Cast; }
+}
+";
+    let (definitions, references) = extracted("typescript", "a.ts", source);
+    assert_eq!(
+        definitions,
+        [
+            "type Kind",
+            "type Level",
+            "type Shape",
+            "type Lexer",
+            "method Lexer.handler",
+            "method Lexer.run",
+        ]
+    );
+    assert_eq!(
+        references,
+        [
+            "references First",
+            "references Second",
+            "inherits Other",
+            "inherits Wide",
+            "references Item",
+            "references Left",
+            "references Right",
+            "references Map",
+            "references Entry",
+            "inherits Iface",
+            "references Arg",
+            "references Token",
+            "calls go",
+            "references Qual",
+            "references Promise",
+            "references Out",
+            "references Cast",
+        ]
+    );
+}
+
+#[test]
+fn a_function_in_a_javascript_class_field_is_a_method() {
+    let source = "class Panel {\n  onClick = () => { go(); };\n  size = 3;\n}\n";
+    assert_eq!(
+        extracted("javascript", "a.js", source).0,
+        ["type Panel", "method Panel.onClick"]
+    );
+}
+
+#[test]
+fn a_call_records_what_it_is_made_on() {
+    let receivers = |language: &str, path: &str, source: &str| -> Vec<(String, Receiver)> {
+        let extractor = builtin(language).unwrap().unwrap();
+        extractor
+            .extract(Path::new(path), source.as_bytes())
+            .unwrap()
+            .references
+            .into_iter()
+            .filter(|r| r.kind == EdgeKind::Calls)
+            .map(|r| (r.name, r.receiver))
+            .collect()
+    };
+    let expected = |on_value: Receiver| {
+        [
+            ("bare".to_owned(), Receiver::None),
+            ("own".to_owned(), Receiver::None),
+            ("field".to_owned(), on_value),
+            ("value".to_owned(), on_value),
+        ]
+    };
+    for (language, path, source, on_value) in [
+        (
+            "rust",
+            "a.rs",
+            "fn f() { bare(); self.own(); self.x.field(); v.value(); }",
+            Receiver::Value,
+        ),
+        (
+            "cpp",
+            "a.cpp",
+            "void f() { bare(); this->own(); this->x.field(); v->value<int>(); }",
+            Receiver::Value,
+        ),
+        (
+            "c",
+            "a.c",
+            "void f() { bare(); this->own(); x.y.field(); v->value(); }",
+            Receiver::Value,
+        ),
+        (
+            "python",
+            "a.py",
+            "def f(self):\n    bare()\n    self.own()\n    self.x.field()\n    v.value()\n",
+            Receiver::ValueOrModule,
+        ),
+        (
+            "typescript",
+            "a.ts",
+            "function f() { bare(); this.own(); this.x.field(); v.value(); }",
+            Receiver::ValueOrModule,
+        ),
+    ] {
+        assert_eq!(
+            receivers(language, path, source),
+            expected(on_value),
+            "{language}"
+        );
+    }
+}
+
+#[test]
+fn a_qt_translation_is_not_typescript() {
+    let project = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store =
+        SqliteGraphStore::open(&data.path().join("g.sqlite"), &StoreOptions::default()).unwrap();
+    let indexer = Indexer::new(project.path(), &store, extractors(), OPTIONS);
+    let path = project.path().join("de.ts");
+    std::fs::write(&path, "export function f() {}\n").unwrap();
+    assert_eq!(indexer.update_file(&path).unwrap(), FileOutcome::Extracted);
+    std::fs::write(
+        &path,
+        "<?xml version=\"1.0\"?>\n<!DOCTYPE TS>\n<TS><name>f</name></TS>\n",
+    )
+    .unwrap();
+    assert_eq!(indexer.update_file(&path).unwrap(), FileOutcome::NotIndexed);
+    assert_eq!(store.file(Path::new("de.ts")).unwrap(), None);
+}
+
+#[test]
+fn rust_methods_are_named_by_their_type_however_the_impl_names_it() {
+    let source = "\
+impl Plain { fn a() {} }
+impl Show for Generic<T> { fn b() {} }
+impl<T: Show> Show for std::sync::Arc<T> { fn c() {} }
+impl Show for crate::Scoped { fn d() {} }
+impl Show for &Borrowed { fn e() {} }
+impl Show for &mut Wrapper<T> { fn f() {} }
+";
+    assert_eq!(
+        extracted("rust", "a.rs", source).0,
+        [
+            "method Plain::a",
+            "method Generic::b",
+            "method Arc::c",
+            "method Scoped::d",
+            "method Borrowed::e",
+            "method Wrapper::f",
+        ]
     );
 }

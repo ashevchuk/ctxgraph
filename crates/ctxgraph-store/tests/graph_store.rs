@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use ctxgraph_core::graph::{
-    Confidence, Direction, Edge, EdgeKind, FileGraph, FileRecord, Node, NodeId, NodeKind,
+    Confidence, Direction, Edge, EdgeKind, FileGraph, FileRecord, Node, NodeId, NodeKind, Receiver,
     Reference, Span,
 };
 use ctxgraph_core::output::{Chunk, LineRange, NewSource, PurgeScope, SourceMeta};
@@ -64,18 +64,21 @@ fn lib_graph() -> FileGraph {
                 from: id("src/lib.rs#parse"),
                 name: "tokenize".into(),
                 kind: EdgeKind::Calls,
+                receiver: Receiver::None,
                 line: 12,
             },
             Reference {
                 from: id("src/lib.rs#parse"),
                 name: "tokenize".into(),
                 kind: EdgeKind::Calls,
+                receiver: Receiver::None,
                 line: 15,
             },
             Reference {
                 from: id("src/lib.rs#parse"),
                 name: "Lexer".into(),
                 kind: EdgeKind::References,
+                receiver: Receiver::None,
                 line: 11,
             },
         ],
@@ -364,6 +367,7 @@ fn file_links_damp_definitions_used_by_many_files() {
                 from: id(&format!("{path}#run")),
                 name: (*name).to_owned(),
                 kind: EdgeKind::Calls,
+                receiver: Receiver::None,
                 line: 2,
             })
             .collect(),

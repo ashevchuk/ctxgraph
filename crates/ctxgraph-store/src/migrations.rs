@@ -140,6 +140,11 @@ ALTER TABLE files ADD COLUMN kind TEXT NOT NULL DEFAULT 'source';
 ALTER TABLE nodes ADD COLUMN path TEXT;
 ALTER TABLE edges ADD COLUMN score INTEGER;
 ",
+    // What a call is made on (design 5.4); files are extracted again, since
+    // their extractor's version changed with it.
+    r"
+ALTER TABLE refs ADD COLUMN receiver TEXT NOT NULL DEFAULT 'none';
+",
 ];
 
 /// Schema version this build writes.

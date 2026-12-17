@@ -8,7 +8,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::graph::{
-    Confidence, Edge, EdgeKind, FileGraph, Node, NodeId, NodeKind, Reference, Score, Span,
+    Confidence, Edge, EdgeKind, FileGraph, Node, NodeId, NodeKind, Receiver, Reference, Score, Span,
 };
 use crate::output::{LineRange, Selection};
 use crate::signal::LineSignal;
@@ -271,6 +271,7 @@ pub fn file_graph(
             from: known(&reference.from, "a reference")?,
             name: reference.name.clone(),
             kind: EdgeKind::from_name(&reference.kind),
+            receiver: Receiver::None,
             line: reference.line,
         });
     }

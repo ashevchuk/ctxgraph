@@ -29,6 +29,7 @@ ref imports # -> tok L1
 ref references #Visitor.visit -> Token L4
 ref inherits #Parser -> Base L11
 ref inherits #Parser -> Visitor L11
+ref references #Parser.parse -> Token L15
 ref calls #Parser.parse -> tokenize L15
 ref calls #Parser.parse -> advance L16
 ref references #Parser.visit -> Token L20

@@ -107,7 +107,7 @@ fn outline_shows_members_under_their_type() {
         .into_iter()
         .map(|e| e.depth)
         .collect();
-    assert_eq!(cpp, [0, 1, 1, 2, 2, 2]);
+    assert_eq!(cpp, [0, 1, 2, 1, 2, 2, 2]);
 }
 
 #[test]
@@ -117,6 +117,7 @@ fn references_resolve_within_their_language_family() {
     let graph = indexed_with(ReferenceRules {
         scopes: vec![ReferenceScope::Project],
         max_candidates: 10,
+        ..ReferenceRules::default()
     });
     let queries = GraphQueries::new(&graph.store);
     let callees = |node: &str| {
@@ -210,6 +211,7 @@ fn a_name_with_too_many_definitions_is_reported_not_linked() {
     let graph = indexed_with(ReferenceRules {
         scopes: vec![ReferenceScope::Project],
         max_candidates: 1,
+        ..ReferenceRules::default()
     });
     let queries = GraphQueries::new(&graph.store);
     let parse = id("javascript/parser.js#Parser.parse");

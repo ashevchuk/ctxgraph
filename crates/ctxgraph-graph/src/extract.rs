@@ -7,7 +7,8 @@
 //! - `@scope.<anything>` with `@name`: no node, but definitions inside it are
 //!   named under it (Rust `impl Type` blocks).
 //! - `@local.scope` next to a definition's `@name`: a name prefix for that
-//!   definition only (C++ `void Lexer::next()`).
+//!   definition only (C++ `void Lexer::next()`). Several of them in one
+//!   match are joined, outermost first.
 //! - `@reference.<kind>` with `@name`: a use of a name. Kinds: `call`,
 //!   `class`/`type`, `implementation`, `import`; anything else is custom.
 //!
@@ -19,14 +20,16 @@ use std::sync::OnceLock;
 
 use crate::retained::RetainedTrees;
 use ctxgraph_core::graph::{
-    Confidence, Edge, EdgeKind, FileGraph, Node, NodeId, NodeKind, Reference, Span,
+    Confidence, Edge, EdgeKind, FileGraph, Node, NodeId, NodeKind, Receiver, Reference, Span,
 };
 use ctxgraph_core::traits::Extractor;
 use ctxgraph_core::{Error, Result};
 use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator};
 
 /// Bumped whenever the extraction logic changes output for the same query.
-const REVISION: u32 = 1;
+const REVISION: u32 = 2;
+/// How the built-in languages write the object a method runs on.
+const ENCLOSING_OBJECTS: &[&str] = &["self", "this", "cls", "super", "super()"];
 /// Hex digits of the query hash in an extractor version.
 const QUERY_HASH_DIGITS: usize = 12;
 
@@ -44,6 +47,11 @@ pub struct LanguageSpec {
     pub expand_to: &'static [&'static str],
     /// Tells this language from others sharing an extension, by content.
     pub recognizes: Option<fn(&[u8]) -> bool>,
+    /// Node kinds of a member access (`a.b`), whose first child is what the
+    /// member belongs to.
+    pub member_access: &'static [&'static str],
+    /// What calling a member says about its target.
+    pub member_receiver: Receiver,
 }
 
 /// Extracts nodes, containment edges and references with a tags query.
@@ -123,6 +131,7 @@ struct ScopeCapture {
 struct RefCapture {
     kind: EdgeKind,
     name: String,
+    receiver: Receiver,
     /// Byte range of the captured reference node.
     range: (usize, usize),
     line: u64,
@@ -143,6 +152,14 @@ impl Extractor for QueryExtractor {
 
     fn recognizes(&self, source: &[u8]) -> bool {
         self.spec.recognizes.is_some_and(|matches| matches(source))
+    }
+
+    /// No built-in language starts like a markup document; Qt translations
+    /// are XML named `.ts`.
+    fn rejects(&self, source: &[u8]) -> bool {
+        let start = source.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(source);
+        let start = start.trim_ascii_start();
+        start.starts_with(b"<?xml") || start.starts_with(b"<!DOCTYPE")
     }
 
     fn prepare(&self) -> Result<()> {
@@ -206,12 +223,18 @@ impl QueryExtractor {
         while let Some(found) = matches.next() {
             let mut role = None;
             let mut name = None;
-            let mut prefix = None;
+            let mut prefix: Option<String> = None;
             for capture in found.captures() {
                 let capture_name = names[capture.index as usize];
                 match capture_name {
                     "name" => name = Some(capture.node),
-                    "local.scope" => prefix = Some(text(capture.node)),
+                    "local.scope" => {
+                        let scope = text(capture.node);
+                        prefix = Some(match prefix {
+                            Some(outer) => format!("{outer}{}{scope}", self.spec.separator),
+                            None => scope,
+                        });
+                    }
                     _ if capture_name.starts_with("definition.")
                         || capture_name.starts_with("reference.")
                         || capture_name.starts_with("scope.") =>
@@ -258,6 +281,7 @@ impl QueryExtractor {
                 });
             } else if let Some(kind) = role.strip_prefix("reference.") {
                 let kind = edge_kind(kind);
+                let found_name = name;
                 let raw = text(name);
                 let name = if kind == EdgeKind::Imports {
                     import_stem(&raw)
@@ -265,8 +289,14 @@ impl QueryExtractor {
                     raw
                 };
                 if !name.is_empty() {
+                    let receiver = if kind == EdgeKind::Calls {
+                        self.receiver(found_name, &text)
+                    } else {
+                        Receiver::None
+                    };
                     references.push(RefCapture {
                         kind,
+                        receiver,
                         name,
                         range: (node.start_byte(), node.end_byte()),
                         line: node.start_position().row as u64 + 1,
@@ -275,6 +305,33 @@ impl QueryExtractor {
             }
         }
         (definitions.into_values().collect(), scopes, references)
+    }
+
+    /// What the call of `name` is made on.
+    fn receiver<'tree>(
+        &self,
+        name: tree_sitter::Node<'tree>,
+        text: &impl Fn(tree_sitter::Node<'tree>) -> String,
+    ) -> Receiver {
+        let mut member = name;
+        // `value.cast<int>()` wraps the name in a template node.
+        while let Some(parent) = member.parent()
+            && parent.start_byte() == name.start_byte()
+        {
+            member = parent;
+        }
+        let Some(object) = member
+            .parent()
+            .filter(|parent| self.spec.member_access.contains(&parent.kind()))
+            .and_then(|access| access.named_child(0))
+        else {
+            return Receiver::None;
+        };
+        if ENCLOSING_OBJECTS.contains(&text(object).as_str()) {
+            Receiver::None
+        } else {
+            self.spec.member_receiver
+        }
     }
 
     fn expand<'tree>(&self, node: tree_sitter::Node<'tree>) -> tree_sitter::Node<'tree> {
@@ -640,11 +697,13 @@ impl<'a> Builder<'a> {
                 from.clone(),
                 reference.name.clone(),
                 reference.kind.to_string(),
+                reference.receiver,
             )) {
                 graph.references.push(Reference {
                     from,
                     name: reference.name,
                     kind: reference.kind,
+                    receiver: reference.receiver,
                     line: reference.line,
                 });
             }

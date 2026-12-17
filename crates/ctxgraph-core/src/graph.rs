@@ -1,5 +1,6 @@
 //! Code graph: nodes and edges extracted from source files.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -249,6 +250,44 @@ pub enum Enrichment {
     Contribution(Contribution),
 }
 
+/// What a call is made on, as far as the call itself shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PartialOrd, Ord, Hash)]
+pub enum Receiver {
+    /// Nothing, a qualifier (`Parser::new()`) or the enclosing object
+    /// (`self.parse()`).
+    #[default]
+    None,
+    /// A value of unknown type, in a language where only methods are called
+    /// this way (`tokens.len()` in Rust).
+    Value,
+    /// A value or a module, whose functions are called the same way
+    /// (`os.getcwd()` in Python).
+    ValueOrModule,
+}
+
+impl Receiver {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Value => "value",
+            Self::ValueOrModule => "value_or_module",
+        }
+    }
+
+    /// The inverse of [`Receiver::name`]; unknown names mean `None`.
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "value" => Self::Value,
+            "value_or_module" => Self::ValueOrModule,
+            _ => Self::None,
+        }
+    }
+
+    fn can_reach(self, target: &NodeKind) -> bool {
+        self != Self::Value || matches!(target, NodeKind::Method | NodeKind::Custom(_))
+    }
+}
+
 /// A use of a name whose definition may be in another file, such as a call
 /// or an import. Resolved against nodes by name when the graph is queried.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,6 +295,7 @@ pub struct Reference {
     pub from: NodeId,
     pub name: String,
     pub kind: EdgeKind,
+    pub receiver: Receiver,
     pub line: u64,
 }
 
@@ -359,7 +399,155 @@ pub struct ReferenceRules {
     /// More candidates than this in the deciding scope leaves the
     /// reference ambiguous.
     pub max_candidates: usize,
+    /// Method names that usually belong to a library type (`len`, `get`):
+    /// called on a value of unknown type they are never linked.
+    pub library_methods: BTreeSet<String>,
 }
+
+/// Methods of the standard collections, strings, iterators and files of the
+/// built-in languages, and of the DOM.
+pub const LIBRARY_METHODS: &[&str] = &[
+    "len",
+    "size",
+    "length",
+    "count",
+    "capacity",
+    "empty",
+    "is_empty",
+    "isEmpty",
+    "begin",
+    "end",
+    "cbegin",
+    "cend",
+    "rbegin",
+    "rend",
+    "front",
+    "back",
+    "first",
+    "last",
+    "at",
+    "push",
+    "pop",
+    "push_back",
+    "pop_back",
+    "push_front",
+    "pop_front",
+    "emplace",
+    "emplace_back",
+    "insert",
+    "append",
+    "extend",
+    "add",
+    "remove",
+    "erase",
+    "delete",
+    "clear",
+    "reserve",
+    "resize",
+    "get",
+    "get_mut",
+    "set",
+    "has",
+    "contains",
+    "contains_key",
+    "includes",
+    "find",
+    "index",
+    "indexOf",
+    "entry",
+    "keys",
+    "values",
+    "items",
+    "iter",
+    "iter_mut",
+    "into_iter",
+    "next",
+    "map",
+    "filter",
+    "reduce",
+    "fold",
+    "forEach",
+    "for_each",
+    "some",
+    "every",
+    "any",
+    "all",
+    "collect",
+    "join",
+    "split",
+    "slice",
+    "splice",
+    "concat",
+    "replace",
+    "trim",
+    "strip",
+    "substr",
+    "substring",
+    "lower",
+    "upper",
+    "toString",
+    "to_string",
+    "toLowerCase",
+    "toUpperCase",
+    "c_str",
+    "data",
+    "startsWith",
+    "endsWith",
+    "starts_with",
+    "ends_with",
+    "startswith",
+    "endswith",
+    "sort",
+    "reverse",
+    "copy",
+    "clone",
+    "swap",
+    "match",
+    "test",
+    "exec",
+    "then",
+    "catch",
+    "finally",
+    "unwrap",
+    "expect",
+    "ok",
+    "err",
+    "as_ref",
+    "as_mut",
+    "as_str",
+    "as_bytes",
+    "lock",
+    "unlock",
+    "path",
+    "exists",
+    "open",
+    "close",
+    "read",
+    "write",
+    "flush",
+    "seek",
+    "encode",
+    "decode",
+    "call",
+    "apply",
+    "bind",
+    "addEventListener",
+    "removeEventListener",
+    "appendChild",
+    "removeChild",
+    "setAttribute",
+    "getAttribute",
+    "createElement",
+    "value",
+    "args",
+    "lines",
+    "chars",
+    "bytes",
+    "top",
+    "rev",
+    "chain",
+    "drain",
+];
 
 impl Default for ReferenceRules {
     fn default() -> Self {
@@ -370,6 +558,7 @@ impl Default for ReferenceRules {
                 ReferenceScope::Project,
             ],
             max_candidates: 3,
+            library_methods: LIBRARY_METHODS.iter().map(|&m| m.to_owned()).collect(),
         }
     }
 }
@@ -381,25 +570,40 @@ pub enum Resolution<'a> {
     Unresolved,
     /// The definitions it links to.
     Targets(Vec<&'a Node>),
-    /// Too many definitions in the nearest scope holding any.
-    Ambiguous { candidates: usize },
+    /// Definitions of the name exist, but nothing shows which one is meant.
+    Ambiguous {
+        candidates: usize,
+        reason: Ambiguity,
+    },
 }
 
-/// A reference whose name has too many definitions to link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ambiguity {
+    /// Too many definitions in the nearest scope holding any.
+    TooManyDefinitions,
+    /// Called on a value of unknown type by a name in
+    /// [`ReferenceRules::library_methods`].
+    LibraryMethod,
+}
+
+/// A reference that has definitions to link but no way to choose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AmbiguousReference {
     pub name: String,
     pub kind: EdgeKind,
     pub candidates: usize,
+    pub reason: Ambiguity,
 }
 
 /// Resolves a reference of `kind` made in `from` (a project-relative path
 /// with `/` separators, as stored) among `candidates`: the definitions of
 /// its name in its language family. Candidates the kind cannot point at
-/// ([`EdgeKind::can_target`]) are ignored.
+/// ([`EdgeKind::can_target`]) are ignored, and so are free functions when
+/// the call is made on a value that can only have methods.
 pub fn resolve_reference<'a>(
     from: &std::path::Path,
     kind: &EdgeKind,
+    receiver: Receiver,
     candidates: &'a [Node],
     rules: &ReferenceRules,
 ) -> Resolution<'a> {
@@ -407,7 +611,7 @@ pub fn resolve_reference<'a>(
     for scope in &rules.scopes {
         let in_scope: Vec<&Node> = candidates
             .iter()
-            .filter(|node| kind.can_target(&node.kind))
+            .filter(|node| kind.can_target(&node.kind) && receiver.can_reach(&node.kind))
             .filter(|node| match scope {
                 ReferenceScope::File => node.path == from,
                 ReferenceScope::Directory => node.path.parent() == directory,
@@ -417,9 +621,17 @@ pub fn resolve_reference<'a>(
         if in_scope.is_empty() {
             continue;
         }
-        return if in_scope.len() > rules.max_candidates {
+        let library_method =
+            receiver != Receiver::None && rules.library_methods.contains(&in_scope[0].name);
+        return if library_method {
             Resolution::Ambiguous {
                 candidates: in_scope.len(),
+                reason: Ambiguity::LibraryMethod,
+            }
+        } else if in_scope.len() > rules.max_candidates {
+            Resolution::Ambiguous {
+                candidates: in_scope.len(),
+                reason: Ambiguity::TooManyDefinitions,
             }
         } else {
             Resolution::Targets(in_scope)
@@ -463,6 +675,7 @@ mod tests {
             resolve_reference(
                 std::path::Path::new(p),
                 &EdgeKind::Calls,
+                Receiver::None,
                 &candidates,
                 &rules,
             )
@@ -475,6 +688,7 @@ mod tests {
             resolve_reference(
                 std::path::Path::new("a/x.rs"),
                 &EdgeKind::Calls,
+                Receiver::None,
                 &[],
                 &rules
             ),
@@ -490,16 +704,21 @@ mod tests {
             resolve_reference(
                 std::path::Path::new("x/main.rs"),
                 &EdgeKind::Calls,
+                Receiver::None,
                 &candidates,
                 &rules
             ),
-            Resolution::Ambiguous { candidates: 5 }
+            Resolution::Ambiguous {
+                candidates: 5,
+                reason: Ambiguity::TooManyDefinitions
+            }
         );
         // A nearer scope with few candidates still links.
         assert_eq!(
             ids(&resolve_reference(
                 std::path::Path::new("d3/n.rs"),
                 &EdgeKind::Calls,
+                Receiver::None,
                 &candidates,
                 &rules
             )),
@@ -513,6 +732,7 @@ mod tests {
             ids(&resolve_reference(
                 std::path::Path::new("x/main.rs"),
                 &EdgeKind::Calls,
+                Receiver::None,
                 &candidates,
                 &wide
             ))
@@ -534,6 +754,7 @@ mod tests {
             ids(&resolve_reference(
                 from,
                 &EdgeKind::Calls,
+                Receiver::None,
                 &candidates,
                 &rules
             )),
@@ -543,13 +764,20 @@ mod tests {
             ids(&resolve_reference(
                 from,
                 &EdgeKind::Imports,
+                Receiver::None,
                 &candidates,
                 &rules
             )),
             ["a/x.rs#map"]
         );
         assert_eq!(
-            resolve_reference(from, &EdgeKind::Inherits, &candidates, &rules),
+            resolve_reference(
+                from,
+                &EdgeKind::Inherits,
+                Receiver::None,
+                &candidates,
+                &rules
+            ),
             Resolution::Unresolved
         );
     }
@@ -560,11 +788,13 @@ mod tests {
         let file_only = ReferenceRules {
             scopes: vec![ReferenceScope::File],
             max_candidates: 3,
+            ..ReferenceRules::default()
         };
         assert_eq!(
             resolve_reference(
                 std::path::Path::new("a/y.rs"),
                 &EdgeKind::Calls,
+                Receiver::None,
                 &candidates,
                 &file_only
             ),
@@ -574,6 +804,7 @@ mod tests {
             ids(&resolve_reference(
                 std::path::Path::new("a/x.rs"),
                 &EdgeKind::Calls,
+                Receiver::None,
                 &candidates,
                 &file_only
             )),
@@ -592,5 +823,35 @@ mod tests {
         assert_eq!(Score::from_thousandths(1001), None);
         assert_eq!(Score::from_thousandths(800), Score::new(0.8));
         assert_eq!(Score::new(0.8).unwrap().to_string(), "0.80");
+    }
+
+    #[test]
+    fn a_call_on_a_value_links_to_methods_unless_a_library_type_may_have_them() {
+        let rules = ReferenceRules::default();
+        let method = |name: &str| Node {
+            kind: NodeKind::Method,
+            ..def("b/z.rs", name)
+        };
+        let resolve = |receiver, candidates: &[Node]| match resolve_reference(
+            std::path::Path::new("a/x.rs"),
+            &EdgeKind::Calls,
+            receiver,
+            candidates,
+            &rules,
+        ) {
+            Resolution::Targets(found) => format!("{} linked", found.len()),
+            Resolution::Ambiguous { candidates, reason } => format!("{candidates} {reason:?}"),
+            Resolution::Unresolved => "unresolved".to_owned(),
+        };
+        let decode = [method("decode_row"), def("c/w.rs", "decode_row")];
+        assert_eq!(resolve(Receiver::None, &decode), "2 linked");
+        assert_eq!(resolve(Receiver::Value, &decode), "1 linked");
+        assert_eq!(resolve(Receiver::ValueOrModule, &decode), "2 linked");
+        assert_eq!(resolve(Receiver::Value, &decode[1..]), "unresolved");
+        assert_eq!(resolve(Receiver::None, &[method("len")]), "1 linked");
+        assert_eq!(
+            resolve(Receiver::Value, &[method("len")]),
+            "1 LibraryMethod"
+        );
     }
 }

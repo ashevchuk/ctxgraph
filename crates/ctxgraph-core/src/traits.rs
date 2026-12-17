@@ -288,6 +288,13 @@ pub trait Extractor: Send + Sync {
         false
     }
 
+    /// Whether `source` is certainly not this extractor's language, so the
+    /// file stays out of the graph unless another extractor claims it.
+    fn rejects(&self, source: &[u8]) -> bool {
+        let _ = source;
+        false
+    }
+
     fn extract(&self, path: &Path, source: &[u8]) -> Result<FileGraph>;
 
     /// Does expensive setup now (such as compiling a query) and reports
@@ -321,6 +328,10 @@ impl<T: Extractor + ?Sized> Extractor for std::sync::Arc<T> {
 
     fn recognizes(&self, source: &[u8]) -> bool {
         (**self).recognizes(source)
+    }
+
+    fn rejects(&self, source: &[u8]) -> bool {
+        (**self).rejects(source)
     }
 
     fn extract(&self, path: &Path, source: &[u8]) -> Result<FileGraph> {
