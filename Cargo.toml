@@ -71,6 +71,15 @@ module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
 
+# Full debug info is about 95% of a test binary, mostly wasmtime's. Line
+# tables keep file and line in backtraces; CARGO_PROFILE_DEV_DEBUG=full
+# brings variables back for a debugger.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = true
 codegen-units = 1

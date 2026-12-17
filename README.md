@@ -159,6 +159,16 @@ they run the process plugins with Python 3. Design decisions are recorded
 in the [design document](docs/plans/2026-12-12-ctxgraph-design.md); a
 change of behavior goes there first.
 
+To keep `target/` small:
+
+- Run one test file with `cargo test --workspace --test cli`, not
+  `cargo test -p ctxgraph-cli`: `-p` selects other dependency features, so
+  wasmtime and cranelift are built and kept a second time.
+- Run `cargo clean` after upgrading Rust or dependencies; cargo does not
+  remove the old versions' artifacts.
+- Development builds carry line tables only, and none for dependencies.
+  For a debugger, build with `CARGO_PROFILE_DEV_DEBUG=full`.
+
 ## Documents
 
 - [Design](docs/plans/2026-12-12-ctxgraph-design.md)
