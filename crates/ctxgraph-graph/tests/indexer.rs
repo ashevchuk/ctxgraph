@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use ctxgraph_core::Result;
 use ctxgraph_core::graph::{
     AmbiguousReference, Direction, Edge, EdgeKind, FileGraph, FileLinks, FileRecord, GraphOverview,
-    GraphStats, Node, NodeId,
+    GraphStats, Node, NodeId, NodeKind,
 };
 use ctxgraph_core::traits::{Extractor, GraphStore};
 use ctxgraph_graph::index::{
@@ -483,4 +483,50 @@ fn dot_segments_never_lead_out_of_the_project() {
         relative_path(&root, &root.join("src/../lib.rs")),
         Some(PathBuf::from("lib.rs"))
     );
+}
+
+#[test]
+fn a_header_is_read_as_the_language_of_its_content() {
+    let project = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store =
+        SqliteGraphStore::open(&data.path().join("g.sqlite"), &StoreOptions::default()).unwrap();
+    let path = project.path().join("shape.h");
+    let indexer = |languages: &[&str]| {
+        let extractors = languages
+            .iter()
+            .map(|l| Box::new(builtin(l).unwrap().unwrap()) as Box<dyn Extractor>)
+            .collect();
+        let options = IndexOptions {
+            max_file_bytes: 1 << 20,
+        };
+        Indexer::new(project.path(), &store, extractors, options)
+    };
+    let language = || store.file(Path::new("shape.h")).unwrap().unwrap().language;
+    let both = indexer(&["c", "cpp"]);
+
+    std::fs::write(&path, "struct shape { int area; };\n").unwrap();
+    both.update_file(&path).unwrap();
+    assert_eq!(language(), "c");
+
+    let class = "class Shape {\n public:\n  int area() { return 1; }\n};\n";
+    std::fs::write(&path, class).unwrap();
+    both.update_file(&path).unwrap();
+    assert_eq!(language(), "cpp");
+    let names: Vec<String> = store
+        .nodes_in_file(Path::new("shape.h"))
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.kind != NodeKind::File)
+        .map(|n| format!("{} {}", n.kind, n.qualified_name))
+        .collect();
+    assert_eq!(names, ["type Shape", "method Shape::area"]);
+
+    // An unchanged file moves to the other language with the configuration.
+    let only_c = indexer(&["c"]);
+    assert_eq!(only_c.update_file(&path).unwrap(), FileOutcome::Extracted);
+    assert_eq!(language(), "c");
+    assert_eq!(both.update_file(&path).unwrap(), FileOutcome::Extracted);
+    assert_eq!(both.update_file(&path).unwrap(), FileOutcome::Unchanged);
+    assert_eq!(language(), "cpp");
 }

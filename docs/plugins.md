@@ -99,7 +99,10 @@ nothing. Policies run on every hook call, so keep them cheap.
 
 **extractor**: `info()` returns the plugin's extractor version and file
 extensions; `extract(path, source)` gets a path relative to the project
-root and the file's bytes, and returns:
+root and the file's bytes. When several extractors claim an extension, the
+first one listed in `graph.languages` takes the file, except that the
+built-in `cpp` takes every `.h` file it recognizes as C++: list a plugin
+for such files instead of `cpp`, not before it. `extract` returns:
 
 - nodes, each with a `key` unique in the file, an optional `parent` key,
   a kind (`module`, `type`, `function`, `method`, `constant`, `variable`

@@ -270,6 +270,14 @@ pub trait Extractor: Send + Sync {
 
     fn extensions(&self) -> &[&str];
 
+    /// Whether `source` is certainly this extractor's language. Decides
+    /// between extractors that claim the same extension; when none
+    /// recognizes the content, the first one listed takes the file.
+    fn recognizes(&self, source: &[u8]) -> bool {
+        let _ = source;
+        false
+    }
+
     fn extract(&self, path: &Path, source: &[u8]) -> Result<FileGraph>;
 
     /// Does expensive setup now (such as compiling a query) and reports
@@ -299,6 +307,10 @@ impl<T: Extractor + ?Sized> Extractor for std::sync::Arc<T> {
 
     fn extensions(&self) -> &[&str] {
         (**self).extensions()
+    }
+
+    fn recognizes(&self, source: &[u8]) -> bool {
+        (**self).recognizes(source)
     }
 
     fn extract(&self, path: &Path, source: &[u8]) -> Result<FileGraph> {

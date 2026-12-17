@@ -882,6 +882,47 @@ within 10% of the prototype except ctxgraph's first number (2.6 for 2.9).
 The overview of a project with 1472 files takes 302 ms (p50, whole
 process), of one with 316 files 121 ms.
 
+### 5.14 The language of a `.h` file
+
+An extension names the extractor, except `.h`, which C and C++ share. Read
+as C, a C++ class becomes a function named after a word in its body, and
+its methods become calls, so the definitions, the links to them and the
+parts of the project are wrong.
+
+- Several extractors may claim an extension. The first one that recognizes
+  the content takes the file (`Extractor::recognizes`, by default no);
+  when none does, the first one listed in `graph.languages`. C and C++ both
+  claim `.h`, and C++ recognizes C++. With only one of them configured, it
+  takes every `.h`.
+- C++ is recognized by what C cannot contain, outside comments, literals
+  and macro definitions: `class` or `namespace` before a name, `template <`,
+  `using` before a name, a name qualified with `::`, an access specifier, a
+  reference to a constant (`const Type &`), an `enum` with a type (C23 has
+  it too, but the C grammar does not read it), a standard header without
+  extension (`<string>`). `extern "C"` and
+  `__cplusplus` are no sign of it: they stand in headers written for C. A
+  header for both languages with C++ in an `#ifdef __cplusplus` block counts
+  as C++, whose grammar reads the C part too.
+- The text is scanned, not parsed: the choice is made for every `.h` in
+  every index run, before it is known whether the file changed. Parsing as
+  both languages and comparing errors would cost two parses, and macros
+  cause errors in both.
+- The extractor's version is stored with the file, so headers indexed as
+  the wrong language are extracted again by the next index run.
+
+A C++ header with none of these signs (a plain `struct` with member
+functions) is still read as C.
+
+**Checks.** A test per sign and per construct that only looks like one;
+the Rust result on C and C++ projects compared with which grammar parses
+the header with fewer errors.
+
+**Measured.** Of 781 `.h` files in seven projects, 528 of those read as C
+and 3 of those read as C++ parse equally well in both grammars. Where one
+grammar gives fewer errors, the choice agrees with it for 236 files and
+differs for 14: one page of documentation read as C++, and 13 files read
+as C, nearly all of them C whose macros the C grammar cannot read.
+
 ## 6. The manifest (core requirement)
 
 Every `Replace` includes a manifest. Required fields:

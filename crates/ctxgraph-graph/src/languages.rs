@@ -29,6 +29,27 @@ pub const BUILTIN_LANGUAGES: &[&str] = &[
 #[cfg(any(feature = "lang-c", feature = "lang-cpp"))]
 const C_FAMILY_EXPAND: &[&str] = &["function_definition"];
 
+#[cfg(feature = "lang-typescript")]
+fn typescript_spec(tsx: bool) -> crate::extract::LanguageSpec {
+    let (name, extensions, language): (_, &[_], _) = if tsx {
+        ("tsx", &["tsx"], tree_sitter_typescript::LANGUAGE_TSX)
+    } else {
+        (
+            "typescript",
+            &["ts", "mts", "cts"],
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+        )
+    };
+    crate::extract::LanguageSpec {
+        name,
+        extensions,
+        language: language.into(),
+        separator: ".",
+        expand_to: &[],
+        recognizes: None,
+    }
+}
+
 /// The default query and language for `name`, if built in.
 pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)> {
     #[allow(unused_imports)]
@@ -44,6 +65,7 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 language: tree_sitter_c::LANGUAGE.into(),
                 separator: "::",
                 expand_to: C_FAMILY_EXPAND,
+                recognizes: None,
             },
             query(&[tree_sitter_c::TAGS_QUERY, include_str!("../queries/c.scm")]),
         )),
@@ -51,10 +73,11 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
         "cpp" => Some((
             LanguageSpec {
                 name: "cpp",
-                extensions: &["cc", "cpp", "cxx", "c++", "hh", "hpp", "hxx", "h++"],
+                extensions: &["cc", "cpp", "cxx", "c++", "hh", "hpp", "hxx", "h++", "h"],
                 language: tree_sitter_cpp::LANGUAGE.into(),
                 separator: "::",
                 expand_to: C_FAMILY_EXPAND,
+                recognizes: Some(crate::header::is_cpp),
             },
             query(&[
                 tree_sitter_cpp::TAGS_QUERY,
@@ -69,6 +92,7 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 language: tree_sitter_python::LANGUAGE.into(),
                 separator: ".",
                 expand_to: &[],
+                recognizes: None,
             },
             query(&[
                 tree_sitter_python::TAGS_QUERY,
@@ -76,27 +100,14 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
             ]),
         )),
         #[cfg(feature = "lang-typescript")]
-        "typescript" | "tsx" => {
-            let tsx = name == "tsx";
-            Some((
-                LanguageSpec {
-                    name: if tsx { "tsx" } else { "typescript" },
-                    extensions: if tsx { &["tsx"] } else { &["ts", "mts", "cts"] },
-                    language: if tsx {
-                        tree_sitter_typescript::LANGUAGE_TSX.into()
-                    } else {
-                        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
-                    },
-                    separator: ".",
-                    expand_to: &[],
-                },
-                query(&[
-                    tree_sitter_javascript::TAGS_QUERY,
-                    tree_sitter_typescript::TAGS_QUERY,
-                    include_str!("../queries/typescript.scm"),
-                ]),
-            ))
-        }
+        "typescript" | "tsx" => Some((
+            typescript_spec(name == "tsx"),
+            query(&[
+                tree_sitter_javascript::TAGS_QUERY,
+                tree_sitter_typescript::TAGS_QUERY,
+                include_str!("../queries/typescript.scm"),
+            ]),
+        )),
         #[cfg(feature = "lang-javascript")]
         "javascript" => Some((
             LanguageSpec {
@@ -105,6 +116,7 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 language: tree_sitter_javascript::LANGUAGE.into(),
                 separator: ".",
                 expand_to: &[],
+                recognizes: None,
             },
             query(&[
                 tree_sitter_javascript::TAGS_QUERY,
@@ -119,6 +131,7 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 language: tree_sitter_rust::LANGUAGE.into(),
                 separator: "::",
                 expand_to: &[],
+                recognizes: None,
             },
             query(&[
                 tree_sitter_rust::TAGS_QUERY,

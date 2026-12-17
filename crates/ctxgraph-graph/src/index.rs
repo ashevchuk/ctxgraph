@@ -63,7 +63,7 @@ pub struct Indexer<'a> {
     root: PathBuf,
     store: &'a dyn GraphStore,
     extractors: Vec<Box<dyn Extractor>>,
-    by_extension: HashMap<String, usize>,
+    by_extension: HashMap<String, Vec<usize>>,
     options: IndexOptions,
 }
 
@@ -85,19 +85,21 @@ impl std::fmt::Debug for Indexer<'_> {
 }
 
 impl<'a> Indexer<'a> {
-    /// When two extractors claim an extension, the first one listed wins.
+    /// When several extractors claim an extension, the first one that
+    /// recognizes a file's content takes it, else the first one listed.
     pub fn new(
         root: impl Into<PathBuf>,
         store: &'a dyn GraphStore,
         extractors: Vec<Box<dyn Extractor>>,
         options: IndexOptions,
     ) -> Self {
-        let mut by_extension = HashMap::new();
+        let mut by_extension: HashMap<String, Vec<usize>> = HashMap::new();
         for (index, extractor) in extractors.iter().enumerate() {
             for extension in extractor.extensions() {
                 by_extension
                     .entry(extension.to_ascii_lowercase())
-                    .or_insert(index);
+                    .or_default()
+                    .push(index);
             }
         }
         Self {
@@ -119,11 +121,25 @@ impl<'a> Indexer<'a> {
         relative_path(&self.root, path)
     }
 
-    fn extractor_for(&self, relative: &Path) -> Option<&dyn Extractor> {
-        let extension = relative.extension()?.to_string_lossy().to_ascii_lowercase();
-        self.by_extension
-            .get(&extension)
-            .map(|&i| self.extractors[i].as_ref())
+    /// Extractors claiming the file's extension, in the order listed.
+    fn claimants(&self, relative: &Path) -> &[usize] {
+        relative
+            .extension()
+            .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+            .and_then(|extension| self.by_extension.get(&extension))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn extractor_for(&self, relative: &Path, source: &[u8]) -> Option<&dyn Extractor> {
+        let claimants = self.claimants(relative);
+        let chosen = match claimants {
+            [] | [_] => claimants.first(),
+            several => several
+                .iter()
+                .find(|&&i| self.extractors[i].recognizes(source))
+                .or(several.first()),
+        };
+        chosen.map(|&i| self.extractors[i].as_ref())
     }
 
     /// Files an extractor handles, relative to the root, in name order.
@@ -138,7 +154,7 @@ impl<'a> Indexer<'a> {
             .filter_map(std::result::Result::ok)
             .filter(|entry| entry.file_type().is_some_and(|t| t.is_file()))
             .filter_map(|entry| self.relative(entry.path()))
-            .filter(|relative| self.extractor_for(relative).is_some())
+            .filter(|relative| !self.claimants(relative).is_empty())
             .collect()
     }
 
@@ -147,9 +163,9 @@ impl<'a> Indexer<'a> {
         let Some(relative) = self.relative(path) else {
             return Ok(FileOutcome::NotIndexed);
         };
-        let Some(extractor) = self.extractor_for(&relative) else {
+        if self.claimants(&relative).is_empty() {
             return Ok(FileOutcome::NotIndexed);
-        };
+        }
         let absolute = self.root.join(&relative);
         let unindexable = |outcome: FileOutcome| -> Result<FileOutcome> {
             // A file that was indexed before but no longer qualifies leaves.
@@ -177,6 +193,9 @@ impl<'a> Indexer<'a> {
         if source.contains(&0) {
             return unindexable(FileOutcome::Binary);
         }
+        let Some(extractor) = self.extractor_for(&relative, &source) else {
+            return Ok(FileOutcome::NotIndexed);
+        };
         let hash = blake3::hash(&source).to_hex().to_string();
         if let Some(recorded) = self.store.file(&relative)?
             && recorded.content_hash == hash

@@ -369,51 +369,53 @@ impl Setup {
             .collect()
     }
 
-    /// The extractor for `path`'s language, if one of `graph.languages`
-    /// handles its extension. Only that extractor's query is compiled.
-    fn extractor_for(
+    /// The extractors among `graph.languages` that claim `path`'s
+    /// extension, in that order. A plugin listed after a built-in one is
+    /// not loaded to ask.
+    fn extractors_for(
         &self,
         registries: &Registries,
         path: &Path,
-    ) -> Result<Option<Box<dyn Extractor>>> {
+    ) -> Result<Vec<Box<dyn Extractor>>> {
+        let mut claimants: Vec<Box<dyn Extractor>> = Vec::new();
         let Some(extension) = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
         else {
-            return Ok(None);
+            return Ok(claimants);
         };
         let config = &self.resolved.config;
         for language in &config.graph.languages {
             match builtin_spec(language) {
                 Some((spec, _)) if spec.extensions.contains(&extension.as_str()) => {
-                    return registries.extractors.build(language, config).map(Some);
+                    claimants.push(registries.extractors.build(language, config)?);
                 }
-                Some(_) => {}
                 // A plugin's extensions are known only once it is loaded.
-                None => {
+                None if claimants.is_empty() => {
                     let extractor = registries.extractors.build(language, config)?;
                     if extractor.extensions().contains(&extension.as_str()) {
-                        return Ok(Some(extractor));
+                        claimants.push(extractor);
                     }
                 }
+                _ => {}
             }
         }
-        Ok(None)
+        Ok(claimants)
     }
 
     /// Brings one changed file's graph up to date, or queues it for a
-    /// running indexer. Builds only that file's extractor, unless the queue
-    /// already holds files, which may be of any language.
+    /// running indexer. Builds only the extractors for that file's extension,
+    /// unless the queue already holds files, which may be of any language.
     pub fn file_changed(&self, registries: &Registries, path: &Path) -> Result<EditOutcome> {
         let files = self.lock_files();
         let extractors = if files.has_queued() {
             self.extractors(registries)?
         } else {
-            match self.extractor_for(registries, path)? {
-                Some(extractor) => vec![extractor],
-                None => return Ok(EditOutcome::Applied(FileOutcome::NotIndexed)),
-            }
+            self.extractors_for(registries, path)?
         };
+        if extractors.is_empty() {
+            return Ok(EditOutcome::Applied(FileOutcome::NotIndexed));
+        }
         self.file_changed_with(extractors, &self.open_graph_store()?, path)
     }
 

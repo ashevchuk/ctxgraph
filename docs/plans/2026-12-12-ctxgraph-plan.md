@@ -200,3 +200,10 @@ starts.
    command documented.
 3. Check: the design's table reproduced within 10%; 1500 files answered
    within 500 ms in a release build.
+
+### The language of a `.h` file (design 5.14)
+
+1. `Extractor::recognizes`, the C++ signs, the choice in the indexer and
+   after an edit. Check: tests per sign and look-alike; a header switches
+   language when an edit adds a class; headers of C and C++ projects
+   compared with the number of parse errors in both grammars.

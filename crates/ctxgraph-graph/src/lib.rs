@@ -2,6 +2,8 @@
 
 pub mod community;
 pub mod extract;
+#[cfg(feature = "lang-cpp")]
+mod header;
 pub mod index;
 pub mod languages;
 pub mod lock;

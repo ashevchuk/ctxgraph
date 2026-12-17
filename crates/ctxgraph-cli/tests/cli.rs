@@ -742,6 +742,32 @@ fn an_edit_updates_the_graph() {
     assert_eq!(env.error_log(), Vec::<String>::new());
 }
 
+#[test]
+fn an_edit_that_makes_a_header_cpp_changes_its_language() {
+    let env = code_env();
+    let file = env.project.join("shape.h");
+    std::fs::write(&file, "struct shape { int area; };\n").unwrap();
+    env.run(&["index"]);
+
+    let content = "class Shape {\n public:\n  int area() { return 1; }\n};\n";
+    std::fs::write(&file, content).unwrap();
+    let payload = serde_json::json!({
+        "session_id": "s-1",
+        "cwd": env.project,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Write",
+        "tool_input": {"file_path": file, "content": content},
+        "tool_response": {"type": "update", "filePath": file, "content": content},
+        "tool_use_id": "toolu_w"
+    });
+    assert_eq!(env.hook(payload.to_string().into_bytes()), "");
+    assert_eq!(
+        env.run(&["graph", "outline", "shape.h"]),
+        "L1-4  type Shape\nL3-3    method Shape::area\n"
+    );
+    assert_eq!(env.error_log(), Vec::<String>::new());
+}
+
 /// A Rust file over the trim threshold: a struct with many methods.
 fn large_rust_source() -> String {
     let mut source = String::from("pub struct Engine {\n    count: usize,\n}\n\nimpl Engine {\n");

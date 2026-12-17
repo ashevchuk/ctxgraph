@@ -42,6 +42,8 @@ pub struct LanguageSpec {
     /// declarator) spans its closest ancestor of these kinds, so the body
     /// is inside it.
     pub expand_to: &'static [&'static str],
+    /// Tells this language from others sharing an extension, by content.
+    pub recognizes: Option<fn(&[u8]) -> bool>,
 }
 
 /// Extracts nodes, containment edges and references with a tags query.
@@ -137,6 +139,10 @@ impl Extractor for QueryExtractor {
 
     fn extensions(&self) -> &[&str] {
         self.spec.extensions
+    }
+
+    fn recognizes(&self, source: &[u8]) -> bool {
+        self.spec.recognizes.is_some_and(|matches| matches(source))
     }
 
     fn prepare(&self) -> Result<()> {
