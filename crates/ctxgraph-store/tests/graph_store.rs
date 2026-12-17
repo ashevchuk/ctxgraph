@@ -351,3 +351,48 @@ fn limits_beyond_what_sqlite_holds_mean_no_limit() {
     assert_eq!(store.find_by_name("parse", usize::MAX).unwrap().len(), 1);
     assert_eq!(store.overview(usize::MAX).unwrap().largest_files.len(), 2);
 }
+
+#[test]
+fn file_links_damp_definitions_used_by_many_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    let calls = |path: &str, names: &[&str]| FileGraph {
+        nodes: vec![node(path, "run", NodeKind::Function, (1, 9))],
+        references: names
+            .iter()
+            .map(|name| Reference {
+                from: id(&format!("{path}#run")),
+                name: (*name).to_owned(),
+                kind: EdgeKind::Calls,
+                line: 2,
+            })
+            .collect(),
+        ..FileGraph::default()
+    };
+    let defines = |path: &str, names: &[&str]| FileGraph {
+        nodes: names
+            .iter()
+            .map(|name| node(path, name, NodeKind::Function, (1, 9)))
+            .collect(),
+        ..FileGraph::default()
+    };
+    for (path, graph) in [
+        ("b/user.rs", calls("b/user.rs", &["helper", "missing"])),
+        ("a/user.rs", calls("a/user.rs", &["helper", "twice"])),
+        ("c/one.rs", defines("c/one.rs", &["helper", "twice"])),
+        ("d/two.rs", defines("d/two.rs", &["twice"])),
+    ] {
+        store.replace_file(&record(path, "h"), &graph).unwrap();
+    }
+
+    let found = store.file_links().unwrap();
+    let files: Vec<&str> = found.files.iter().map(|f| f.to_str().unwrap()).collect();
+    assert_eq!(files, ["a/user.rs", "b/user.rs", "c/one.rs", "d/two.rs"]);
+    let links: Vec<(usize, usize, f64)> = found
+        .links
+        .iter()
+        .map(|l| (l.from, l.to, (l.weight * 1000.0).round()))
+        .collect();
+    // `helper` has two users, `twice` two definitions.
+    assert_eq!(links, [(0, 2, 1207.0), (0, 3, 500.0), (1, 2, 707.0)]);
+}

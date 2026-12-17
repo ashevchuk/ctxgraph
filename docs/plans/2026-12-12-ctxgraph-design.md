@@ -813,6 +813,75 @@ within 300 ms; a live compaction in Claude Code.
 31 files; a budget over 6000 bytes names no more of them, 4000 bytes 15.
 A 20.7 MB transcript takes 150 ms (p50, whole hook process).
 
+### 5.13 Communities (phase 7)
+
+The overview lists languages, sizes and most referenced definitions, but not
+which parts a project consists of. Directories answer that only where the
+project is laid out by subject. Communities are groups of files that use
+each other more than the rest, found from the resolved graph.
+
+**Evidence.** Seven projects (mostly C, C++, TypeScript or Rust; 109 to 412
+files) were grouped and compared with their git history: files changed in
+one commit should share a group. Lift is how much more often they do than
+any two files; the second number counts only files in different
+directories, where directories say nothing.
+
+| Project | Directories | Louvain | Louvain, common targets damped |
+|---|---|---|---|
+| FTXUI | 2.2 | 2.3 / 2.2 | 2.8 / 2.5 |
+| cgminer | 2.5 | 7.3 / 2.3 | 7.2 / 4.0 |
+| ctxgraph | 5.3 | 2.8 / 2.7 | 2.9 / 2.8 |
+| eebox | 0.8 | 1.7 / 1.8 | 2.2 / 2.4 |
+| pulseview | 4.1 | 2.8 / 2.1 | 4.4 / 4.4 |
+| simcpu | 0.9 | 2.1 / 2.2 | 2.5 / 2.7 |
+| wiki | 2.4 | 2.2 / 2.1 | 3.5 / 3.5 |
+
+- Communities add most where directories are flat (eebox, simcpu) and link
+  files across directories everywhere. In a project split into small
+  directories by subject (ctxgraph) directories remain the better guide,
+  so communities are shown with their directories, not instead of them.
+- Label propagation is rejected: in four of the seven projects it put
+  about nine files in ten or more into one group.
+- Removing 2% of the edges changes the grouping somewhat (adjusted Rand
+  index 0.67 to 1.0), so a community has no lasting identity: it is named by
+  its files, and its number is valid only within one answer.
+
+**Method.** Nodes are files, since calls inside a file say nothing about
+the project's parts. A resolved reference between two files weighs one over
+its number of targets, divided by the square root of how often the target is
+used, so that a helper used everywhere does not pull everything together;
+other edges between files weigh one. Louvain is implemented here (petgraph
+has none, a further dependency is not needed), in path order and without
+randomness, so the same graph always gives the same answer.
+
+**Interfaces.**
+
+- `graph overview` gains a "Parts" list: per community its size, main
+  directories, most central files and the communities it uses most. Groups
+  under three files are counted, not listed; communities left out by the
+  limit are counted too.
+- `graph community <file>` (MCP `graph_community`) lists the files of one
+  file's community, most central first: what to look at together with it.
+- The trait `CommunityDetector` (weighted file graph to groups), registered
+  like other components; configuration `graph.community_detector`
+  (`"louvain"`), options `resolution` (1.0) in
+  `[components.community.louvain]`.
+- Computed when asked and not stored: nothing to migrate or invalidate.
+
+**Checks.** A fixture with two clusters joined by one shared helper; a
+property test that every file is in exactly one group and the answer does
+not depend on the order of input; the table above, measured on a prototype,
+reproduced by the Rust implementation within 10%; a graph of 1500 files
+answered within 500 ms.
+
+**Measured.** The implementation visits files in path order where the
+prototype shuffled them, so the groups differ slightly, at the same
+modularity (within 1.5%). Its lift, in the order of the table: 2.7 / 2.6,
+7.2 / 4.0, 2.6 / 2.6, 2.4 / 2.5, 4.4 / 4.0, 2.7 / 2.8, 3.7 / 3.8. All are
+within 10% of the prototype except ctxgraph's first number (2.6 for 2.9).
+The overview of a project with 1472 files takes 302 ms (p50, whole
+process), of one with 316 files 121 ms.
+
 ## 6. The manifest (core requirement)
 
 Every `Replace` includes a manifest. Required fields:

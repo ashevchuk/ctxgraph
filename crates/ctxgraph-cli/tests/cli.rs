@@ -940,6 +940,22 @@ fn graph_commands_answer_from_the_index() {
         "{overview}"
     );
 
+    assert!(
+        overview.ends_with(
+            "Parts (files that use each other most):\n  \
+             3 files in groups of fewer than 3, not listed\n"
+        ),
+        "{overview}"
+    );
+    let community = env.run(&["graph", "community", "src/main.rs"]);
+    assert!(community.ends_with(":\n  src/parser.rs\n"), "{community}");
+    let alone = env.run(&["graph", "community", "util.c"]);
+    assert_eq!(alone, "util.c belongs together with no other file.\n");
+    env.cmd()
+        .args(["graph", "community", "nope.rs"])
+        .assert()
+        .failure();
+
     // Two functions are named main; the file node src/main.rs is not a
     // third candidate.
     let ambiguous = env
@@ -1032,6 +1048,10 @@ fn mcp_server_answers_every_tool() {
             serde_json::json!({"from": "src/main.rs#main", "to": "parse"}),
         ),
         ("graph_outline", serde_json::json!({"path": "util.c"})),
+        (
+            "graph_community",
+            serde_json::json!({"path": "src/parser.rs"}),
+        ),
         ("graph_overview", serde_json::json!({})),
         ("stats", serde_json::json!({})),
     ];
@@ -1061,6 +1081,7 @@ fn mcp_server_answers_every_tool() {
         "<- calls (inferred) function main  src/main.rs:3-7",
         "--calls (inferred)-->\nfunction parse",
         "L2-2  function scale\nL3-8  function main\n",
+        "src/parser.rs belongs together with 1 other file",
         "3 files, ",
         "graph:    3 files",
     ];

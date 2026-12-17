@@ -28,7 +28,7 @@ itself makes no network connections (a plugin can, only if granted).
 - **Keeps a code graph** of C, C++, Python, JavaScript, TypeScript and Rust
   (and any language a plugin adds): built by `ctxgraph index`,
   re-extracted after each edit, queried with `ctxgraph graph
-  node|neighbors|path|outline|overview`.
+  node|neighbors|path|outline|community|overview`.
 - **Serves both through MCP** (`ctxgraph mcp`), so the agent retrieves
   hidden lines and queries the graph as tools.
 - **Stays fast.** A per-user daemon keeps compiled patterns, open databases
@@ -102,7 +102,8 @@ ctxgraph graph node parse              # where `parse` is defined
 ctxgraph graph neighbors Lexer::next   # what it calls and what calls it
 ctxgraph graph path main parse         # how one reaches the other
 ctxgraph graph outline src/lib.rs      # definitions of a file with line ranges
-ctxgraph graph overview                # languages, sizes, most referenced
+ctxgraph graph community src/lib.rs    # files that belong together with it
+ctxgraph graph overview                # languages, sizes, most referenced, parts
 ```
 
 Each agent session starts a background index of its project (the
@@ -151,9 +152,9 @@ Phases 1 to 6 of the [implementation plan](docs/plans/2026-12-12-ctxgraph-plan.m
 are done: output trimming, the code graph, MCP, the daemon, WASM plugins,
 process plugins and graph enrichers. CI builds and tests on Linux, macOS
 and Windows. Phase 7 is in progress: the journal after a context
-compaction is done. Planned next, each to be designed first: community
-detection and a graph overview by community, Codex and Gemini CLI as
-hosts, and Java, Perl and shell as languages.
+compaction and the parts of a project are done. Planned next, each to be
+designed first: Codex and Gemini CLI as hosts, and Java, Perl and shell as
+languages.
 
 ## Development
 

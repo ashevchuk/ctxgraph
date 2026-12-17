@@ -1,13 +1,13 @@
 //! [`GraphStore`] on SQLite, in the same database file as the outputs.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use ctxgraph_core::graph::{
-    AmbiguousReference, Confidence, Direction, Edge, EdgeKind, FileGraph, FileRecord,
-    GraphOverview, GraphStats, Node, NodeId, NodeKind, ReferenceRules, Resolution, Score, Span,
-    resolve_reference,
+    AmbiguousReference, Confidence, Direction, Edge, EdgeKind, FileGraph, FileLink, FileLinks,
+    FileRecord, GraphOverview, GraphStats, Node, NodeId, NodeKind, ReferenceRules, Resolution,
+    Score, Span, resolve_reference,
 };
 use ctxgraph_core::traits::GraphStore;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -279,10 +279,12 @@ impl SqliteGraphStore {
         Ok(out)
     }
 
-    /// Resolved references per target node id, counted per reference row.
-    fn reference_counts(
+    /// Calls `visit` with the file, the source node id and the targets of
+    /// every reference that resolves. Returns all definitions by node id.
+    fn resolved_references(
         &self,
-    ) -> ctxgraph_core::Result<(HashMap<String, u64>, HashMap<String, Node>)> {
+        mut visit: impl FnMut(&str, &str, &[&Node]),
+    ) -> ctxgraph_core::Result<HashMap<String, Node>> {
         let mut nodes_by_id = HashMap::new();
         let mut candidates: HashMap<(String, String), Vec<Node>> = HashMap::new();
         {
@@ -307,7 +309,6 @@ impl SqliteGraphStore {
                     .push(node);
             }
         }
-        let mut counts: HashMap<String, u64> = HashMap::new();
         let sql = format!(
             "SELECT r.name, rf.path, {}, r.src, r.kind FROM refs r JOIN files rf ON rf.id = r.file_id",
             self.family("rf")
@@ -332,12 +333,42 @@ impl SqliteGraphStore {
             if let Resolution::Targets(targets) =
                 resolve_reference(Path::new(&path), &kind, found, &self.rules)
             {
-                for target in targets.into_iter().filter(|t| t.id.0 != source) {
-                    *counts.entry(target.id.0.clone()).or_default() += 1;
-                }
+                visit(&path, &source, &targets);
             }
         }
+        Ok(nodes_by_id)
+    }
+
+    /// Resolved references per target node id, counted per reference row.
+    fn reference_counts(
+        &self,
+    ) -> ctxgraph_core::Result<(HashMap<String, u64>, HashMap<String, Node>)> {
+        let mut counts: HashMap<String, u64> = HashMap::new();
+        let nodes_by_id = self.resolved_references(|_, source, targets| {
+            for target in targets.iter().filter(|t| t.id.0 != source) {
+                *counts.entry(target.id.0.clone()).or_default() += 1;
+            }
+        })?;
         Ok((counts, nodes_by_id))
+    }
+
+    /// Edges between two files, with their number.
+    fn edges_between_files(&self) -> ctxgraph_core::Result<Vec<(String, String, u32)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT coalesce(a.path, fa.path) AS source, coalesce(b.path, fb.path) AS target,
+                        count(*)
+                 FROM edges e
+                 JOIN nodes a ON a.id = e.src JOIN files fa ON fa.id = a.file_id
+                 JOIN nodes b ON b.id = e.dst JOIN files fb ON fb.id = b.file_id
+                 WHERE source != target GROUP BY source, target",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(storage_error)?;
+        rows.collect::<Result<_, _>>().map_err(storage_error)
     }
 }
 
@@ -537,6 +568,73 @@ impl GraphStore for SqliteGraphStore {
             largest_files,
             most_referenced,
         })
+    }
+
+    fn file_links(&self) -> ctxgraph_core::Result<FileLinks> {
+        struct Use {
+            from: usize,
+            to: usize,
+            target: String,
+            share: f64,
+        }
+
+        let files = self.file_paths()?;
+        let index: HashMap<String, usize> = files
+            .iter()
+            .enumerate()
+            .map(|(position, path)| (path_text(path), position))
+            .collect();
+
+        let mut uses: Vec<Use> = Vec::new();
+        let mut use_counts: HashMap<String, u32> = HashMap::new();
+        self.resolved_references(|path, _, targets| {
+            let Some(&from) = index.get(path) else {
+                return;
+            };
+            let share = 1.0 / f64::from(u32::try_from(targets.len()).unwrap_or(u32::MAX));
+            for target in targets {
+                let Some(&to) = index.get(&path_text(&target.path)) else {
+                    continue;
+                };
+                if from != to {
+                    *use_counts.entry(target.id.0.clone()).or_default() += 1;
+                    uses.push(Use {
+                        from,
+                        to,
+                        target: target.id.0.clone(),
+                        share,
+                    });
+                }
+            }
+        })?;
+
+        let mut weights: Vec<(usize, usize, f64)> = uses
+            .iter()
+            .map(|u| {
+                (
+                    u.from,
+                    u.to,
+                    u.share / f64::from(use_counts[&u.target]).sqrt(),
+                )
+            })
+            .collect();
+        for (source, target, count) in self.edges_between_files()? {
+            if let (Some(&from), Some(&to)) = (index.get(&source), index.get(&target)) {
+                weights.push((from, to, f64::from(count)));
+            }
+        }
+        // Rows come in the order files were indexed, and sums of floats
+        // depend on the order of their terms.
+        weights.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(a.2.total_cmp(&b.2)));
+        let mut pairs: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+        for (from, to, weight) in weights {
+            *pairs.entry((from, to)).or_default() += weight;
+        }
+        let links = pairs
+            .into_iter()
+            .map(|((from, to), weight)| FileLink { from, to, weight })
+            .collect();
+        Ok(FileLinks { files, links })
     }
 
     fn stats(&self) -> ctxgraph_core::Result<GraphStats> {

@@ -7,7 +7,7 @@ use crate::Result;
 use crate::config::PluginSpec;
 use crate::event::{Action, Decision, HookEvent, HookKind};
 use crate::graph::{
-    AmbiguousReference, Direction, Edge, EdgeKind, Enrichment, FileGraph, FileRecord,
+    AmbiguousReference, Direction, Edge, EdgeKind, Enrichment, FileGraph, FileLinks, FileRecord,
     GraphOverview, GraphStats, Mention, Node, NodeId,
 };
 use crate::journal::{JournalInput, SessionLog};
@@ -113,6 +113,11 @@ pub trait GraphStore: Send {
     /// A summary with at most `limit` entries per list.
     fn overview(&self, limit: usize) -> Result<GraphOverview>;
 
+    /// Which source files use which. A resolved reference weighs one over
+    /// its number of targets, divided by the square root of how often other
+    /// files use the target; an edge between files weighs one.
+    fn file_links(&self) -> Result<FileLinks>;
+
     /// The innermost definition in `path` containing `line`, else the file
     /// node; `None` when the file is not in the graph.
     fn node_at(&self, path: &Path, line: u64) -> Result<Option<NodeId>>;
@@ -135,6 +140,15 @@ pub trait GraphStore: Send {
     ) -> Result<()>;
 
     fn remove_enrichment(&self, enricher: &str) -> Result<()>;
+}
+
+/// Groups files that use each other more than the rest.
+pub trait CommunityDetector: Send + Sync {
+    fn name(&self) -> &str;
+
+    /// Groups of indexes into `links.files`, each file in exactly one group.
+    /// The order of `links.links` makes no difference.
+    fn detect(&self, links: &FileLinks) -> Vec<Vec<usize>>;
 }
 
 /// Splits text into line-aligned chunks with stable line numbers.

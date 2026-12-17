@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use ctxgraph_core::Result;
 use ctxgraph_core::graph::{
-    AmbiguousReference, Direction, Edge, EdgeKind, FileGraph, FileRecord, GraphOverview,
+    AmbiguousReference, Direction, Edge, EdgeKind, FileGraph, FileLinks, FileRecord, GraphOverview,
     GraphStats, Node, NodeId,
 };
 use ctxgraph_core::traits::{Extractor, GraphStore};
@@ -128,6 +128,9 @@ impl GraphStore for CountingStore {
     }
     fn overview(&self, limit: usize) -> Result<GraphOverview> {
         self.inner.overview(limit)
+    }
+    fn file_links(&self) -> Result<FileLinks> {
+        self.inner.file_links()
     }
     fn node_at(&self, path: &Path, line: u64) -> Result<Option<NodeId>> {
         self.inner.node_at(path, line)

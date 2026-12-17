@@ -302,6 +302,25 @@ pub struct GraphOverview {
     pub most_referenced: Vec<(Node, u64)>,
 }
 
+/// One file using definitions of another; `from` and `to` are indexes into
+/// [`FileLinks::files`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FileLink {
+    pub from: usize,
+    pub to: usize,
+    /// How much this use says about the two files belonging together.
+    pub weight: f64,
+}
+
+/// The graph reduced to its source files.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FileLinks {
+    /// Every source file, sorted.
+    pub files: Vec<PathBuf>,
+    /// At most one link per direction between two different files.
+    pub links: Vec<FileLink>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Outgoing,

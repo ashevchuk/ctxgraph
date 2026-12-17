@@ -138,6 +138,7 @@ Options for one implementation, passed to it unchanged.
 | `components.extractor.<language>` | `query_file` (tree-sitter tags query used instead of the built-in one), `extra_query_file` (query appended to it). Relative paths resolve against the working directory. A changed query re-extracts that language's files. |
 | `components.host.claude-code` | `text_fields` (tool name to JSON pointers of its output text), `drop_on_replace`, `persisted_path_field`, `persisted_size_field`, `mcp_prefix`, `edit_tools`, `read_tools`, `shell_tools` (tools the journal reports as editing, reading and running commands), `projects_dir` (where Claude Code keeps session transcripts; by default `projects` under `CLAUDE_CONFIG_DIR` or `~/.claude`); see `docs/claude-code-hooks.md` |
 | `components.journal.default` | `max_line_chars` (160) |
+| `components.community.louvain` | `resolution` (1.0); a higher value gives more and smaller parts |
 
 ### `[storage]` and `[log]`
 
@@ -163,6 +164,7 @@ and the packaged plugin, starts it in the background.
 | `graph.reference_scopes` | `["file", "directory", "project"]` | Where a reference (a call, import or type use found by name) looks for definitions of its name, nearest first: the referring file, its directory, the whole project, always within the language family. The first scope holding any definition decides; scopes left out are not tried, so `["file"]` links only within files. Only definitions the reference can name count: a call names a function, method or type, inheritance a type. Resolution has names, not types, so a method call on a library value (`items.append(x)`) can still link to the project's only `append`. |
 | `graph.enrichers` | `[]` | Enrichers (plugins of interface `enricher`) run after every index run, in this order. Each replaces its previous contribution, or keeps it when its input has not changed or it fails; the index report says which. Contributions of enrichers no longer listed are removed. |
 | `graph.max_reference_candidates` | `3` | More definitions than this in the deciding scope leave the reference ambiguous: it makes no edge, and `graph neighbors` lists it with its number of definitions. Without this limit, a call of `new` would link to every `new` in the project. |
+| `graph.community_detector` | `"louvain"` | Community detector by name. It groups the files that use each other most into the parts shown by `graph overview` and `graph community`. |
 | `graph.mention_resolver` | `"default"` | Mention resolver by name. It finds `path:line[:col]`, `path(line,col)`, `File "path", line N` and names in backticks in hidden signal lines (and the few lines after each) and links them to graph nodes in the manifest. |
 | `graph.max_mention_lines` | `1000` | Most hidden output lines searched for mentions of code (and the three lines after each signal) when trimming, taken from the most severe signals first. A 1 MB log has tens of thousands; searching all of them added over 200 ms to a trim. |
 | `graph.outline_max_entries` | `300` | Most definitions listed when a whole-file read is answered with an outline. |
@@ -270,7 +272,8 @@ Limits on every call into a WASM plugin. A call over either limit fails.
 | `ctxgraph graph neighbors <node> [--direction out\|in\|both] [--kind K]... [--limit N]` | Definitions connected to one: out is what it calls, imports, contains or inherits, in is what does that to it. `--kind` (repeatable) keeps only those edge kinds. References with too many definitions to link (`graph.max_reference_candidates`) are listed after the neighbors as ambiguous, with their count. |
 | `ctxgraph graph path <from> <to> [--direction out\|in\|both] [--kind K]... [--max-depth N]` | Shortest chain of edges from one definition to another, at most `--max-depth` (6) edges. |
 | `ctxgraph graph outline <file>` | Definitions in one file with line ranges, indented by nesting. The path is absolute or relative to the project root. |
-| `ctxgraph graph overview [--limit N]` | Files by language, definitions by kind, largest files and most referenced definitions. |
+| `ctxgraph graph community <file> [--limit N]` | Files that belong together with one file, judged by their uses of each other whatever their directories; those with the closest ties to the group first. |
+| `ctxgraph graph overview [--limit N]` | Files by language, definitions by kind, largest files, most referenced definitions, and the parts of the project: groups of files that use each other most, each with its main directories, central files and the parts it uses most. Parts are computed for each answer and may shift when the code changes, so a part's number means nothing outside that answer. |
 | `ctxgraph mcp` | Serves the MCP tools below over stdin and stdout. |
 | `ctxgraph daemon run` | Serves hooks until idle for `daemon.idle_secs`; exits at once when a daemon of this data home already runs. Hooks start it on demand. |
 | `ctxgraph daemon status` | The running daemon's process id, executable, request count, socket and projects; exits 1 when none runs. |
@@ -313,6 +316,7 @@ error whose text says what was wrong, so the model can correct the call.
 | `graph_neighbors` | `node`, `direction` (`out`, `in`, `both`), `kinds`, `limit` | `ctxgraph graph neighbors` |
 | `graph_path` | `from`, `to`, `direction`, `kinds`, `max_depth` | `ctxgraph graph path` |
 | `graph_outline` | `path` | `ctxgraph graph outline` |
+| `graph_community` | `path`, `limit` | `ctxgraph graph community` |
 | `graph_overview` | `limit` | `ctxgraph graph overview` |
 | `stats` | none | `ctxgraph stats` |
 

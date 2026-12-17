@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 
 use ctxgraph_core::config::Config;
 use ctxgraph_core::traits::{
-    Chunker, Enricher, Extractor, Host, Journal, ManifestRenderer, MentionResolver, Policy,
-    Selector, SignalClassifier,
+    Chunker, CommunityDetector, Enricher, Extractor, Host, Journal, ManifestRenderer,
+    MentionResolver, Policy, Selector, SignalClassifier,
 };
 use ctxgraph_core::{Error, Result};
+use ctxgraph_graph::community::Louvain;
 use ctxgraph_graph::mention::DefaultMentionResolver;
 use ctxgraph_graph::{BUILTIN_LANGUAGES, QueryExtractor, builtin_spec};
 use ctxgraph_host_claude::ClaudeCodeHost;
@@ -109,6 +110,7 @@ pub struct Registries {
     pub resolvers: Registry<dyn MentionResolver>,
     pub enrichers: Registry<dyn Enricher>,
     pub journals: Registry<dyn Journal>,
+    pub communities: Registry<dyn CommunityDetector>,
 }
 
 /// Settings for a built-in extractor, read from `[components.extractor.<language>]`.
@@ -119,6 +121,34 @@ pub struct ExtractorOptions {
     pub query_file: Option<PathBuf>,
     /// Tags query appended to the built-in (or replacing) one.
     pub extra_query_file: Option<PathBuf>,
+}
+
+/// Settings of the built-in community detector, read from
+/// `[components.community.louvain]`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LouvainOptions {
+    /// A higher value gives more and smaller groups.
+    pub resolution: f64,
+}
+
+impl Default for LouvainOptions {
+    fn default() -> Self {
+        Self {
+            resolution: Louvain::DEFAULT_RESOLUTION,
+        }
+    }
+}
+
+fn build_louvain(table: &Table) -> Result<Louvain> {
+    let LouvainOptions { resolution } = options("community", Louvain::NAME, table)?;
+    if !(resolution.is_finite() && resolution > 0.0) {
+        return Err(Error::Config {
+            origin: format!("[components.community.{}]", Louvain::NAME),
+            message: format!("resolution must be a positive number, not {resolution}"),
+        });
+    }
+    Ok(Louvain::new(resolution))
 }
 
 fn read_query(language: &str, path: &Path) -> Result<String> {
@@ -191,6 +221,7 @@ impl Registries {
             resolvers: Registry::new("resolver"),
             enrichers: Registry::new("enricher"),
             journals: Registry::new("journal"),
+            communities: Registry::new("community"),
         }
     }
 
@@ -266,6 +297,10 @@ impl Registries {
                     table,
                 )?)))
             }),
+        );
+        r.communities.register(
+            Louvain::NAME,
+            Box::new(|_, table| Ok(Box::new(build_louvain(table)?))),
         );
         r.policies.register(
             RulePolicy::NAME,

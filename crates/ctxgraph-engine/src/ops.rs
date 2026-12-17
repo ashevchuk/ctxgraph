@@ -1,14 +1,16 @@
 //! Retrieval and graph operations shared by the CLI and the MCP server.
 //! Each returns the text to show; both front ends print it unchanged.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ctxgraph_core::graph::{Direction, EdgeKind, Node, NodeId};
 use ctxgraph_core::journal::JournalInput;
 use ctxgraph_core::output::{LineRange, SearchMode, SearchQuery, SourceId};
 use ctxgraph_core::traits::{GraphStore, OutputStore};
 use ctxgraph_core::{Error, Result};
+use ctxgraph_graph::community::{Part, parts};
 use ctxgraph_graph::index::relative_path;
 use ctxgraph_graph::query::{GraphQueries, PathOptions};
 use ctxgraph_store::SqliteGraphStore;
@@ -17,6 +19,12 @@ use crate::setup::Setup;
 
 /// Most nodes listed when a name matches several.
 const MAX_CANDIDATES: usize = 20;
+/// Smaller groups of files are counted in the overview, not listed.
+const MIN_PART_FILES: usize = 3;
+/// Most directories, central files and used parts named per part.
+const MAX_PART_DIRECTORIES: usize = 3;
+const MAX_PART_FILES: usize = 4;
+const MAX_PART_USES: usize = 3;
 
 fn not_found(message: String) -> Error {
     Error::Other(message.into())
@@ -380,6 +388,126 @@ pub fn graph_overview(setup: &Setup, limit: usize) -> Result<String> {
     out.push_str("Most referenced:\n");
     for (node, uses) in &overview.most_referenced {
         let _ = writeln!(out, "  {uses} uses  {}", describe(node));
+    }
+    write_parts(&mut out, &project_parts(setup, &store)?, limit);
+    Ok(out)
+}
+
+/// The project's files in groups that use each other, the largest first.
+fn project_parts(setup: &Setup, store: &SqliteGraphStore) -> Result<Vec<Part>> {
+    let config = &setup.resolved.config;
+    let detector = setup
+        .registries()?
+        .communities
+        .build(&config.graph.community_detector, config)?;
+    Ok(parts(&store.file_links()?, detector.as_ref()))
+}
+
+fn write_parts(out: &mut String, parts: &[Part], limit: usize) {
+    let listed = parts
+        .iter()
+        .filter(|part| part.files.len() >= MIN_PART_FILES)
+        .count();
+    out.push_str("Parts (files that use each other most):\n");
+    for (number, part) in (1..).zip(&parts[..listed.min(limit)]) {
+        let _ = writeln!(
+            out,
+            "  {number}. {} files in {}",
+            part.files.len(),
+            directories(part)
+        );
+        let central: Vec<String> = part
+            .files
+            .iter()
+            .take(MAX_PART_FILES)
+            .map(|file| file.display().to_string())
+            .collect();
+        let _ = writeln!(out, "     central: {}", central.join(", "));
+        let uses: Vec<String> = part
+            .uses
+            .iter()
+            .filter(|&&used| used < listed)
+            .take(MAX_PART_USES)
+            .map(|used| (used + 1).to_string())
+            .collect();
+        if !uses.is_empty() {
+            let _ = writeln!(out, "     uses most: {}", uses.join(", "));
+        }
+    }
+    if listed > limit {
+        let _ = writeln!(out, "  … {} more parts", listed - limit);
+    }
+    let ungrouped: usize = parts[listed..].iter().map(|part| part.files.len()).sum();
+    if ungrouped > 0 {
+        let _ = writeln!(
+            out,
+            "  {ungrouped} files in groups of fewer than {MIN_PART_FILES}, not listed"
+        );
+    }
+}
+
+/// The directories holding most of a part, with their number of files.
+fn directories(part: &Part) -> String {
+    let mut counts: BTreeMap<&Path, usize> = BTreeMap::new();
+    for file in &part.files {
+        let directory = file
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        *counts.entry(directory).or_default() += 1;
+    }
+    let mut counts: Vec<(&Path, usize)> = counts.into_iter().collect();
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let mut text = counts
+        .iter()
+        .take(MAX_PART_DIRECTORIES)
+        .map(|(directory, files)| format!("{} ({files})", directory.display()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if counts.len() > MAX_PART_DIRECTORIES {
+        let _ = write!(text, ", {} more", counts.len() - MAX_PART_DIRECTORIES);
+    }
+    text
+}
+
+/// The files that belong together with one file.
+pub fn graph_community(setup: &Setup, path: &Path, limit: usize) -> Result<String> {
+    let relative = relative_path(&setup.project_root, path)
+        .ok_or_else(|| not_found(format!("{} is outside the project", path.display())))?;
+    let store = setup.open_graph_store()?;
+    let part = project_parts(setup, &store)?
+        .into_iter()
+        .find(|part| part.files.contains(&relative))
+        .ok_or_else(|| {
+            not_found(format!(
+                "{} is not in the graph; is the project indexed (ctxgraph index)?",
+                relative.display()
+            ))
+        })?;
+    let mut out = indexing_note(setup)?;
+    let others: Vec<&PathBuf> = part.files.iter().filter(|f| **f != relative).collect();
+    if others.is_empty() {
+        let _ = writeln!(
+            out,
+            "{} belongs together with no other file.",
+            relative.display()
+        );
+        return Ok(out);
+    }
+    let _ = writeln!(
+        out,
+        "{} belongs together with {}, the closest tied to the group first:",
+        relative.display(),
+        match others.len() {
+            1 => "1 other file".to_owned(),
+            n => format!("{n} other files"),
+        }
+    );
+    for file in others.iter().take(limit) {
+        let _ = writeln!(out, "  {}", file.display());
+    }
+    if others.len() > limit {
+        let _ = writeln!(out, "  … {} more", others.len() - limit);
     }
     Ok(out)
 }

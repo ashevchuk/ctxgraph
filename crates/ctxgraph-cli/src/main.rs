@@ -259,7 +259,16 @@ enum GraphCommand {
     },
     /// Definitions in one file with their line ranges.
     Outline { path: PathBuf },
-    /// Languages, definition kinds, largest files, most referenced nodes.
+    /// Files that belong together with one file, judged by their uses of
+    /// each other.
+    Community {
+        path: PathBuf,
+        /// Most files to print.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Languages, definition kinds, largest files, most referenced nodes
+    /// and the parts of the project.
     Overview {
         /// Entries per list.
         #[arg(long, default_value_t = 10)]
@@ -689,6 +698,7 @@ fn graph(setup: &Setup, command: GraphCommand) -> Result<String> {
             },
         )?,
         GraphCommand::Outline { path } => ops::graph_outline(setup, &path)?,
+        GraphCommand::Community { path, limit } => ops::graph_community(setup, &path, limit)?,
         GraphCommand::Overview { limit } => ops::graph_overview(setup, limit)?,
     })
 }

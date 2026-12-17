@@ -26,6 +26,7 @@ const DEFAULT_SEARCH_LIMIT: usize = 10;
 const DEFAULT_NODE_LIMIT: usize = 20;
 const DEFAULT_NEIGHBOR_LIMIT: usize = 50;
 const DEFAULT_OVERVIEW_LIMIT: usize = 10;
+const DEFAULT_COMMUNITY_LIMIT: usize = 50;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -94,6 +95,15 @@ pub struct PathParams {
 pub struct OutlineParams {
     /// File path, absolute or relative to the project root.
     pub path: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct CommunityParams {
+    /// File path, absolute or relative to the project root.
+    pub path: String,
+    /// Most files to list; default 50.
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -348,8 +358,27 @@ read only the ranges you need."
     }
 
     #[tool(
+        description = "Files that belong together with one file, judged by their uses of each \
+other across directories; what to look at before changing it."
+    )]
+    async fn graph_community(
+        &self,
+        Parameters(p): Parameters<CommunityParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.answer(move |setup| {
+            ops::graph_community(
+                setup,
+                std::path::Path::new(&p.path),
+                p.limit.unwrap_or(DEFAULT_COMMUNITY_LIMIT),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    #[tool(
         description = "Summary of the project's code graph: languages, definition kinds, \
-largest files and most referenced definitions."
+largest files, most referenced definitions and the parts the project consists of."
     )]
     async fn graph_overview(
         &self,

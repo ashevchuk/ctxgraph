@@ -188,3 +188,15 @@ starts.
    MCP tests; every configuration key and command documented.
 4. Check: a 20 MB transcript within 300 ms in a release build; a live
    compaction in Claude Code delivers the journal.
+
+### Communities (design 5.13)
+
+1. `GraphStore::file_links`, the trait `CommunityDetector` and Louvain.
+   Check: weights on a small graph; a fixture with two clusters joined by a
+   shared helper; a property test that every file is in exactly one group
+   whatever the order of the links.
+2. Parts in `graph overview`, `graph community`, MCP `graph_community`,
+   configuration, documentation. Check: CLI and MCP tests; every key and
+   command documented.
+3. Check: the design's table reproduced within 10%; 1500 files answered
+   within 500 ms in a release build.

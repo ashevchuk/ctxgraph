@@ -419,6 +419,8 @@ pub struct GraphConfig {
     /// More definitions than this in the deciding scope leave a reference
     /// ambiguous, without edges.
     pub max_reference_candidates: usize,
+    /// Community detector by name, finding the parts of the project.
+    pub community_detector: String,
     /// Enrichers by name, run after every index run (design 5.5.2).
     pub enrichers: Vec<String>,
 }
@@ -457,6 +459,7 @@ impl Default for GraphConfig {
             max_mention_lines: DEFAULT_MAX_MENTION_LINES,
             reference_scopes: ReferenceRules::default().scopes,
             max_reference_candidates: ReferenceRules::default().max_candidates,
+            community_detector: "louvain".to_owned(),
             enrichers: Vec::new(),
             language_families: vec![
                 vec!["c".to_owned(), "cpp".to_owned()],
