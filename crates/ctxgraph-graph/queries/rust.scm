@@ -10,7 +10,9 @@
 
 (call_expression
   function: (scoped_identifier
-    name: (identifier) @name)) @reference.call
+    path: (_)? @_path
+    name: (identifier) @name)
+  (#not-match? @_path "^(std|core|alloc)(::|$)")) @reference.call
 
 (use_declaration
   argument: (scoped_identifier

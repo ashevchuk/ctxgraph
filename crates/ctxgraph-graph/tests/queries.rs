@@ -36,6 +36,7 @@ fn indexed_with(rules: ReferenceRules) -> Indexed {
         extractors,
         IndexOptions {
             max_file_bytes: 1 << 20,
+            max_mean_line_bytes: 500,
         },
     )
     .run(&mut |_| {})

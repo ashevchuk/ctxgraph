@@ -20,6 +20,7 @@ use ctxgraph_store::{SqliteGraphStore, StoreOptions};
 const FIXTURE_FILES: u64 = 12;
 const OPTIONS: IndexOptions = IndexOptions {
     max_file_bytes: 1024 * 1024,
+    max_mean_line_bytes: 500,
 };
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -293,6 +294,7 @@ fn large_and_binary_files_are_skipped_and_leave_the_graph() {
     let store = project.store();
     let small = IndexOptions {
         max_file_bytes: 400,
+        max_mean_line_bytes: 500,
     };
     let indexer = Indexer::new(&project.root, &store, extractors(), small);
     let report = indexer.run(&mut |_| {}).unwrap();
@@ -302,6 +304,7 @@ fn large_and_binary_files_are_skipped_and_leave_the_graph() {
 
     let big = IndexOptions {
         max_file_bytes: 1024 * 1024,
+        max_mean_line_bytes: 500,
     };
     let indexer = Indexer::new(&project.root, &store, extractors(), big);
     indexer.run(&mut |_| {}).unwrap();
@@ -499,6 +502,7 @@ fn a_header_is_read_as_the_language_of_its_content() {
             .collect();
         let options = IndexOptions {
             max_file_bytes: 1 << 20,
+            max_mean_line_bytes: 500,
         };
         Indexer::new(project.path(), &store, extractors, options)
     };
@@ -529,4 +533,52 @@ fn a_header_is_read_as_the_language_of_its_content() {
     assert_eq!(both.update_file(&path).unwrap(), FileOutcome::Extracted);
     assert_eq!(both.update_file(&path).unwrap(), FileOutcome::Unchanged);
     assert_eq!(language(), "cpp");
+}
+
+#[test]
+fn files_with_very_long_lines_stay_out_of_the_graph() {
+    let project = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store =
+        SqliteGraphStore::open(&data.path().join("g.sqlite"), &StoreOptions::default()).unwrap();
+    let path = project.path().join("lib.js");
+    let indexer = Indexer::new(project.path(), &store, extractors(), OPTIONS);
+
+    let readable = "function push(a) {\n  return a;\n}\n".repeat(50);
+    std::fs::write(&path, &readable).unwrap();
+    assert_eq!(indexer.update_file(&path).unwrap(), FileOutcome::Extracted);
+    std::fs::write(&path, readable.replace('\n', " ")).unwrap();
+    assert_eq!(indexer.update_file(&path).unwrap(), FileOutcome::LongLines);
+    assert_eq!(store.file(Path::new("lib.js")).unwrap(), None);
+}
+
+#[test]
+fn calls_into_the_standard_library_are_not_calls_of_the_project() {
+    let calls = |language: &str, path: &str, source: &str| -> Vec<String> {
+        let extractor = builtin(language).unwrap().unwrap();
+        extractor
+            .extract(Path::new(path), source.as_bytes())
+            .unwrap()
+            .references
+            .into_iter()
+            .filter(|r| r.kind == EdgeKind::Calls)
+            .map(|r| r.name)
+            .collect()
+    };
+    assert_eq!(
+        calls(
+            "cpp",
+            "a.cpp",
+            "void f() { std::move(a); vault::copy(b); ::swap(c); sort(d); }"
+        ),
+        ["copy", "swap", "sort"]
+    );
+    assert_eq!(
+        calls(
+            "rust",
+            "a.rs",
+            "fn f() { std::mem::take(a); core::swap(b); vault::copy(c); stdio::read(d); }"
+        ),
+        ["copy", "read"]
+    );
 }

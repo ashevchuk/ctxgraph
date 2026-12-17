@@ -12,7 +12,9 @@
 
 (call_expression
   function: (qualified_identifier
-    name: (identifier) @name)) @reference.call
+    scope: (_)? @_scope
+    name: (identifier) @name)
+  (#not-eq? @_scope "std")) @reference.call
 
 (base_class_clause
   (type_identifier) @name) @reference.implementation

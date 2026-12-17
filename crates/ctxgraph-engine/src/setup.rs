@@ -358,6 +358,14 @@ impl Setup {
         )
     }
 
+    fn index_options(&self) -> IndexOptions {
+        let graph = &self.resolved.config.graph;
+        IndexOptions {
+            max_file_bytes: graph.max_file_bytes,
+            max_mean_line_bytes: graph.max_mean_line_bytes,
+        }
+    }
+
     /// Extractors for `graph.languages`, in that order.
     pub fn extractors(&self, registries: &Registries) -> Result<Vec<Box<dyn Extractor>>> {
         let config = &self.resolved.config;
@@ -427,14 +435,7 @@ impl Setup {
         store: &SqliteGraphStore,
         path: &Path,
     ) -> Result<EditOutcome> {
-        let indexer = Indexer::new(
-            &self.project_root,
-            store,
-            extractors,
-            IndexOptions {
-                max_file_bytes: self.resolved.config.graph.max_file_bytes,
-            },
-        );
+        let indexer = Indexer::new(&self.project_root, store, extractors, self.index_options());
         update_or_queue(&indexer, &self.lock_files(), path)
     }
 
@@ -480,9 +481,7 @@ impl Setup {
             &self.project_root,
             &store,
             self.extractors(registries)?,
-            IndexOptions {
-                max_file_bytes: self.resolved.config.graph.max_file_bytes,
-            },
+            self.index_options(),
         );
         Ok(match index_project(&indexer, &files)? {
             Some(report) => IndexRun::Finished(

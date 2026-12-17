@@ -18,6 +18,7 @@ const DEFAULT_MANIFEST_BUDGET_BYTES: usize = 2 * 1024;
 const DEFAULT_JOURNAL_BUDGET_BYTES: usize = 6_000;
 const DEFAULT_CHUNK_LINES: usize = 40;
 const DEFAULT_PARALLEL_MIN_LINES: usize = 4096;
+const DEFAULT_MAX_MEAN_LINE_BYTES: u64 = 500;
 const DEFAULT_MAX_INDEXED_FILE_BYTES: u64 = 1024 * 1024;
 const DEFAULT_STALE_LOCK_SECS: u64 = 120;
 const DEFAULT_OUTLINE_MAX_ENTRIES: usize = 300;
@@ -396,6 +397,9 @@ pub struct GraphConfig {
     pub languages: Vec<String>,
     /// Larger files (generated or minified code) are not indexed.
     pub max_file_bytes: u64,
+    /// Files whose lines are longer than this on average (minified code,
+    /// embedded data) are not indexed; 0 means no limit.
+    pub max_mean_line_bytes: u64,
     /// Start a background index when an agent session starts.
     pub index_on_session_start: bool,
     /// An index lock not updated for this long belongs to a crashed indexer.
@@ -449,6 +453,7 @@ impl Default for GraphConfig {
             .map(str::to_owned)
             .to_vec(),
             max_file_bytes: DEFAULT_MAX_INDEXED_FILE_BYTES,
+            max_mean_line_bytes: DEFAULT_MAX_MEAN_LINE_BYTES,
             index_on_session_start: true,
             stale_lock_secs: DEFAULT_STALE_LOCK_SECS,
             update_tools: ["Edit", "Write", "MultiEdit", "NotebookEdit"]

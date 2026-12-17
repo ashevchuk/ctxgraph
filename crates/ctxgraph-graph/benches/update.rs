@@ -48,6 +48,7 @@ fn update_one_file(c: &mut Criterion) {
         vec![extractor],
         IndexOptions {
             max_file_bytes: 1 << 20,
+            max_mean_line_bytes: 500,
         },
     );
     std::fs::write(&file, &versions[0]).unwrap();

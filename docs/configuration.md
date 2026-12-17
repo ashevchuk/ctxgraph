@@ -157,7 +157,8 @@ and the packaged plugin, starts it in the background.
 | Key | Default | Meaning |
 |---|---|---|
 | `graph.languages` | `c`, `cpp`, `python`, `typescript`, `tsx`, `javascript`, `rust` | Extractors by name; files of other languages are not indexed. A `.h` file is C++ when it contains something C does not have (a class, a namespace, `std::`), else C; with only one of the two listed, it is that one. |
-| `graph.max_file_bytes` | `1048576` | Larger files (generated or minified code) are not indexed. |
+| `graph.max_file_bytes` | `1048576` | Larger files (generated code) are not indexed. |
+| `graph.max_mean_line_bytes` | `500` | Files whose lines are longer than this on average (minified code, embedded data) are not indexed; `0` means no limit. |
 | `graph.index_on_session_start` | `true` | Start a background index when an agent session starts; needs the `SessionStart` hook. |
 | `graph.stale_lock_secs` | `120` | An index lock not updated for this long belongs to a crashed indexer and is taken over. |
 | `graph.language_families` | `[["c", "cpp"], ["javascript", "typescript", "tsx"]]` | Languages whose code calls each other. A reference (a call, import or type use found by name) resolves only to definitions in its own family; a language in no family is its own. |

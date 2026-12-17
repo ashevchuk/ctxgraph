@@ -20,6 +20,9 @@ const PROGRESS_EVERY: u64 = 64;
 pub struct IndexOptions {
     /// Larger files are not indexed.
     pub max_file_bytes: u64,
+    /// Files with longer lines on average are not indexed; 0 means no
+    /// limit.
+    pub max_mean_line_bytes: u64,
 }
 
 /// What happened to one file.
@@ -31,6 +34,8 @@ pub enum FileOutcome {
     Removed,
     TooLarge,
     Binary,
+    /// Minified code or embedded data, judged by the length of its lines.
+    LongLines,
     /// No enabled extractor handles the file, or it is outside the root.
     NotIndexed,
 }
@@ -52,7 +57,9 @@ impl IndexReport {
             FileOutcome::Extracted => self.extracted += 1,
             FileOutcome::Unchanged => self.unchanged += 1,
             FileOutcome::Removed => self.removed += 1,
-            FileOutcome::TooLarge | FileOutcome::Binary => self.skipped += 1,
+            FileOutcome::TooLarge | FileOutcome::Binary | FileOutcome::LongLines => {
+                self.skipped += 1;
+            }
             FileOutcome::NotIndexed => {}
         }
     }
@@ -193,6 +200,10 @@ impl<'a> Indexer<'a> {
         if source.contains(&0) {
             return unindexable(FileOutcome::Binary);
         }
+        let limit = self.options.max_mean_line_bytes;
+        if limit > 0 && mean_line_bytes(&source) > limit {
+            return unindexable(FileOutcome::LongLines);
+        }
         let Some(extractor) = self.extractor_for(&relative, &source) else {
             return Ok(FileOutcome::NotIndexed);
         };
@@ -243,6 +254,11 @@ impl<'a> Indexer<'a> {
         progress(Progress { done: total, total });
         Ok(report)
     }
+}
+
+fn mean_line_bytes(source: &[u8]) -> u64 {
+    let lines = source.split(|&b| b == b'\n').count().max(1);
+    (source.len() / lines) as u64
 }
 
 /// `path` relative to `root` with `/` separators, as the graph stores it;

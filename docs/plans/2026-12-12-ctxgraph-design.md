@@ -332,6 +332,12 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   (a class is called to construct it), inheritance names a type, other
   kinds name anything (`EdgeKind::can_target`). "Most referenced" counts
   resolved references only.
+- Calls qualified with the standard library's namespace (`std::move` in
+  C++; `std::`, `core::` and `alloc::` paths in Rust) are not references:
+  they can only name the library. Files whose lines are longer than
+  `graph.max_mean_line_bytes` on average, minified libraries above all, are
+  not indexed: their one-letter and common names attract calls from the
+  whole project.
 - Known limit: resolution has names, not types. A method call on a value
   of a library type (`items.append(x)` in Python, `.clone()` in Rust)
   still links to the project's only definition of that name when there is
