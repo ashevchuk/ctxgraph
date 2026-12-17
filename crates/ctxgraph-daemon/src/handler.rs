@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::Duration;
 
 use ctxgraph_core::event::{HookEvent, HookKind};
@@ -24,6 +24,22 @@ use crate::server::Handler;
 /// Projects (with their environment) kept warm; the least recently used
 /// beyond this is dropped.
 const MAX_WARM_PROJECTS: usize = 16;
+
+/// Marks background work for as long as it lives.
+struct Busy(Arc<AtomicUsize>);
+
+impl Busy {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 type Stamp = Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)>;
 
@@ -134,6 +150,8 @@ struct Project {
     graph: Arc<WarmGraph>,
     /// Engines not in use; a request takes one or builds one.
     engines: Mutex<Vec<Engine>>,
+    /// Held by the thread that is writing the log into the database.
+    checkpoint: Mutex<()>,
 }
 
 impl Project {
@@ -183,7 +201,8 @@ impl EngineHandler {
                 }
             }
         }
-        let setup = Setup::load(self.paths.clone(), root, env.clone())?;
+        let mut setup = Setup::load(self.paths.clone(), root, env.clone())?;
+        setup.background_checkpoints = true;
         let config_files: Vec<PathBuf> = setup.files.iter().map(|f| f.path.clone()).collect();
         // The stamp is taken after loading; a file changed in between is
         // seen as changed on the next request, which loads it again.
@@ -196,6 +215,7 @@ impl EngineHandler {
             graph: Arc::new(WarmGraph::new(&setup)?),
             setup,
             engines: Mutex::new(Vec::new()),
+            checkpoint: Mutex::new(()),
         });
         let mut projects = self.projects.lock().unwrap_or_else(PoisonError::into_inner);
         projects.push(Arc::clone(&project));
@@ -223,6 +243,42 @@ impl EngineHandler {
             }),
             Box::new(SharedGraph(Arc::clone(&project.graph))),
         )
+    }
+}
+
+/// Checkpoints the project's database on a thread of its own when its
+/// write-ahead log has grown enough.
+fn checkpoint_in_background(project: &Arc<Project>, busy: Busy) {
+    let log = |err: &dyn std::fmt::Display| {
+        FileErrorLog::new(project.setup.error_log_path()).record(&format!(
+            "daemon checkpoint {}: {err}",
+            project.root.display()
+        ));
+    };
+    match project.setup.checkpoint_due() {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(err) => return log(&err),
+    }
+    let shared = Arc::clone(project);
+    let spawned = std::thread::Builder::new()
+        .name("ctxgraph-checkpoint".to_owned())
+        .spawn(move || {
+            let _busy = busy;
+            let _running = match shared.checkpoint.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            };
+            if let Err(err) = shared.setup.checkpoint() {
+                FileErrorLog::new(shared.setup.error_log_path()).record(&format!(
+                    "daemon checkpoint {}: {err}",
+                    shared.root.display()
+                ));
+            }
+        });
+    if let Err(err) = spawned {
+        log(&err);
     }
 }
 
@@ -257,7 +313,7 @@ impl Handler for EngineHandler {
         };
         let payload = request.payload;
         let pool = Arc::clone(&project);
-        run_fail_open(&label, deadline, &sink, move || {
+        let answer = run_fail_open(&label, deadline, &sink, move || {
             let answer = engine.handle(kind, &payload, &context);
             // An engine whose request missed the deadline comes back late,
             // which is fine; one that panicked is not reused.
@@ -266,7 +322,9 @@ impl Handler for EngineHandler {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(engine);
             answer
-        })
+        });
+        checkpoint_in_background(&project, Busy::new(&self.busy));
+        answer
     }
 
     fn projects(&self) -> Vec<PathBuf> {

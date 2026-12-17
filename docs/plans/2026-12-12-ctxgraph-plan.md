@@ -11,9 +11,11 @@ done only when its check has been run and passed.
 ## Status (2026-12-17)
 
 Phases 1 to 6 are done: their checks were run, and CI builds and tests on
-Linux, macOS and Windows. One budget does not hold at present: a 1 MB trim
-in the hook's own process takes 51.2 ms at p95 against 50 ms (D11, see
-`docs/benchmarks.md`).
+Linux, macOS and Windows. The latency budgets hold with the database in
+memory. On an NVMe disk two do not (`docs/benchmarks.md`): a 1 MB trim in
+the hook's own process takes 70.4 ms at p95 against 50 ms (D11; 44.2 ms
+through the daemon), and an edit through the daemon 21.6 ms against 20 ms
+(D12).
 
 Phase 7:
 
@@ -24,7 +26,8 @@ Phase 7:
 | The language of a `.h` file | 5.14 | done |
 | What is trimmed by default | 5.15 | done |
 | Definitions and calls the graph misses or invents | 5.4 | done |
-| C++ type references, macros and conversion operators in the graph | none yet | open |
+| C++ type references, macros and conversion operators in the graph | 5.4 | done |
+| Latency budgets measured on a disk | 5.11 | the two above open |
 | Hosts Codex and Gemini CLI; languages Java, Perl, shell | none yet | postponed until the existing parts hold up on real projects and sessions |
 
 The `SessionStart` hook (phase 3, step 3) is installed by `ctxgraph

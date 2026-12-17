@@ -102,15 +102,10 @@ impl RegexClassifier {
         };
         tool_ok && command_ok
     }
-}
 
-impl SignalClassifier for RegexClassifier {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn classify(&self, context: &ClassifyContext<'_>, line: &str, signals: &mut Vec<Signal>) {
-        if !self.applies_to(context) {
+    fn signals_of(&self, line: &str, signals: &mut Vec<Signal>) {
+        // `matches` allocates on every call, and most lines match nothing.
+        if !self.set.is_match(line) {
             return;
         }
         for index in &self.set.matches(line) {
@@ -120,6 +115,34 @@ impl SignalClassifier for RegexClassifier {
                 severity: rule.severity,
             });
         }
+    }
+}
+
+impl SignalClassifier for RegexClassifier {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn classify(&self, context: &ClassifyContext<'_>, line: &str, signals: &mut Vec<Signal>) {
+        if self.applies_to(context) {
+            self.signals_of(line, signals);
+        }
+    }
+
+    fn classify_all(&self, context: &ClassifyContext<'_>, lines: &[&str]) -> Vec<LineSignal> {
+        let mut found = Vec::new();
+        if !self.applies_to(context) {
+            return found;
+        }
+        let mut signals = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            self.signals_of(line, &mut signals);
+            found.extend(signals.drain(..).map(|signal| LineSignal {
+                line: index as u64 + 1,
+                signal,
+            }));
+        }
+        found
     }
 
     fn is_fallback(&self) -> bool {
@@ -455,6 +478,26 @@ mod tests {
             assert!(builtin(name).is_some(), "{name}");
         }
         assert!(builtin("nope").is_none());
+    }
+
+    #[test]
+    fn a_classifier_for_other_tools_and_commands_finds_nothing() {
+        let rule = || PatternRule::new("boom", SignalKind::Error, Severity::Error);
+        let lines = ["fine", "boom"];
+        let found = |classifier: RegexClassifier, tool_name, command| {
+            let context = ClassifyContext { tool_name, command };
+            classifier.classify_all(&context, &lines).len()
+        };
+        let bash = || {
+            RegexClassifier::new("t", vec![rule()])
+                .unwrap()
+                .with_tools(vec!["Bash".to_owned()])
+                .with_command(Regex::new("^make").unwrap())
+        };
+        assert_eq!(found(bash(), "Bash", Some("make all")), 1);
+        assert_eq!(found(bash(), "Bash", Some("ls")), 0);
+        assert_eq!(found(bash(), "Bash", None), 0);
+        assert_eq!(found(bash(), "Read", Some("make all")), 0);
     }
 
     #[test]

@@ -21,7 +21,8 @@ its own process) and then through a daemon started beforehand. It exits
 non-zero when a pass-through p50 is more than 1.5 ms above the p50 of
 `ctxgraph --version` from the same run (D14), a 1 MB trim p95 exceeds
 50 ms in either mode, or the one-line edit through the daemon exceeds
-20 ms. It then repeats pass-through and the 1 MB trim with two plugins
+20 ms. Its databases lie in the temporary directory; where that is in
+memory, set `TMPDIR` to a directory on a disk to include the disk syncs. It then repeats pass-through and the 1 MB trim with two plugins
 enabled, the example `go-test-classifier` in the classifier chain and the
 test policy `probe-policy` first in `hook.policies`, and fails when,
 through the daemon, either exceeds twice its built-in budget (section 8,
@@ -40,6 +41,38 @@ file's definitions. `CTXGRAPH_BENCH_CORPUS` indexes a given directory
 instead.
 
 ## Results
+
+### Hooks in memory and on an NVMe disk, 2026-12-17
+
+Same machine, load average 2 to 3, 200 runs each, p95 unless stated. The
+results below this section were all measured with the database in memory.
+
+| Operation | Memory | NVMe (f2fs) | Budget | Status |
+|---|---|---|---|---|
+| Pass-through, own process | p50 0.83 ms above the baseline p50 (3.05 ms) | p50 0.96 ms above | p50 ≤ 1.5 ms above (D14) | met |
+| Trim 1 MB, through the daemon | 42.7 ms | 44.2 ms | ≤ 50 ms (D11) | met |
+| Trim 1 MB, own process | 47.0 ms | 70.4 ms | ≤ 50 ms (D11) | met in memory only |
+| Edit, 2,000-line file, one line changed, through the daemon | 19.3 ms | 21.6 ms | ≤ 20 ms (D12) | met in memory only |
+| Trim 1 MB, classifier plugin, through the daemon | 48.3 ms | 53.5 ms | ≤ 100 ms (D18) | met |
+
+On the disk, a hook that does the work itself waits for four syncs when it
+closes the database, about 16 ms. With the daemon, the default, this
+happens on the first call, which starts it, and whenever it cannot answer.
+
+What made the difference:
+
+- The daemon checkpoints the database after its answer (design 5.11). On
+  the commit, the syncs put the p95 of a 1 MB trim on NVMe at 90.8 ms.
+- A classifier decides once per output whether it applies, and asks for a
+  line's matches, which allocates, only when the line has any: a third fewer
+  instructions for a whole trim.
+- `graph.library_methods` defaults to the word `builtin`. Its 140 names, part
+  of the configuration every hook loads, had doubled the instructions of a
+  pass-through.
+- The extractor remembers the way down to the last node whose parent it
+  needed. tree-sitter's `Node::parent` searches from the root each time; with
+  it, an edit of a 2,000-line file of real Rust took 27.1 ms at the median
+  instead of 21.2 ms. The file of this benchmark is simpler and shows less.
 
 ### Hooks with the trimming rules of design 5.15, 2026-12-17
 

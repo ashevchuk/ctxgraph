@@ -17,7 +17,9 @@ use ctxgraph_graph::index::{
 };
 use ctxgraph_graph::lock::{LockFiles, Progress};
 use ctxgraph_graph::query::{GraphQueries, OutlineEntry};
-use ctxgraph_store::{SqliteGraphStore, SqliteOutputStore, StoreOptions};
+use ctxgraph_store::{
+    SqliteGraphStore, SqliteOutputStore, StoreOptions, checkpoint, checkpoint_due,
+};
 
 use crate::enrich::EnrichOutcome;
 use crate::pipeline::{Engine, GraphLookup};
@@ -30,6 +32,9 @@ pub const HOME_ENV: &str = "CTXGRAPH_HOME";
 pub const PROJECT_FILE: &str = ".ctxgraph.toml";
 /// Longest project name kept in a database file name.
 const MAX_NAME_CHARS: usize = 40;
+/// With background checkpoints a commit checkpoints by itself only when the
+/// log is this many times over its limit.
+const BACKGROUND_CHECKPOINT_SLACK: u32 = 16;
 /// Hex digits of the project path hash in a database file name.
 const HASH_DIGITS: usize = 16;
 
@@ -243,6 +248,9 @@ pub struct Setup {
     /// Whether process plugins may be started here; a hook answering in its
     /// own process sets it off (design 5.5.3).
     pub process_plugins: bool,
+    /// The caller runs [`Setup::checkpoint`] after its work, so the stores
+    /// do not make a request wait for it.
+    pub background_checkpoints: bool,
 }
 
 impl Setup {
@@ -305,6 +313,7 @@ impl Setup {
             files,
             env,
             process_plugins: true,
+            background_checkpoints: false,
         })
     }
 
@@ -339,12 +348,33 @@ impl Setup {
     }
 
     pub fn open_store(&self) -> Result<SqliteOutputStore> {
-        SqliteOutputStore::open(&self.database_path(), &self.store_options()?)
+        SqliteOutputStore::open(&self.database_path(), &self.connection_options()?)
+    }
+
+    fn connection_options(&self) -> Result<StoreOptions> {
+        let mut options = self.store_options()?;
+        if self.background_checkpoints {
+            options.checkpoint_wal_kib = options
+                .checkpoint_wal_kib
+                .saturating_mul(BACKGROUND_CHECKPOINT_SLACK);
+        }
+        Ok(options)
+    }
+
+    pub fn checkpoint_due(&self) -> Result<bool> {
+        Ok(checkpoint_due(
+            &self.database_path(),
+            &self.store_options()?,
+        ))
+    }
+
+    pub fn checkpoint(&self) -> Result<()> {
+        checkpoint(&self.database_path(), &self.store_options()?)
     }
 
     pub fn open_graph_store(&self) -> Result<SqliteGraphStore> {
         Ok(
-            SqliteGraphStore::open(&self.database_path(), &self.store_options()?)?
+            SqliteGraphStore::open(&self.database_path(), &self.connection_options()?)?
                 .with_language_families(&self.resolved.config.graph.language_families)
                 .with_reference_rules(self.resolved.config.graph.reference_rules()),
         )

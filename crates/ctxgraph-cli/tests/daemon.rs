@@ -453,3 +453,36 @@ fn a_hung_daemon_is_bypassed() {
         env.error_log()
     );
 }
+
+#[test]
+fn the_daemon_checkpoints_after_its_answers() {
+    const LIMIT_KIB: u64 = 256;
+    let env = Env::new();
+    let limit = LIMIT_KIB.to_string();
+    let hook = || {
+        let mut cmd = env.cmd();
+        cmd.env(
+            "CTXGRAPH_COMPONENTS__STORE__SQLITE__CHECKPOINT_WAL_KIB",
+            &limit,
+        );
+        let answer = env.hook_with(&mut cmd);
+        assert!(answer.contains("[ctxgraph] Output trimmed"), "{answer}");
+    };
+    let log_bytes = || {
+        walk(&env.home())
+            .iter()
+            .filter(|path| path.to_string_lossy().ends_with(".sqlite-wal"))
+            .map(|path| std::fs::metadata(path).map_or(0, |file| file.len()))
+            .sum::<u64>()
+    };
+    let _daemon = env.start_daemon_with(&env.binary, &[]);
+    wait_until("the daemon answers", || env.running());
+    wait_until("the log starts anew", || {
+        let before = log_bytes();
+        // Far below the size at which a commit would checkpoint by itself.
+        assert!(before < 8 * LIMIT_KIB * 1024, "the log grew to {before}");
+        hook();
+        log_bytes() < before
+    });
+    assert_eq!(env.error_log(), "");
+}

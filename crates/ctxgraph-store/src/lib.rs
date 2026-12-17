@@ -6,7 +6,7 @@ mod open;
 mod output;
 
 pub use graph::SqliteGraphStore;
-pub use open::StoreOptions;
+pub use open::{StoreOptions, checkpoint, checkpoint_due};
 pub use output::SqliteOutputStore;
 
 /// SQLite integers are `i64`; a larger count or line number (such as

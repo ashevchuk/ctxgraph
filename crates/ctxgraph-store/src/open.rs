@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 
 use crate::migrations::migrate;
@@ -21,6 +21,9 @@ pub struct StoreOptions {
     /// default: indexing a large output takes hundreds of milliseconds, so
     /// it is left to the next search.
     pub index_on_write: bool,
+    /// Size of the write-ahead log beyond which it is copied into the
+    /// database.
+    pub checkpoint_wal_kib: u32,
 }
 
 impl Default for StoreOptions {
@@ -29,6 +32,7 @@ impl Default for StoreOptions {
             busy_timeout_ms: 1_000,
             cache_size_kib: 8 * 1024,
             index_on_write: false,
+            checkpoint_wal_kib: 4 * 1024,
         }
     }
 }
@@ -50,12 +54,38 @@ pub fn open_database(path: &Path, options: &StoreOptions) -> ctxgraph_core::Resu
         )));
     }
     conn.execute_batch(&format!(
-        "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -{};",
-        options.cache_size_kib
+        "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -{}; \
+         PRAGMA wal_autocheckpoint = {}; PRAGMA journal_size_limit = 0;",
+        options.cache_size_kib,
+        (options.checkpoint_wal_kib / PAGE_KIB).max(1)
     ))
     .map_err(storage_error)?;
     migrate(&mut conn)?;
     Ok(conn)
+}
+
+/// SQLite's default page size; the limit of the write-ahead log is set in
+/// pages.
+const PAGE_KIB: u32 = 4;
+
+/// Whether the write-ahead log of the database at `path` is over
+/// `checkpoint_wal_kib`.
+pub fn checkpoint_due(path: &Path, options: &StoreOptions) -> bool {
+    let mut log = path.as_os_str().to_owned();
+    log.push("-wal");
+    std::fs::metadata(log)
+        .is_ok_and(|file| file.len() > u64::from(options.checkpoint_wal_kib) * 1024)
+}
+
+/// Copies the write-ahead log into the database without blocking writers.
+/// The next write starts the log anew and truncates its file.
+pub fn checkpoint(path: &Path, options: &StoreOptions) -> ctxgraph_core::Result<()> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(storage_error)?;
+    conn.busy_timeout(Duration::from_millis(options.busy_timeout_ms))
+        .map_err(storage_error)?;
+    conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+        .map_err(storage_error)
 }
 
 /// Pause between attempts to switch a busy new database to WAL.

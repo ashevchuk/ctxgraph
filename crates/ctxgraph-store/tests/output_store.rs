@@ -5,7 +5,7 @@ use ctxgraph_core::output::{
 };
 use ctxgraph_core::signal::{LineSignal, Severity, Signal, SignalKind};
 use ctxgraph_core::traits::OutputStore;
-use ctxgraph_store::{SqliteOutputStore, StoreOptions};
+use ctxgraph_store::{SqliteOutputStore, StoreOptions, checkpoint, checkpoint_due};
 
 const LOG: &str = "\
    Compiling demo v0.1.0
@@ -534,4 +534,29 @@ fn outputs_of_a_session_come_newest_first() {
     assert_eq!(summary, [(&second, 1, 9), (&first, 7, LOG.len() as u64)]);
     assert_eq!(outputs[0].meta, meta("s1", "/p"));
     assert_eq!(store.session_outputs("s3").unwrap(), Vec::new());
+}
+
+#[test]
+fn a_checkpoint_lets_the_log_start_anew() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db/output.sqlite");
+    let log_bytes = || {
+        std::fs::metadata(dir.path().join("db/output.sqlite-wal"))
+            .unwrap()
+            .len()
+    };
+    let store = open(dir.path());
+    let small = StoreOptions {
+        checkpoint_wal_kib: 64,
+        ..StoreOptions::default()
+    };
+    assert!(!checkpoint_due(&dir.path().join("missing.sqlite"), &small));
+    while !checkpoint_due(&path, &small) {
+        put(&store, LOG, "s1", "/p");
+    }
+    let before = log_bytes();
+    checkpoint(&path, &small).unwrap();
+    put(&store, LOG, "s1", "/p");
+    assert!(log_bytes() < before, "{} of {before}", log_bytes());
+    assert!(!checkpoint_due(&path, &small));
 }

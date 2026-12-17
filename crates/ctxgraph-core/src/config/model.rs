@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use toml::Table;
 
 use crate::event::{Action, Budget, OutlineFallback};
-use crate::graph::{ReferenceRules, ReferenceScope};
+use crate::graph::{
+    BUILTIN_LIBRARY_METHODS, DEFAULT_MAX_REFERENCE_CANDIDATES, DEFAULT_REFERENCE_SCOPES,
+    ReferenceRules, ReferenceScope, library_methods,
+};
 use crate::signal::Severity;
 
 const DEFAULT_HOOK_DEADLINE_MS: u64 = 2_000;
@@ -477,6 +480,8 @@ pub struct GraphConfig {
     pub max_reference_candidates: usize,
     /// Method names that usually belong to a library type; called on a value
     /// of unknown type they are not linked to the project's definitions.
+    /// `builtin` stands for the built-in list, which is spelled out only
+    /// when the rules are needed: every hook loads the configuration.
     pub library_methods: BTreeSet<String>,
     /// Community detector by name, finding the parts of the project.
     pub community_detector: String,
@@ -489,7 +494,7 @@ impl GraphConfig {
         ReferenceRules {
             scopes: self.reference_scopes.clone(),
             max_candidates: self.max_reference_candidates,
-            library_methods: self.library_methods.clone(),
+            library_methods: library_methods(self.library_methods.iter().map(String::as_str)),
         }
     }
 }
@@ -518,9 +523,9 @@ impl Default for GraphConfig {
             mention_resolver: "default".to_owned(),
             outline_max_entries: DEFAULT_OUTLINE_MAX_ENTRIES,
             max_mention_lines: DEFAULT_MAX_MENTION_LINES,
-            reference_scopes: ReferenceRules::default().scopes,
-            max_reference_candidates: ReferenceRules::default().max_candidates,
-            library_methods: ReferenceRules::default().library_methods,
+            reference_scopes: DEFAULT_REFERENCE_SCOPES.to_vec(),
+            max_reference_candidates: DEFAULT_MAX_REFERENCE_CANDIDATES,
+            library_methods: BTreeSet::from([BUILTIN_LIBRARY_METHODS.to_owned()]),
             community_detector: "louvain".to_owned(),
             enrichers: Vec::new(),
             language_families: vec![

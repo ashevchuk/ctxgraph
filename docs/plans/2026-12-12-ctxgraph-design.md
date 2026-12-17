@@ -117,7 +117,8 @@ benchmarks, CI, lints.
   cold hook process from start to exit (section 8). The daemon (phase 4) is
   expected to bring the cold figure under 30 ms; it is not moved earlier for
   this. (Measured in phase 4: through the daemon a 1 MB trim is about 3 ms
-  faster, not under 30 ms; both modes meet the 50 ms budget.)
+  faster, not under 30 ms; both modes meet the 50 ms budget with the
+  database in memory, and on an NVMe disk only the daemon does.)
 - D12. The daemon comes right after the graph half (phase 4), ahead of the
   WASM plugins: an edit hook in a fresh process pays the tags query compile
   (9 to 85 ms per language) and a full parse, so the single-file update
@@ -345,8 +346,8 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   enclosing object; a value; or, in Python, JavaScript and TypeScript, a
   value or a module. A call on a value never names a free function in C,
   C++ and Rust, where only methods are called that way. If its name is in
-  `graph.library_methods`, the methods of standard collections, strings,
-  iterators, files and the DOM, it is left ambiguous and `neighbors` says
+  `graph.library_methods`, by default `"builtin"`: the methods of standard
+  collections, strings, iterators, files and the DOM, it is left ambiguous and `neighbors` says
   why. Over four projects (Rust, C++, Python, JavaScript) this removes 1,697
   of 29,115 resolved calls. Read one by one, about 50 of 60 removed links
   were wrong and about 53 of 60 remaining links of such calls are right.
@@ -356,6 +357,22 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   `matches`). The grammar leaves a macro's arguments unparsed, so a name
   before parentheses there counts as a call; tests make most of theirs
   inside `assert!` and `assert_eq!`.
+- In C, C++ and TypeScript every mention of a type is a reference to it,
+  except where the name is defined, is a template or type parameter, lies in
+  `std`, or is already a call or a base class. A C or C++ type named without
+  a body (`class Widget;`) is not a definition, or the forward declarations
+  of a common class would make every reference to it ambiguous. A type
+  reference never names a method, and takes a type over anything else of the
+  same name in every scope, because a constructor carries its class's name
+  and often sits in a nearer file.
+- Function-like C and C++ macros and C++ conversion operators
+  (`operator bool`) are definitions. A variable built with arguments inside
+  a function (`Database db(path);`) is not, although the grammar reads it as
+  a function declaration.
+- Qualified names and type arguments (`a::b::make<int>`) are taken apart in
+  the extractor, not spelled out in the query: the C++ query with three
+  levels of qualifiers took 853 ms to compile, without them 79 ms. Every
+  process that extracts a file pays for that.
 - A file starting like a markup document is rejected by the built-in
   extractors (`Extractor::rejects`): Qt translations are XML named `.ts`.
 - Resolution happens in Rust over the candidates SQL
@@ -739,6 +756,16 @@ falls back to the hook doing the work itself (A2).
   nodes). Session-start indexing runs in the daemon instead of a spawned
   process, under the same index lock, and the daemon does not exit for
   idleness while it runs.
+- **Checkpoints after the answer.** SQLite copies its write-ahead log into
+  the database on the commit that makes the log exceed a limit, and waits
+  for the disk. On an NVMe disk this put the p95 of a 1 MB trim through the
+  daemon at 90.8 ms with a median of 41.8 ms. The daemon therefore
+  checkpoints on a thread of its own, once a request has left more than
+  `checkpoint_wal_kib` in the log; its stores checkpoint on commit only at
+  16 times that, should the thread fall behind. A hook without the daemon
+  still pays for the checkpoint when it closes the database: skipping it
+  lets the log grow without bound, and skipping the disk syncs can corrupt
+  the database on a power loss.
 - **Hook process.** A hook that answers itself does the work on its main
   thread; a watchdog thread ends the process at `hook.deadline_ms` (time
   spent asking the daemon counted) with one log line and nothing printed.
