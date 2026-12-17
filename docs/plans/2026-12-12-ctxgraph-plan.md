@@ -27,6 +27,7 @@ Phase 7:
 | What is trimmed by default | 5.15 | done |
 | Definitions and calls the graph misses or invents | 5.4 | done |
 | C++ type references, macros and conversion operators in the graph | 5.4 | done |
+| Qualified names and lexical scoping when references resolve | 5.4 | done |
 | Latency budgets measured on a disk | 5.11 | the two above open |
 | Hosts Codex and Gemini CLI; languages Java, Perl, shell | none yet | postponed until the existing parts hold up on real projects and sessions |
 

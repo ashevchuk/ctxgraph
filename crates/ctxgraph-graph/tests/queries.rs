@@ -320,3 +320,68 @@ fn overview_summarizes_the_project() {
         "{uses:?}"
     );
 }
+
+#[test]
+fn a_qualified_call_reaches_an_inherited_member_in_every_query() {
+    let project = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let files = [
+        (
+            "shape.hpp",
+            "class Shape { public: static int area() { return 1; } };\n",
+        ),
+        (
+            "field.hpp",
+            "class Field { public: static int area() { return 2; } };\n",
+        ),
+        (
+            "square.hpp",
+            "class Square : public Shape { public: int side; };\n",
+        ),
+        (
+            "use/main.cpp",
+            "int run() { return Square::area() + fs::area(); }\n",
+        ),
+        ("use/other.cpp", "int lib() { return fs::area(); }\n"),
+    ];
+    std::fs::create_dir(project.path().join("use")).unwrap();
+    for (path, text) in files {
+        std::fs::write(project.path().join(path), text).unwrap();
+    }
+    let store =
+        SqliteGraphStore::open(&data.path().join("g.sqlite"), &StoreOptions::default()).unwrap();
+    Indexer::new(
+        project.path(),
+        &store,
+        vec![Box::new(builtin("cpp").unwrap().unwrap()) as Box<dyn Extractor>],
+        IndexOptions {
+            max_file_bytes: 1 << 20,
+            max_mean_line_bytes: 500,
+        },
+    )
+    .run(&mut |_| {})
+    .unwrap();
+
+    let neighbors = |node: &str, direction| {
+        let found = store.neighbors(&id(node), direction, &[EdgeKind::Calls]);
+        ids(found.unwrap().into_iter().map(|(_, n)| n.id))
+    };
+    let area = "shape.hpp#Shape::area";
+    assert_eq!(neighbors("use/main.cpp#run", Direction::Outgoing), [area]);
+    assert_eq!(neighbors("use/other.cpp#lib", Direction::Outgoing), [""; 0]);
+    assert_eq!(neighbors(area, Direction::Incoming), ["use/main.cpp#run"]);
+    assert_eq!(
+        neighbors("field.hpp#Field::area", Direction::Incoming),
+        [""; 0]
+    );
+    let most_referenced = store.overview(10).unwrap().most_referenced;
+    let uses: Vec<(&str, u64)> = most_referenced
+        .iter()
+        .map(|(node, count)| (node.id.0.as_str(), *count))
+        .collect();
+    assert!(uses.contains(&(area, 1)), "{uses:?}");
+    assert!(
+        !uses.iter().any(|(node, _)| node.starts_with("field.hpp")),
+        "{uses:?}"
+    );
+}

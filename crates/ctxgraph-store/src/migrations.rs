@@ -145,6 +145,11 @@ ALTER TABLE edges ADD COLUMN score INTEGER;
     r"
 ALTER TABLE refs ADD COLUMN receiver TEXT NOT NULL DEFAULT 'none';
 ",
+    // What a name is qualified with (design 5.4); files are extracted again,
+    // as above.
+    r"
+ALTER TABLE refs ADD COLUMN qualifier TEXT;
+",
 ];
 
 /// Schema version this build writes.

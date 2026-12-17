@@ -738,10 +738,15 @@ fn a_call_records_what_it_is_made_on() {
             .map(|r| (r.name, r.receiver))
             .collect()
     };
-    let expected = |on_value: Receiver| {
+    let expected = |language: &str, on_value: Receiver| {
+        let alone = if ["c", "cpp"].contains(&language) {
+            Receiver::NameOrMember
+        } else {
+            Receiver::Name
+        };
         [
-            ("bare".to_owned(), Receiver::None),
-            ("own".to_owned(), Receiver::None),
+            ("bare".to_owned(), alone),
+            ("own".to_owned(), Receiver::Enclosing),
             ("field".to_owned(), on_value),
             ("value".to_owned(), on_value),
         ]
@@ -780,10 +785,82 @@ fn a_call_records_what_it_is_made_on() {
     ] {
         assert_eq!(
             receivers(language, path, source),
-            expected(on_value),
+            expected(language, on_value),
             "{language}"
         );
     }
+}
+
+#[test]
+fn a_qualified_name_records_its_innermost_qualifier() {
+    let references = |language: &str, path: &str, source: &str| -> Vec<String> {
+        let graph = builtin(language)
+            .unwrap()
+            .unwrap()
+            .extract(Path::new(path), source.as_bytes())
+            .unwrap();
+        let mut found: Vec<String> = graph
+            .references
+            .into_iter()
+            .filter(|r| r.receiver != Receiver::Macro)
+            .map(|r| {
+                let qualifier = r.qualifier.as_deref().unwrap_or("-");
+                format!("{} {qualifier} {}", r.name, r.receiver.name())
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    assert_eq!(
+        references(
+            "cpp",
+            "a.cpp",
+            "void f() { fs::path(p); app::index::open(); Box<int>::make<char>(); ::global(); alone(); std::move(x); }
+             void g(json::Value &v, std::string s);"
+        ),
+        [
+            "Box - name_or_member",
+            "Value json none",
+            "alone - name_or_member",
+            "global - none",
+            "make Box none",
+            "open index none",
+            "path fs none",
+        ]
+    );
+    assert_eq!(
+        references(
+            "rust",
+            "a.rs",
+            "impl Parser { fn f() {
+                Vec::<u8>::new(); crate::graph::open(); super::up(); Self::own(); <T as Tr>::cast();
+                vec![Lexer::make(), self::near(), Self::listed()];
+            } }"
+        ),
+        [
+            "cast - none",
+            "listed - enclosing",
+            "make Lexer none",
+            "near - none",
+            "new Vec none",
+            "open graph none",
+            "own - enclosing",
+            "up - none",
+        ]
+    );
+}
+
+#[test]
+fn a_nested_cpp_namespace_is_part_of_the_names_inside_it() {
+    let source = "namespace app::index {\nclass Database { void open(); };\n}\n";
+    assert_eq!(
+        extracted("cpp", "a.hpp", source).0,
+        [
+            "module app::index",
+            "type app::index::Database",
+            "method app::index::Database::open",
+        ]
+    );
 }
 
 #[test]
@@ -851,13 +928,13 @@ fn f() {
         [
             "matches macro",
             "assert_eq macro",
-            "bare none",
-            "own none",
+            "bare name",
+            "own enclosing",
             "field value",
             "assert macro",
-            "deep none",
+            "deep name",
             "value value",
-            "Some none",
+            "Some name",
             "format macro",
             "named none",
             "vec macro",

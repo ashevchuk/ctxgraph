@@ -272,6 +272,7 @@ pub fn file_graph(
             name: reference.name.clone(),
             kind: EdgeKind::from_name(&reference.kind),
             receiver: Receiver::None,
+            qualifier: None,
             line: reference.line,
         });
     }

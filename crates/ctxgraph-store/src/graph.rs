@@ -5,9 +5,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use ctxgraph_core::graph::{
-    AmbiguousReference, Confidence, Direction, Edge, EdgeKind, FileGraph, FileLink, FileLinks,
-    FileRecord, GraphOverview, GraphStats, Node, NodeId, NodeKind, Receiver, ReferenceRules,
-    Resolution, Score, Span, resolve_reference,
+    AmbiguousReference, Candidate, Confidence, Direction, Edge, EdgeKind, FileGraph, FileLink,
+    FileLinks, FileRecord, GraphOverview, GraphStats, Node, NodeId, NodeKind, Qualifier, Receiver,
+    ReferenceRules, ReferenceSite, Resolution, Score, Span, resolve_reference,
 };
 use ctxgraph_core::traits::GraphStore;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -18,6 +18,10 @@ use crate::{sql_int, storage_error};
 // An enricher's node may name its own file; others take their row's path.
 const NODE_COLUMNS: &str = "n.id, n.kind, n.name, n.qualified_name, coalesce(n.path, f.path), \
      n.start_byte, n.end_byte, n.start_line, n.end_line";
+const NODE_COLUMN_COUNT: usize = 9;
+/// The function a node `n` is local to, if any.
+const LOCAL_TO: &str = "(SELECT o.qualified_name FROM edges e JOIN nodes o ON o.id = e.src
+      WHERE e.dst = n.id AND e.kind = 'contains' AND o.kind IN ('function', 'method') LIMIT 1)";
 /// `files.kind` of rows extracted from source files.
 const SOURCE_KIND: &str = "source";
 /// `files.kind` of enricher contributions.
@@ -25,6 +29,88 @@ const ENRICHMENT_KIND: &str = "enrichment";
 /// Contributions are stored under this prefix, which no path relative to
 /// the project root can start with.
 const ENRICHMENT_PATH_PREFIX: &str = "/enrichment/";
+
+/// A row of `refs` and the file it is in.
+struct StoredReference {
+    source: String,
+    name: String,
+    kind: EdgeKind,
+    path: String,
+    receiver: Receiver,
+    qualifier: Option<String>,
+}
+
+impl StoredReference {
+    const COLUMNS: &str = "r.src, r.name, r.kind, rf.path, r.receiver, r.qualifier";
+    const COLUMN_COUNT: usize = 6;
+
+    /// Reads [`Self::COLUMNS`] starting at column `first`.
+    fn from_row(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            source: row.get(first)?,
+            name: row.get(first + 1)?,
+            kind: EdgeKind::from_name(&row.get::<_, String>(first + 2)?),
+            path: row.get(first + 3)?,
+            receiver: Receiver::from_name(&row.get::<_, String>(first + 4)?),
+            qualifier: row.get(first + 5)?,
+        })
+    }
+
+    fn resolve<'a>(
+        &self,
+        qualifier: Option<&Qualifier>,
+        candidates: &'a [Candidate],
+        rules: &ReferenceRules,
+    ) -> Resolution<'a> {
+        let site = ReferenceSite {
+            path: Path::new(&self.path),
+            scope: qualified_name_in(&self.source),
+            kind: &self.kind,
+            receiver: self.receiver,
+            qualifier,
+        };
+        resolve_reference(&site, candidates, rules)
+    }
+}
+
+/// What the project knows of `name` as a qualifier. `named` gives the
+/// definitions of a name and `bases_of` the names a type inherits from.
+fn known_qualifier<E>(
+    name: &str,
+    mut named: impl FnMut(&str) -> Result<Vec<Node>, E>,
+    mut bases_of: impl FnMut(&NodeId) -> Result<Vec<String>, E>,
+) -> Result<Qualifier, E> {
+    let mut definitions = named(name)?;
+    definitions.retain(|node| matches!(node.kind, NodeKind::Type | NodeKind::Module));
+    let mut bases: Vec<String> = Vec::new();
+    let mut unvisited = definitions.clone();
+    while let Some(node) = unvisited.pop() {
+        for base in bases_of(&node.id)? {
+            if base != name && !bases.contains(&base) {
+                unvisited.extend(
+                    named(&base)?
+                        .into_iter()
+                        .filter(|n| n.kind == NodeKind::Type),
+                );
+                bases.push(base);
+            }
+        }
+    }
+    Ok(Qualifier {
+        name: name.to_owned(),
+        definitions,
+        bases,
+    })
+}
+
+/// The qualified name in a node id, `<path>#<qualified name>[@<line>[.<n>]]`.
+fn qualified_name_in(id: &str) -> &str {
+    let name = id.split_once('#').map_or("", |(_, name)| name);
+    match name.rsplit_once('@') {
+        Some((name, line)) if line.starts_with(|c: char| c.is_ascii_digit()) => name,
+        _ => name,
+    }
+}
 
 fn enrichment_path(enricher: &str) -> String {
     format!("{ENRICHMENT_PATH_PREFIX}{enricher}")
@@ -95,15 +181,37 @@ impl SqliteGraphStore {
     }
 
     /// Definitions named `name` in files of language family `family`.
-    fn candidates(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<Node>> {
-        self.query_nodes(
-            &format!(
-                "SELECT {NODE_COLUMNS} FROM nodes n JOIN files f ON f.id = n.file_id
-                 WHERE n.name = ?1 AND n.kind != 'file' AND {} = ?2
-                 ORDER BY f.path, n.start_line, n.qualified_name",
-                self.family("f")
-            ),
-            params![name, family],
+    fn candidates(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<Candidate>> {
+        let sql = format!(
+            "SELECT {NODE_COLUMNS}, {LOCAL_TO} FROM nodes n JOIN files f ON f.id = n.file_id
+             WHERE n.name = ?1 AND n.kind != 'file' AND {} = ?2
+             ORDER BY f.path, n.start_line, n.qualified_name",
+            self.family("f")
+        );
+        let mut stmt = self.conn.prepare_cached(&sql).map_err(storage_error)?;
+        let rows = stmt
+            .query_map(params![name, family], candidate_from_row)
+            .map_err(storage_error)?;
+        rows.collect::<Result<_, _>>().map_err(storage_error)
+    }
+
+    fn qualifier(&self, name: &str, family: &str) -> ctxgraph_core::Result<Qualifier> {
+        let mut inherits = self
+            .conn
+            .prepare_cached("SELECT DISTINCT name FROM refs WHERE src = ?1 AND kind = 'inherits'")
+            .map_err(storage_error)?;
+        known_qualifier(
+            name,
+            |name| {
+                let found = self.candidates(name, family)?;
+                Ok(found.into_iter().map(|candidate| candidate.node).collect())
+            },
+            |id| {
+                let names = inherits
+                    .query_map([&id.0], |row| row.get(0))
+                    .map_err(storage_error)?;
+                names.collect::<Result<_, _>>().map_err(storage_error)
+            },
         )
     }
 
@@ -114,52 +222,55 @@ impl SqliteGraphStore {
         id: &NodeId,
     ) -> ctxgraph_core::Result<(Vec<Neighbor>, Vec<AmbiguousReference>)> {
         let sql = format!(
-            "SELECT DISTINCT r.name, r.kind, rf.path, {}, r.receiver
+            "SELECT DISTINCT {}, {}
              FROM refs r JOIN files rf ON rf.id = r.file_id
              WHERE r.src = ?1
-             ORDER BY r.name, r.kind, r.receiver",
+             ORDER BY r.name, r.kind, r.receiver, r.qualifier",
+            StoredReference::COLUMNS,
             self.family("rf")
         );
-        let references: Vec<(String, String, String, String, String)> = {
+        let references: Vec<(StoredReference, String)> = {
             let mut stmt = self.conn.prepare_cached(&sql).map_err(storage_error)?;
             let rows = stmt
                 .query_map([&id.0], |row| {
                     Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
+                        StoredReference::from_row(row, 0)?,
+                        row.get(StoredReference::COLUMN_COUNT)?,
                     ))
                 })
                 .map_err(storage_error)?;
             rows.collect::<Result<_, _>>().map_err(storage_error)?
         };
-        let mut candidates: HashMap<(String, String), Vec<Node>> = HashMap::new();
+        let mut candidates: HashMap<(String, String), Vec<Candidate>> = HashMap::new();
+        let mut qualifiers: HashMap<(String, String), Qualifier> = HashMap::new();
         let mut edges = Vec::new();
         let mut ambiguous = Vec::new();
         let mut seen = BTreeSet::new();
-        for (name, kind, path, family, receiver) in references {
-            let key = (name, family);
+        for (reference, family) in references {
+            let key = (reference.name.clone(), family);
             if !candidates.contains_key(&key) {
                 let found = self.candidates(&key.0, &key.1)?;
                 candidates.insert(key.clone(), found);
             }
-            let kind = EdgeKind::from_name(&kind);
-            let resolution = resolve_reference(
-                Path::new(&path),
-                &kind,
-                Receiver::from_name(&receiver),
-                &candidates[&key],
-                &self.rules,
-            );
-            match resolution {
+            let qualifier = match &reference.qualifier {
+                Some(name) if !candidates[&key].is_empty() => {
+                    let key = (name.clone(), key.1.clone());
+                    if !qualifiers.contains_key(&key) {
+                        let known = self.qualifier(&key.0, &key.1)?;
+                        qualifiers.insert(key.clone(), known);
+                    }
+                    qualifiers.get(&key)
+                }
+                _ => None,
+            };
+            let kind = &reference.kind;
+            match reference.resolve(qualifier, &candidates[&key], &self.rules) {
                 Resolution::Unresolved => {}
                 Resolution::Ambiguous { candidates, reason } => {
                     if seen.insert((key.0.clone(), kind.to_string())) {
                         ambiguous.push(AmbiguousReference {
                             name: key.0.clone(),
-                            kind,
+                            kind: kind.clone(),
                             candidates,
                             reason,
                         });
@@ -199,43 +310,47 @@ impl SqliteGraphStore {
             .map_err(storage_error)?;
         let candidates = self.candidates(&target.name, &family)?;
         let sql = format!(
-            "SELECT DISTINCT {NODE_COLUMNS}, r.kind, rf.path, r.receiver
+            "SELECT DISTINCT {NODE_COLUMNS}, {}
              FROM refs r
              JOIN files rf ON rf.id = r.file_id
              JOIN nodes n ON n.id = r.src
              JOIN files f ON f.id = n.file_id
              WHERE r.name = ?1 AND {} = ?2
              ORDER BY f.path, n.start_line, n.qualified_name",
+            StoredReference::COLUMNS,
             self.family("rf")
         );
         let mut stmt = self.conn.prepare_cached(&sql).map_err(storage_error)?;
         let rows = stmt
-            .query_map(params![target.name, family], |row| {
+            .query_map(params![target.name, &family], |row| {
                 Ok((
                     node_from_row(row)?,
-                    EdgeKind::from_name(&row.get::<_, String>(9)?),
-                    row.get::<_, String>(10)?,
-                    Receiver::from_name(&row.get::<_, String>(11)?),
+                    StoredReference::from_row(row, NODE_COLUMN_COUNT)?,
                 ))
             })
             .map_err(storage_error)?;
+        let mut qualifiers: HashMap<String, Qualifier> = HashMap::new();
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         for row in rows {
-            let (source, kind, path, receiver) = row.map_err(storage_error)?;
+            let (source, reference) = row.map_err(storage_error)?;
             if source.id == target.id {
                 continue;
             }
-            let links_here = match resolve_reference(
-                Path::new(&path),
-                &kind,
-                receiver,
-                &candidates,
-                &self.rules,
-            ) {
+            let qualifier = match &reference.qualifier {
+                Some(name) => {
+                    if !qualifiers.contains_key(name) {
+                        qualifiers.insert(name.clone(), self.qualifier(name, &family)?);
+                    }
+                    qualifiers.get(name)
+                }
+                None => None,
+            };
+            let links_here = match reference.resolve(qualifier, &candidates, &self.rules) {
                 Resolution::Targets(targets) => targets.iter().any(|t| t.id == target.id),
                 Resolution::Unresolved | Resolution::Ambiguous { .. } => false,
             };
+            let kind = reference.kind;
             if links_here && seen.insert((source.id.0.clone(), kind.to_string())) {
                 out.push((inferred_edge(&source.id, &target.id, kind), source));
             }
@@ -299,6 +414,23 @@ impl SqliteGraphStore {
         Ok(out)
     }
 
+    /// Names each type inherits from, by node id.
+    fn bases(&self) -> ctxgraph_core::Result<HashMap<String, Vec<String>>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT src, name FROM refs WHERE kind = 'inherits'")
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(storage_error)?;
+        let mut bases: HashMap<String, Vec<String>> = HashMap::new();
+        for row in rows {
+            let (source, name) = row.map_err(storage_error)?;
+            bases.entry(source).or_default().push(name);
+        }
+        Ok(bases)
+    }
+
     /// Calls `visit` with the file, the source node id and the targets of
     /// every reference that resolves. Returns all definitions by node id.
     fn resolved_references(
@@ -306,10 +438,10 @@ impl SqliteGraphStore {
         mut visit: impl FnMut(&str, &str, &[&Node]),
     ) -> ctxgraph_core::Result<HashMap<String, Node>> {
         let mut nodes_by_id = HashMap::new();
-        let mut candidates: HashMap<(String, String), Vec<Node>> = HashMap::new();
+        let mut candidates: HashMap<(String, String), Vec<Candidate>> = HashMap::new();
         {
             let sql = format!(
-                "SELECT {NODE_COLUMNS}, {} FROM nodes n JOIN files f ON f.id = n.file_id
+                "SELECT {NODE_COLUMNS}, {LOCAL_TO}, {} FROM nodes n JOIN files f ON f.id = n.file_id
                  WHERE n.kind != 'file'
                  ORDER BY f.path, n.start_line, n.qualified_name",
                 self.family("f")
@@ -317,44 +449,66 @@ impl SqliteGraphStore {
             let mut stmt = self.conn.prepare(&sql).map_err(storage_error)?;
             let rows = stmt
                 .query_map([], |row| {
-                    Ok((node_from_row(row)?, row.get::<_, String>(9)?))
+                    Ok((
+                        candidate_from_row(row)?,
+                        row.get::<_, String>(NODE_COLUMN_COUNT + 1)?,
+                    ))
                 })
                 .map_err(storage_error)?;
             for row in rows {
-                let (node, family) = row.map_err(storage_error)?;
+                let (candidate, family) = row.map_err(storage_error)?;
+                let node = &candidate.node;
                 nodes_by_id.insert(node.id.0.clone(), node.clone());
                 candidates
                     .entry((node.name.clone(), family))
                     .or_default()
-                    .push(node);
+                    .push(candidate);
             }
         }
+        let bases = self.bases()?;
+        let mut qualifiers: HashMap<(String, String), Qualifier> = HashMap::new();
         let sql = format!(
-            "SELECT r.name, rf.path, {}, r.src, r.kind, r.receiver FROM refs r JOIN files rf ON rf.id = r.file_id",
+            "SELECT {}, {} FROM refs r JOIN files rf ON rf.id = r.file_id",
+            StoredReference::COLUMNS,
             self.family("rf")
         );
         let mut stmt = self.conn.prepare(&sql).map_err(storage_error)?;
         let rows = stmt
             .query_map([], |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    EdgeKind::from_name(&row.get::<_, String>(4)?),
-                    Receiver::from_name(&row.get::<_, String>(5)?),
+                    StoredReference::from_row(row, 0)?,
+                    row.get::<_, String>(StoredReference::COLUMN_COUNT)?,
                 ))
             })
             .map_err(storage_error)?;
         for row in rows {
-            let (name, path, family, source, kind, receiver) = row.map_err(storage_error)?;
-            let Some(found) = candidates.get(&(name, family)) else {
+            let (reference, family) = row.map_err(storage_error)?;
+            let key = (reference.name.clone(), family);
+            let Some(found) = candidates.get(&key) else {
                 continue;
             };
-            if let Resolution::Targets(targets) =
-                resolve_reference(Path::new(&path), &kind, receiver, found, &self.rules)
-            {
-                visit(&path, &source, &targets);
+            let qualifier = match &reference.qualifier {
+                Some(name) => {
+                    let key = (name.clone(), key.1);
+                    if !qualifiers.contains_key(&key) {
+                        let known = known_qualifier::<std::convert::Infallible>(
+                            name,
+                            |name| {
+                                let found = candidates.get(&(name.to_owned(), key.1.clone()));
+                                let nodes = found.into_iter().flatten().map(|c| c.node.clone());
+                                Ok(nodes.collect())
+                            },
+                            |id| Ok(bases.get(&id.0).cloned().unwrap_or_default()),
+                        );
+                        let Ok(known) = known;
+                        qualifiers.insert(key.clone(), known);
+                    }
+                    qualifiers.get(&key)
+                }
+                None => None,
+            };
+            if let Resolution::Targets(targets) = reference.resolve(qualifier, found, &self.rules) {
+                visit(&reference.path, &reference.source, &targets);
             }
         }
         Ok(nodes_by_id)
@@ -809,8 +963,8 @@ fn insert_graph(
         }
         let mut insert_ref = tx
             .prepare_cached(
-                "INSERT INTO refs (src, name, kind, line, file_id, receiver)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO refs (src, name, kind, line, file_id, receiver, qualifier)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )
             .map_err(storage_error)?;
         for reference in &graph.references {
@@ -822,6 +976,7 @@ fn insert_graph(
                     reference.line,
                     file_id,
                     reference.receiver.name(),
+                    reference.qualifier,
                 ])
                 .map_err(storage_error)?;
         }
@@ -842,6 +997,14 @@ fn node_from_row(row: &Row<'_>) -> rusqlite::Result<Node> {
             start_line: row.get(7)?,
             end_line: row.get(8)?,
         },
+    })
+}
+
+/// Reads [`NODE_COLUMNS`] followed by [`LOCAL_TO`].
+fn candidate_from_row(row: &Row<'_>) -> rusqlite::Result<Candidate> {
+    Ok(Candidate {
+        node: node_from_row(row)?,
+        local_to: row.get(NODE_COLUMN_COUNT)?,
     })
 }
 

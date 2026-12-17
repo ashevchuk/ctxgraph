@@ -32,9 +32,15 @@ use ctxgraph_core::{Error, Result};
 use tree_sitter::{Language, Parser, Query, QueryCursor, QueryMatch, StreamingIterator};
 
 /// Bumped whenever the extraction logic changes output for the same query.
-const REVISION: u32 = 2;
+const REVISION: u32 = 3;
 /// How the built-in languages write the object a method runs on.
-const ENCLOSING_OBJECTS: &[&str] = &["self", "this", "cls", "super", "super()"];
+const ENCLOSING_OBJECTS: &[&str] = &["self", "this", "cls"];
+/// Objects whose method is the parent's, not the enclosing type's own.
+const PARENT_OBJECTS: &[&str] = &["super", "super()"];
+/// Rust path segments that say nothing about what the path leads to.
+const RELATIVE_PATHS: &[&str] = &["crate", "self", "super"];
+/// Rust's name for the enclosing type.
+const ENCLOSING_TYPE: &str = "Self";
 /// C++'s namespace for it; nothing in it is the project's.
 const STANDARD_LIBRARY: &str = "std";
 const LOCAL_TYPE: &str = "local.type";
@@ -60,6 +66,8 @@ pub struct LanguageSpec {
     pub member_access: &'static [&'static str],
     /// What calling a member says about its target.
     pub member_receiver: Receiver,
+    /// What using a name alone says about its target.
+    pub bare_receiver: Receiver,
 }
 
 /// Extracts nodes, containment edges and references with a tags query.
@@ -140,6 +148,7 @@ struct RefCapture {
     kind: EdgeKind,
     name: String,
     receiver: Receiver,
+    qualifier: Option<String>,
     name_range: (usize, usize),
     /// Byte range of the captured reference node.
     range: (usize, usize),
@@ -313,7 +322,6 @@ impl QueryExtractor {
             role,
             node,
             name,
-            in_std: qualifiers.first().is_some_and(|q| q == STANDARD_LIBRARY),
             prefix: (!scopes.is_empty()).then(|| scopes.join(self.spec.separator)),
         })
     }
@@ -350,10 +358,9 @@ impl QueryExtractor {
         source: &Source<'tree>,
     ) -> Option<RefCapture> {
         let node = found.name;
-        let meaningless = found.in_std
-            || is_separate_token(node, source)
-            || kind == EdgeKind::References
-                && (is_forward_declaration(node, source) || in_standard_library(node, source));
+        let meaningless = is_separate_token(node, source)
+            || in_standard_library(node, source)
+            || kind == EdgeKind::References && is_forward_declaration(node, source);
         let name = if kind == EdgeKind::Imports {
             import_stem(&source.text(node))
         } else {
@@ -362,14 +369,16 @@ impl QueryExtractor {
         if meaningless || name.is_empty() {
             return None;
         }
-        let receiver = if kind == EdgeKind::Calls {
-            self.receiver(node, source)
-        } else {
-            Receiver::None
+        let (receiver, qualifier) = match kind {
+            EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits => {
+                self.written_on(node, source)
+            }
+            _ => (Receiver::None, None),
         };
         Some(RefCapture {
             kind,
             receiver,
+            qualifier,
             name,
             name_range: (node.start_byte(), node.end_byte()),
             range: (found.node.start_byte(), found.node.end_byte()),
@@ -377,12 +386,27 @@ impl QueryExtractor {
         })
     }
 
-    /// What the call of `name` is made on.
-    fn receiver<'tree>(&self, name: tree_sitter::Node<'tree>, source: &Source<'tree>) -> Receiver {
-        match source.parent(name).map(|parent| parent.kind()) {
-            Some("macro_invocation") => return Receiver::Macro,
-            Some("token_tree") => return self.receiver_among_tokens(name, source),
+    /// What `name` is used on, and what it is qualified with.
+    fn written_on<'tree>(
+        &self,
+        name: tree_sitter::Node<'tree>,
+        source: &Source<'tree>,
+    ) -> (Receiver, Option<String>) {
+        let parent = source.parent(name);
+        match parent.map(|parent| parent.kind()) {
+            Some("macro_invocation") => return (Receiver::Macro, None),
+            Some("token_tree") => return self.written_on_among_tokens(name, source),
+            Some("nested_type_identifier") => return (Receiver::None, None),
             _ => {}
+        }
+        if let Some(path) = parent
+            .filter(|parent| parent.kind() == "scoped_identifier")
+            .and_then(|parent| parent.child_by_field_name("path"))
+        {
+            return qualified_by(last_of_path(path).map(|node| source.text(node)));
+        }
+        if let Some(scopes) = qualifiers_above(name, source) {
+            return (Receiver::None, scopes.into_iter().next());
         }
         let mut member = name;
         // `value.cast<int>()` wraps the name in a template node.
@@ -391,14 +415,20 @@ impl QueryExtractor {
         {
             member = parent;
         }
-        let Some(object) = source
+        let object = source
             .parent(member)
             .filter(|parent| self.spec.member_access.contains(&parent.kind()))
-            .and_then(|access| access.named_child(0))
-        else {
-            return Receiver::None;
-        };
-        if ENCLOSING_OBJECTS.contains(&source.text(object).as_str()) {
+            .and_then(|access| access.named_child(0));
+        let receiver = object.map_or(self.spec.bare_receiver, |object| {
+            self.member_of(&source.text(object))
+        });
+        (receiver, None)
+    }
+
+    fn member_of(&self, object: &str) -> Receiver {
+        if ENCLOSING_OBJECTS.contains(&object) {
+            Receiver::Enclosing
+        } else if PARENT_OBJECTS.contains(&object) {
             Receiver::None
         } else {
             self.spec.member_receiver
@@ -406,30 +436,35 @@ impl QueryExtractor {
     }
 
     /// The same for a name in the unparsed arguments of a Rust macro.
-    fn receiver_among_tokens<'tree>(
+    fn written_on_among_tokens<'tree>(
         &self,
         name: tree_sitter::Node<'tree>,
         source: &Source<'tree>,
-    ) -> Receiver {
-        let is = |node: Option<tree_sitter::Node<'tree>>, token: &str| {
-            node.is_some_and(|node| source.text(node) == token)
+    ) -> (Receiver, Option<String>) {
+        let text = |node: Option<tree_sitter::Node<'tree>>| {
+            node.map_or_else(String::new, |node| source.text(node))
         };
-        if is(name.next_sibling(), "!") {
-            return Receiver::Macro;
+        if text(name.next_sibling()) == "!" {
+            return (Receiver::Macro, None);
         }
         let before = name.prev_sibling();
-        if !is(before, ".") {
-            return Receiver::None;
-        }
-        let object = before.and_then(|dot| dot.prev_sibling());
-        let on_enclosing = object.is_some_and(|object| {
-            ENCLOSING_OBJECTS.contains(&source.text(object).as_str())
-                && !is(object.prev_sibling(), ".")
-        });
-        if on_enclosing {
-            Receiver::None
-        } else {
-            self.spec.member_receiver
+        let object = before.and_then(|token| token.prev_sibling());
+        match text(before).as_str() {
+            "::" => qualified_by(
+                object
+                    .filter(tree_sitter::Node::is_named)
+                    .map(|object| source.text(object)),
+            ),
+            "." => {
+                let is_field = text(object.and_then(|object| object.prev_sibling())) == ".";
+                let receiver = if is_field {
+                    self.spec.member_receiver
+                } else {
+                    self.member_of(&text(object))
+                };
+                (receiver, None)
+            }
+            _ => (self.spec.bare_receiver, None),
         }
     }
 
@@ -459,7 +494,6 @@ struct Match<'query, 'tree> {
     node: tree_sitter::Node<'tree>,
     /// The name itself, without qualifiers and type arguments.
     name: tree_sitter::Node<'tree>,
-    in_std: bool,
     /// The scope written at the name.
     prefix: Option<String>,
 }
@@ -539,18 +573,61 @@ fn is_forward_declaration<'tree>(name: tree_sitter::Node<'tree>, source: &Source
     })
 }
 
-/// Whether the outermost qualifier of `name` is C++'s `std`.
-fn in_standard_library<'tree>(name: tree_sitter::Node<'tree>, source: &Source<'tree>) -> bool {
+/// The C++ qualifiers written before `name`, innermost first; `None` for a
+/// name alone.
+fn qualifiers_above<'tree>(
+    name: tree_sitter::Node<'tree>,
+    source: &Source<'tree>,
+) -> Option<Vec<String>> {
     let mut node = name;
-    let mut qualifier = None;
+    let mut qualifiers = None;
     while let Some(parent) = source.parent(node)
-        && matches!(parent.kind(), "qualified_identifier" | "template_type")
+        && matches!(
+            parent.kind(),
+            "qualified_identifier" | "template_type" | "template_function"
+        )
         && parent.child_by_field_name("name") == Some(node)
     {
-        qualifier = parent.child_by_field_name("scope").or(qualifier);
+        if parent.kind() == "qualified_identifier" {
+            let scopes: &mut Vec<String> = qualifiers.get_or_insert_default();
+            if let Some(scope) = parent.child_by_field_name("scope") {
+                let template = scope.child_by_field_name("name");
+                scopes.push(source.text(template.unwrap_or(scope)));
+            }
+        }
         node = parent;
     }
-    qualifier.is_some_and(|scope| source.text(scope) == STANDARD_LIBRARY)
+    qualifiers
+}
+
+/// Whether the outermost qualifier of `name` is C++'s `std`.
+fn in_standard_library<'tree>(name: tree_sitter::Node<'tree>, source: &Source<'tree>) -> bool {
+    qualifiers_above(name, source)
+        .and_then(|scopes| scopes.into_iter().next_back())
+        .is_some_and(|outermost| outermost == STANDARD_LIBRARY)
+}
+
+/// The last name in a Rust path: `graph` in `crate::graph`, `Vec` in
+/// `Vec::<u8>`; `None` for one without a name, such as `<T as Trait>`.
+fn last_of_path(path: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let mut node = path;
+    loop {
+        node = match node.kind() {
+            "scoped_identifier" | "scoped_type_identifier" => node.child_by_field_name("name")?,
+            "generic_type" => node.child_by_field_name("type")?,
+            "identifier" | "type_identifier" | "crate" | "self" | "super" => return Some(node),
+            _ => return None,
+        };
+    }
+}
+
+/// What a name behind the Rust path segment `segment` is used on.
+fn qualified_by(segment: Option<String>) -> (Receiver, Option<String>) {
+    match segment {
+        Some(segment) if segment == ENCLOSING_TYPE => (Receiver::Enclosing, None),
+        Some(segment) if RELATIVE_PATHS.contains(&segment.as_str()) => (Receiver::None, None),
+        qualifier => (Receiver::None, qualifier),
+    }
 }
 
 /// The name a definition gets: its text, without the parameters that the
@@ -977,12 +1054,14 @@ impl<'a> Builder<'a> {
                 reference.name.clone(),
                 reference.kind.to_string(),
                 reference.receiver,
+                reference.qualifier.clone(),
             )) {
                 graph.references.push(Reference {
                     from,
                     name: reference.name,
                     kind: reference.kind,
                     receiver: reference.receiver,
+                    qualifier: reference.qualifier,
                     line: reference.line,
                 });
             }

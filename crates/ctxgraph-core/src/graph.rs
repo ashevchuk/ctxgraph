@@ -255,10 +255,16 @@ pub enum Enrichment {
 /// What a call is made on, as far as the call itself shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PartialOrd, Ord, Hash)]
 pub enum Receiver {
-    /// Nothing, a qualifier (`Parser::new()`) or the enclosing object
-    /// (`self.parse()`).
+    /// Not known, or a qualifier (`Parser::new()`).
     #[default]
     None,
+    /// Nothing, in a language where a name alone never means a method.
+    Name,
+    /// Nothing, in a language where a name alone can also mean a member of
+    /// the enclosing class (C++).
+    NameOrMember,
+    /// The object whose method makes the call (`self.parse()`).
+    Enclosing,
     /// A value of unknown type, in a language where only methods are called
     /// this way (`tokens.len()` in Rust).
     Value,
@@ -277,6 +283,9 @@ impl Receiver {
     pub fn name(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::Name => "name",
+            Self::NameOrMember => "name_or_member",
+            Self::Enclosing => "enclosing",
             Self::Value => "value",
             Self::ValueOrModule => "value_or_module",
             Self::Macro => "macro",
@@ -286,6 +295,9 @@ impl Receiver {
     /// The inverse of [`Receiver::name`]; unknown names mean `None`.
     pub fn from_name(name: &str) -> Self {
         match name {
+            "name" => Self::Name,
+            "name_or_member" => Self::NameOrMember,
+            "enclosing" => Self::Enclosing,
             "value" => Self::Value,
             "value_or_module" => Self::ValueOrModule,
             "macro" => Self::Macro,
@@ -295,7 +307,8 @@ impl Receiver {
 
     fn can_reach(self, target: &NodeKind) -> bool {
         match self {
-            Self::None | Self::ValueOrModule => true,
+            Self::None | Self::NameOrMember | Self::Enclosing | Self::ValueOrModule => true,
+            Self::Name => *target != NodeKind::Method,
             Self::Value => matches!(target, NodeKind::Method | NodeKind::Custom(_)),
             Self::Macro => matches!(target, NodeKind::Custom(kind) if kind == MACRO_KIND),
         }
@@ -310,6 +323,9 @@ pub struct Reference {
     pub name: String,
     pub kind: EdgeKind,
     pub receiver: Receiver,
+    /// What stands before the name in a qualified one: `index` in
+    /// `app::index::Database`.
+    pub qualifier: Option<String>,
     pub line: u64,
 }
 
@@ -629,38 +645,212 @@ pub struct AmbiguousReference {
     pub reason: Ambiguity,
 }
 
-/// Resolves a reference of `kind` made in `from` (a project-relative path
-/// with `/` separators, as stored) among `candidates`: the definitions of
-/// its name in its language family. Candidates the kind cannot point at
-/// ([`EdgeKind::can_target`]) are ignored, and so are free functions when
-/// the call is made on a value that can only have methods.
+/// Where a reference stands and how it is written.
+#[derive(Debug, Clone, Copy)]
+pub struct ReferenceSite<'a> {
+    /// The referring file, project-relative with `/` separators, as stored.
+    pub path: &'a std::path::Path,
+    /// Qualified name of the definition making the reference; empty at the
+    /// top level of the file.
+    pub scope: &'a str,
+    pub kind: &'a EdgeKind,
+    pub receiver: Receiver,
+    pub qualifier: Option<&'a Qualifier>,
+}
+
+/// What stands before a qualified name, and what the project knows of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Qualifier {
+    pub name: String,
+    /// The project's types and modules of that name.
+    pub definitions: Vec<Node>,
+    /// Names of the types these inherit from, directly or not.
+    pub bases: Vec<String>,
+}
+
+impl Qualifier {
+    /// Keeps the candidates the qualified name can mean, by the first rule
+    /// that finds any.
+    fn narrow(&self, candidates: &mut Vec<&Candidate>) {
+        let rules: [&dyn Fn(&Candidate) -> bool; 4] = [
+            &|c| c.lies_in(&self.name),
+            &|c| self.bases.iter().any(|base| c.lies_in(base)),
+            &|c| c.lies_in_path(&self.name),
+            &|c| self.definitions.iter().any(|d| c.lies_beside(d)),
+        ];
+        match rules.iter().find(|rule| candidates.iter().any(|c| rule(c))) {
+            Some(rule) => candidates.retain(|c| rule(c)),
+            None => candidates.clear(),
+        }
+    }
+}
+
+/// A definition a reference may mean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub node: Node,
+    /// Qualified name of the function it is local to.
+    pub local_to: Option<String>,
+}
+
+impl Candidate {
+    /// A local function can be handed out, so only a reference that is known
+    /// not to be made on a value rules it out.
+    fn is_visible_from(&self, site: &ReferenceSite<'_>) -> bool {
+        let Some(function) = &self.local_to else {
+            return true;
+        };
+        // C and C++ have no local functions: this is a misread class body.
+        if site.receiver == Receiver::NameOrMember && self.node.kind == NodeKind::Function {
+            return true;
+        }
+        let names_it_directly = site.qualifier.is_some()
+            || *site.kind == EdgeKind::Imports
+            || matches!(
+                site.receiver,
+                Receiver::Name | Receiver::NameOrMember | Receiver::Macro
+            );
+        !names_it_directly || (self.node.path == site.path && encloses(function, site.scope))
+    }
+
+    /// Qualified name of what the definition lies in; empty at the top level.
+    fn container(&self) -> &str {
+        outer_of(&self.node.qualified_name, &self.node.name)
+    }
+
+    /// Where the name alone is known: a C++ constructor carries its class's
+    /// name, so it is known where the class is.
+    fn known_in(&self) -> &str {
+        let container = self.container();
+        if self.node.kind == NodeKind::Method && container.ends_with(&self.node.name) {
+            outer_of(container, &self.node.name)
+        } else {
+            container
+        }
+    }
+
+    fn lies_in(&self, qualifier: &str) -> bool {
+        self.container()
+            .split("::")
+            .flat_map(|part| part.split('.'))
+            .any(|part| part == qualifier)
+    }
+
+    /// Rust modules are files and directories, and a crate's directory may
+    /// be spelled with `-` for `_`.
+    fn lies_in_path(&self, qualifier: &str) -> bool {
+        self.node
+            .path
+            .with_extension("")
+            .iter()
+            .any(|part| part.to_string_lossy().replace('-', "_") == qualifier)
+    }
+
+    /// Whether the definition stands where `qualifier` does, which is how the
+    /// members of a namespace or class look if a macro hides its extent.
+    fn lies_beside(&self, qualifier: &Node) -> bool {
+        let place = outer_of(&qualifier.qualified_name, &qualifier.name);
+        encloses(self.container(), place)
+            && (qualifier.kind == NodeKind::Module || self.node.path == qualifier.path)
+    }
+
+    /// How closely the definition's container encloses the reference. The
+    /// top level of a file encloses only what is in that file, so it counts
+    /// when the file scope decides.
+    fn nearness(&self, site: &ReferenceSite<'_>, scope: ReferenceScope) -> usize {
+        let container = if site.receiver == Receiver::Enclosing {
+            self.container()
+        } else {
+            self.known_in()
+        };
+        if container.is_empty() {
+            let encloses_by_file =
+                scope == ReferenceScope::File && site.receiver != Receiver::Enclosing;
+            usize::from(encloses_by_file)
+        } else if encloses(container, site.scope)
+            // A function of the same name in another file is another function.
+            && (self.local_to.is_none() || self.node.path == site.path)
+        {
+            1 + container.len()
+        } else {
+            0
+        }
+    }
+}
+
+/// Separators of qualified names.
+const SEPARATORS: [&str; 2] = ["::", "."];
+
+/// `app::index` for `app::index::Database` and the name `Database`; empty
+/// if nothing precedes the name.
+fn outer_of<'a>(qualified: &'a str, name: &str) -> &'a str {
+    let outer = qualified.strip_suffix(name).unwrap_or_default();
+    SEPARATORS
+        .iter()
+        .find_map(|separator| outer.strip_suffix(separator))
+        .unwrap_or_default()
+}
+
+/// Whether `inner` is `outer` or lies inside it, both qualified names.
+fn encloses(outer: &str, inner: &str) -> bool {
+    outer.is_empty()
+        || inner.strip_prefix(outer).is_some_and(|rest| {
+            rest.is_empty()
+                || SEPARATORS
+                    .iter()
+                    .any(|separator| rest.starts_with(separator))
+        })
+}
+
+/// Resolves the reference at `site` among `candidates`: the definitions of
+/// its name in its language family. Left out are those the kind cannot point
+/// at ([`EdgeKind::can_target`]), those that what it is made on cannot reach,
+/// those local to another function, and for a qualified name those outside
+/// what it is qualified with.
 pub fn resolve_reference<'a>(
-    from: &std::path::Path,
-    kind: &EdgeKind,
-    receiver: Receiver,
-    candidates: &'a [Node],
+    site: &ReferenceSite<'_>,
+    candidates: &'a [Candidate],
     rules: &ReferenceRules,
 ) -> Resolution<'a> {
-    let directory = from.parent();
+    let mut possible: Vec<&Candidate> = candidates
+        .iter()
+        .filter(|c| site.kind.can_target(&c.node.kind) && site.receiver.can_reach(&c.node.kind))
+        .filter(|c| c.is_visible_from(site))
+        .collect();
+    if let Some(qualifier) = site.qualifier {
+        qualifier.narrow(&mut possible);
+    }
     // A C++ constructor carries its class's name and often sits nearer.
-    let types_only =
-        *kind == EdgeKind::References && candidates.iter().any(|node| node.kind == NodeKind::Type);
+    prefer(&mut possible, *site.kind == EdgeKind::References, |c| {
+        c.node.kind == NodeKind::Type
+    });
+    prefer(&mut possible, site.receiver == Receiver::Enclosing, |c| {
+        c.node.kind == NodeKind::Method
+    });
+
+    let directory = site.path.parent();
     for scope in &rules.scopes {
-        let in_scope: Vec<&Node> = candidates
+        let mut in_scope: Vec<&Candidate> = possible
             .iter()
-            .filter(|node| kind.can_target(&node.kind) && receiver.can_reach(&node.kind))
-            .filter(|node| !types_only || node.kind == NodeKind::Type)
-            .filter(|node| match scope {
-                ReferenceScope::File => node.path == from,
-                ReferenceScope::Directory => node.path.parent() == directory,
+            .copied()
+            .filter(|c| match scope {
+                ReferenceScope::File => c.node.path == site.path,
+                ReferenceScope::Directory => c.node.path.parent() == directory,
                 ReferenceScope::Project => true,
             })
             .collect();
         if in_scope.is_empty() {
             continue;
         }
-        let library_method = matches!(receiver, Receiver::Value | Receiver::ValueOrModule)
-            && rules.library_methods.contains(&in_scope[0].name);
+        if matches!(
+            site.receiver,
+            Receiver::Name | Receiver::NameOrMember | Receiver::Enclosing
+        ) {
+            let nearest = in_scope.iter().map(|c| c.nearness(site, *scope)).max();
+            in_scope.retain(|c| Some(c.nearness(site, *scope)) == nearest);
+        }
+        let library_method = matches!(site.receiver, Receiver::Value | Receiver::ValueOrModule)
+            && rules.library_methods.contains(&in_scope[0].node.name);
         return if library_method {
             Resolution::Ambiguous {
                 candidates: in_scope.len(),
@@ -672,10 +862,17 @@ pub fn resolve_reference<'a>(
                 reason: Ambiguity::TooManyDefinitions,
             }
         } else {
-            Resolution::Targets(in_scope)
+            Resolution::Targets(in_scope.into_iter().map(|c| &c.node).collect())
         };
     }
     Resolution::Unresolved
+}
+
+/// With `applies`, keeps only the candidates `wanted` accepts, if any.
+fn prefer(candidates: &mut Vec<&Candidate>, applies: bool, wanted: fn(&Candidate) -> bool) {
+    if applies && candidates.iter().any(|c| wanted(c)) {
+        candidates.retain(|c| wanted(c));
+    }
 }
 
 #[cfg(test)]
@@ -705,12 +902,209 @@ mod tests {
         }
     }
 
+    /// Resolves an unqualified reference made at the top level of `path`.
+    fn resolve_plain(
+        path: &std::path::Path,
+        kind: &EdgeKind,
+        receiver: Receiver,
+        candidates: &[Node],
+        rules: &ReferenceRules,
+    ) -> Resolution<'static> {
+        let candidates: Vec<Candidate> = candidates.iter().cloned().map(visible).collect();
+        let site = ReferenceSite {
+            path,
+            scope: "",
+            kind,
+            receiver,
+            qualifier: None,
+        };
+        resolve_reference(&site, candidates.leak(), rules)
+    }
+
+    fn visible(node: Node) -> Candidate {
+        Candidate {
+            node,
+            local_to: None,
+        }
+    }
+
+    /// A definition by path, kind and qualified name.
+    fn item(path: &str, kind: NodeKind, qualified: &str) -> Candidate {
+        let name = qualified.rsplit(['.', ':']).next().unwrap();
+        visible(Node {
+            id: NodeId(format!("{path}#{qualified}")),
+            kind,
+            qualified_name: qualified.to_owned(),
+            ..def(path, name)
+        })
+    }
+
+    /// The ids a call in `scope` of `path` links to.
+    fn called(
+        path: &str,
+        scope: &str,
+        receiver: Receiver,
+        qualifier: Option<&str>,
+        candidates: &[Candidate],
+    ) -> Vec<String> {
+        let qualifier = qualifier.map(|name| Qualifier {
+            name: name.to_owned(),
+            ..Qualifier::default()
+        });
+        called_in(path, scope, receiver, qualifier.as_ref(), candidates)
+    }
+
+    fn called_in(
+        path: &str,
+        scope: &str,
+        receiver: Receiver,
+        qualifier: Option<&Qualifier>,
+        candidates: &[Candidate],
+    ) -> Vec<String> {
+        let site = ReferenceSite {
+            path: std::path::Path::new(path),
+            scope,
+            kind: &EdgeKind::Calls,
+            receiver,
+            qualifier,
+        };
+        match resolve_reference(&site, candidates, &ReferenceRules::default()) {
+            Resolution::Unresolved => Vec::new(),
+            found => ids(&found),
+        }
+    }
+
+    #[test]
+    fn a_qualified_name_links_only_into_what_it_is_qualified_with() {
+        use NodeKind::{Function, Method};
+        let candidates = [
+            item("t/a.cpp", Method, "TempDb::path"),
+            item("src/db.h", Method, "app::Database::path"),
+        ];
+        let call = |qualifier| called("t/a.cpp", "f", Receiver::None, qualifier, &candidates);
+        assert_eq!(call(Some("fs")), [""; 0]);
+        assert_eq!(call(Some("Database")), ["src/db.h#app::Database::path"]);
+        assert_eq!(call(Some("app")), ["src/db.h#app::Database::path"]);
+        assert_eq!(call(None), ["t/a.cpp#TempDb::path"]);
+
+        let modules = [
+            item("crates/my-core/src/graph.rs", Function, "open"),
+            item("crates/my-cli/src/main.rs", Function, "open"),
+        ];
+        let call = |q| {
+            called(
+                "crates/my-cli/src/main.rs",
+                "f",
+                Receiver::None,
+                Some(q),
+                &modules,
+            )
+        };
+        assert_eq!(call("graph"), ["crates/my-core/src/graph.rs#open"]);
+        assert_eq!(call("my_core"), ["crates/my-core/src/graph.rs#open"]);
+        assert_eq!(call("serde"), [""; 0]);
+    }
+
+    #[test]
+    fn a_qualified_name_reaches_inherited_members_and_those_a_macro_hides() {
+        use NodeKind::{Function, Method, Module, Type};
+        let call = |qualifier: &Qualifier, candidates: &[Candidate]| {
+            called_in("m.cpp", "f", Receiver::None, Some(qualifier), candidates)
+        };
+        let inherited = Qualifier {
+            name: "Square".to_owned(),
+            definitions: vec![item("s.h", Type, "Square").node],
+            bases: vec!["Shape".to_owned()],
+        };
+        let areas = [
+            item("a.h", Method, "Shape::area"),
+            item("b.h", Method, "Field::area"),
+        ];
+        assert_eq!(call(&inherited, &areas), ["a.h#Shape::area"]);
+
+        // `detail` opened by a macro: its members look top-level.
+        let namespace = Qualifier {
+            name: "detail".to_owned(),
+            definitions: vec![item("x.h", Module, "json::detail").node],
+            ..Qualifier::default()
+        };
+        let adapters = [
+            item("y.h", Function, "adapt"),
+            item("z.h", Method, "Other::adapt"),
+        ];
+        assert_eq!(call(&namespace, &adapters), ["y.h#adapt"]);
+
+        // A class cut short: its members look like its neighbors.
+        let class = Qualifier {
+            name: "Segment".to_owned(),
+            definitions: vec![item("s.h", Type, "data::Segment").node],
+            ..Qualifier::default()
+        };
+        let sizes = [
+            item("s.h", Function, "data::size"),
+            item("t.h", Function, "data::size"),
+        ];
+        assert_eq!(call(&class, &sizes), ["s.h#data::size"]);
+    }
+
+    #[test]
+    fn a_function_inside_a_cpp_function_is_a_misread_class_and_stays_visible() {
+        let candidates = [Candidate {
+            local_to: Some("getData".to_owned()),
+            ..item("o.h", NodeKind::Function, "getData::Object")
+        }];
+        let call = |receiver| called("m.cpp", "f", receiver, None, &candidates);
+        assert_eq!(call(Receiver::NameOrMember), ["o.h#getData::Object"]);
+        assert_eq!(call(Receiver::Name), [""; 0]);
+
+        // The same function name in another file gives it no preference.
+        let with_real = [candidates[0].clone(), item("p.h", NodeKind::Type, "Object")];
+        let linked = called("m.cpp", "getData", Receiver::NameOrMember, None, &with_real);
+        assert_eq!(linked.len(), 2);
+    }
+
+    #[test]
+    fn a_name_alone_means_the_definition_in_the_innermost_enclosing_block() {
+        let local = |function: &str| Candidate {
+            local_to: Some(function.to_owned()),
+            ..item("a.js", NodeKind::Function, &format!("{function}.render"))
+        };
+        let candidates = [local("trash"), local("audit")];
+        let call = |path, scope, receiver| called(path, scope, receiver, None, &candidates);
+        assert_eq!(call("a.js", "audit", Receiver::Name), ["a.js#audit.render"]);
+        assert_eq!(
+            call("a.js", "audit.page.next", Receiver::Name),
+            ["a.js#audit.render"]
+        );
+        assert_eq!(call("a.js", "auditor", Receiver::Name), [""; 0]);
+        assert_eq!(call("b.js", "audit", Receiver::Name), [""; 0]);
+        assert_eq!(call("a.js", "other", Receiver::Value), [""; 0]);
+        assert_eq!(call("a.js", "other", Receiver::ValueOrModule).len(), 2);
+    }
+
+    #[test]
+    fn a_name_alone_and_a_call_on_the_enclosing_object_mean_different_things() {
+        use NodeKind::{Function, Method};
+        let candidates = [
+            item("a.rs", Function, "parse"),
+            item("a.rs", Method, "Lexer::parse"),
+            item("a.rs", Method, "Parser::parse"),
+        ];
+        let call = |receiver| called("a.rs", "Parser::run", receiver, None, &candidates);
+        assert_eq!(call(Receiver::Name), ["a.rs#parse"]);
+        assert_eq!(call(Receiver::NameOrMember), ["a.rs#Parser::parse"]);
+        assert_eq!(call(Receiver::Enclosing), ["a.rs#Parser::parse"]);
+        // Inherited, or from a trait: nothing tells which.
+        let elsewhere = called("a.rs", "Other::run", Receiver::Enclosing, None, &candidates);
+        assert_eq!(elsewhere.len(), 2);
+    }
+
     #[test]
     fn the_nearest_scope_with_a_definition_decides() {
         let rules = ReferenceRules::default();
         let candidates = [def("a/x.rs", "f"), def("a/y.rs", "f"), def("b/z.rs", "f")];
         let from = |p: &str| {
-            resolve_reference(
+            resolve_plain(
                 std::path::Path::new(p),
                 &EdgeKind::Calls,
                 Receiver::None,
@@ -723,7 +1117,7 @@ mod tests {
         assert_eq!(ids(&from("b/q.rs")), ["b/z.rs#f"]);
         assert_eq!(ids(&from("c/q.rs")).len(), 3);
         assert_eq!(
-            resolve_reference(
+            resolve_plain(
                 std::path::Path::new("a/x.rs"),
                 &EdgeKind::Calls,
                 Receiver::None,
@@ -739,7 +1133,7 @@ mod tests {
         let candidates: Vec<Node> = (0..5).map(|i| def(&format!("d{i}/m.rs"), "new")).collect();
         let rules = ReferenceRules::default();
         assert_eq!(
-            resolve_reference(
+            resolve_plain(
                 std::path::Path::new("x/main.rs"),
                 &EdgeKind::Calls,
                 Receiver::None,
@@ -753,7 +1147,7 @@ mod tests {
         );
         // A nearer scope with few candidates still links.
         assert_eq!(
-            ids(&resolve_reference(
+            ids(&resolve_plain(
                 std::path::Path::new("d3/n.rs"),
                 &EdgeKind::Calls,
                 Receiver::None,
@@ -767,7 +1161,7 @@ mod tests {
             ..rules
         };
         assert_eq!(
-            ids(&resolve_reference(
+            ids(&resolve_plain(
                 std::path::Path::new("x/main.rs"),
                 &EdgeKind::Calls,
                 Receiver::None,
@@ -797,7 +1191,7 @@ mod tests {
         let from = std::path::Path::new("a/z.rs");
         // A call skips the module, even in the nearer directory.
         assert_eq!(
-            ids(&resolve_reference(
+            ids(&resolve_plain(
                 from,
                 &EdgeKind::Calls,
                 Receiver::None,
@@ -807,7 +1201,7 @@ mod tests {
             ["b/y.rs#map"]
         );
         assert_eq!(
-            ids(&resolve_reference(
+            ids(&resolve_plain(
                 from,
                 &EdgeKind::Imports,
                 Receiver::None,
@@ -817,7 +1211,7 @@ mod tests {
             ["a/x.rs#map"]
         );
         assert_eq!(
-            resolve_reference(
+            resolve_plain(
                 from,
                 &EdgeKind::Inherits,
                 Receiver::None,
@@ -837,7 +1231,7 @@ mod tests {
             ..ReferenceRules::default()
         };
         assert_eq!(
-            resolve_reference(
+            resolve_plain(
                 std::path::Path::new("a/y.rs"),
                 &EdgeKind::Calls,
                 Receiver::None,
@@ -847,7 +1241,7 @@ mod tests {
             Resolution::Unresolved
         );
         assert_eq!(
-            ids(&resolve_reference(
+            ids(&resolve_plain(
                 std::path::Path::new("a/x.rs"),
                 &EdgeKind::Calls,
                 Receiver::None,
@@ -878,7 +1272,7 @@ mod tests {
             kind: NodeKind::Method,
             ..def("b/z.rs", name)
         };
-        let resolve = |receiver, candidates: &[Node]| match resolve_reference(
+        let resolve = |receiver, candidates: &[Node]| match resolve_plain(
             std::path::Path::new("a/x.rs"),
             &EdgeKind::Calls,
             receiver,

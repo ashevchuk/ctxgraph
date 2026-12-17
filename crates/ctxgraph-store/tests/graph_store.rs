@@ -65,6 +65,7 @@ fn lib_graph() -> FileGraph {
                 name: "tokenize".into(),
                 kind: EdgeKind::Calls,
                 receiver: Receiver::None,
+                qualifier: None,
                 line: 12,
             },
             Reference {
@@ -72,6 +73,7 @@ fn lib_graph() -> FileGraph {
                 name: "tokenize".into(),
                 kind: EdgeKind::Calls,
                 receiver: Receiver::None,
+                qualifier: None,
                 line: 15,
             },
             Reference {
@@ -79,6 +81,7 @@ fn lib_graph() -> FileGraph {
                 name: "Lexer".into(),
                 kind: EdgeKind::References,
                 receiver: Receiver::None,
+                qualifier: None,
                 line: 11,
             },
         ],
@@ -368,6 +371,7 @@ fn file_links_damp_definitions_used_by_many_files() {
                 name: (*name).to_owned(),
                 kind: EdgeKind::Calls,
                 receiver: Receiver::None,
+                qualifier: None,
                 line: 2,
             })
             .collect(),

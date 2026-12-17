@@ -353,6 +353,23 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   were wrong and about 53 of 60 remaining links of such calls are right.
   The cost: a project's own `get` or `bind` called on a value is listed,
   not linked.
+- A qualified name (`fs::path`, `Parser::new` in C++ and Rust) is stored
+  with the qualifier next to it and links only to definitions, in this
+  order: inside a namespace, module or type of that name; inside a type that
+  one inherits from; in a file or directory of that name (Rust modules and
+  crates); beside the project's own definition of the qualifier, where a
+  macro kept the parser from seeing what the namespace or class encloses.
+  Without a match it names a library and stays unlinked. `crate`, `self` and `super` say nothing
+  about the target; `Self` is the enclosing type.
+- A definition local to a function is visible only inside that function,
+  except to calls made on a value, which may have got it from there. C and
+  C++ have no local functions: one is a class the parser misread, and stays
+  visible. Among
+  several definitions in the deciding scope, a name alone means the one in
+  the innermost block that encloses the reference, and a call on the
+  enclosing object (`self.parse()`) means that object's own method. A name
+  alone is never a method outside C++ (`Receiver::Name`); in C++ it can be a
+  member (`Receiver::NameOrMember`).
 - A Rust macro call names only a macro (`matches!` is not a method
   `matches`). The grammar leaves a macro's arguments unparsed, so a name
   before parentheses there counts as a call; tests make most of theirs

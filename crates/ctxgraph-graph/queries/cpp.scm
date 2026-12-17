@@ -3,7 +3,7 @@
 ; the qualifiers out here instead makes the query take a second to compile.
 
 (namespace_definition
-  name: (namespace_identifier) @name) @definition.module
+  name: [(namespace_identifier) (nested_namespace_specifier)] @name) @definition.module
 
 (alias_declaration
   name: (type_identifier) @name) @definition.type
