@@ -260,7 +260,8 @@ interchangeable.
 ### 5.3 Runtime flow (Claude Code, phases 1-3)
 
 - `PostToolUse` hook → `ctxgraph hook claude-code` reads the payload on stdin.
-  - Output below the trim threshold, or tool is ctxgraph's own: `Allow`.
+  - Output below the trim threshold, text the agent asked for (section
+    5.15), or tool is ctxgraph's own: `Allow`.
   - Otherwise: store full output as a new source, classify, select, render
     manifest, return `Replace` through the host's output-replacement field.
   - Read of a whole file over the threshold: `Outline` action — return the
@@ -929,6 +930,46 @@ grammar gives fewer errors, the choice agrees with it for 236 files and
 differs for 14: one page of documentation read as C++, and 13 files read
 as C, nearly all of them C whose macros the C grammar cannot read.
 
+### 5.15 What is trimmed by default
+
+Trimming pays only when the agent does not need what is hidden. Every tool
+output of the author's recorded sessions (18,600 outputs, 26 MB) was
+replayed through the hook. An output counts as harmed when trimming hid a
+name from the code (an identifier, a path, a number) that the agent used in
+its next 20 calls and had seen nowhere else. Names from unrelated sessions
+match by chance in 0.3% of the cases.
+
+Trimming everything over 8 KB harmed 229 of 421 trimmed outputs. The
+reasons, and what follows from each:
+
+- **Four of five large outputs were text the agent had chosen**: files and
+  parts of files, matches, diffs. It often edits those very lines next. The
+  rule `trim-large-output` excepts commands that print such text, also at
+  the end of a pipe, where `tail` or `grep` already shortened the output.
+  The exception is asked only for outputs over the threshold, since
+  compiling its pattern would cost every other hook call a millisecond.
+- **The selection stopped at a third of its budget** when an output had few
+  signals: ten lines from each end and nothing more. What is left of the
+  budget now extends both ends. With 6 KB this keeps 59% of the used names
+  instead of 32%; plain head and tail of the same total size keep 64%, the
+  difference being the manifest. Signal lines still come first, since a
+  failure in the middle of a log is what both ends miss.
+- **Claude Code cuts an output over 30,000 characters itself**, to a preview
+  of 2 KB; in 22 of 46 cases the agent went back for the rest. The rule
+  `trim-persisted-output` replaces the preview by a selection of 16 KB, also
+  for text the agent asked for. It keeps 63% of the used names, the preview
+  26%.
+- **A trim that saves little is not worth hiding anything.** The threshold
+  is 16 KB, so with the default budgets at least half is saved.
+
+With these defaults 50 outputs are trimmed and 30 of them harmed; 26 are
+whole-file reads answered with an outline, after which the agent is meant
+to read the part it needs. Trimming saves 5.6% of all output bytes instead
+of 20%, not counting the previews.
+
+The sessions ran without ctxgraph, so "harmed" means that at least one
+further call would have been needed, not that the work would have failed.
+
 ## 6. The manifest (core requirement)
 
 Every `Replace` includes a manifest. Required fields:
@@ -1043,6 +1084,8 @@ or releases without an explicit request.
 
 - Claude Code only as implemented host at first; others via `Host` later.
 - Default policy `Trim` via `PostToolUse`; `DenyRedirect` available, off.
+- What is trimmed by default (section 5.15): its rules, the list of reading
+  commands and the sizes.
 - Runner admission rule: allow-match required, any deny/ask match refuses,
   unparseable commands and settings refuse (section 5.9).
 - Database file permissions `0600`/`0700` (section 5.10).

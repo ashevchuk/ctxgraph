@@ -99,11 +99,15 @@ fn a_classifier_plugin_in_the_chain_changes_what_a_trim_shows() {
     let plugin = project.plugin("examples/go-test-classifier");
     let payload = bash_payload("go test ./...", &go_test_log());
 
-    let without = shown(&project.setup(""), HookKind::PostToolUse, &payload);
+    let without = shown(
+        &project.setup("[output]\ntrim_threshold_bytes = 8192\n"),
+        HookKind::PostToolUse,
+        &payload,
+    );
     assert!(!without.contains("--- FAIL: TestMiddle"), "{without}");
 
     let config = format!(
-        "[output]\nclassifiers = [\"go-test-classifier\", \"cargo\", \"generic\"]\n\n{}",
+        "[output]\ntrim_threshold_bytes = 8192\nclassifiers = [\"go-test-classifier\", \"cargo\", \"generic\"]\n\n{}",
         plugin_entry("go-test-classifier", &plugin)
     );
     let with = shown(&project.setup(&config), HookKind::PostToolUse, &payload);
@@ -209,7 +213,7 @@ fn plugins_load_only_when_their_registry_builds_them() {
     let plugin = project.plugin("examples/go-test-classifier");
     std::fs::write(plugin.join("plugin.wasm"), b"not a component").unwrap();
     let config = format!(
-        "[output]\nclassifiers = [\"go-test-classifier\", \"generic\"]\n\n{}",
+        "[output]\ntrim_threshold_bytes = 8192\nclassifiers = [\"go-test-classifier\", \"generic\"]\n\n{}",
         plugin_entry("go-test-classifier", &plugin)
     );
     let setup = project.setup(&config);

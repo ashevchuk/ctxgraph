@@ -31,6 +31,13 @@ fn big_output() -> String {
     out
 }
 
+/// The defaults with a threshold that [`big_output`] (12 KB) exceeds.
+fn test_config() -> Config {
+    let mut config = Config::default();
+    config.output.trim_threshold_bytes = 8 * 1024;
+    config
+}
+
 fn bash(command: &str, stdout: &str) -> Vec<u8> {
     json!({
         "session_id": "s-1",
@@ -111,9 +118,11 @@ fn rule(tools: &[&str], command: Option<&str>, action: ActionSpec) -> PolicyRule
         name: None,
         tools: tools.iter().map(|t| (*t).to_owned()).collect(),
         command: command.map(str::to_owned),
+        except_command: None,
         paths: Vec::new(),
         without_input: Vec::new(),
         min_output_bytes: None,
+        persisted: None,
         action,
     }
 }
@@ -122,7 +131,8 @@ fn rule(tools: &[&str], command: Option<&str>, action: ActionSpec) -> PolicyRule
 fn large_output_is_trimmed_stored_and_replaced_with_a_manifest() {
     let setup = Setup::new();
     let engine = setup.engine(&Config::default());
-    let answer = post(&engine, &bash("cargo build", &big_output())).expect("a replacement");
+    let output = big_output().repeat(2);
+    let answer = post(&engine, &bash("cargo build", &output)).expect("a replacement");
 
     let stdout = answer["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
         .as_str()
@@ -133,14 +143,14 @@ fn large_output_is_trimmed_stored_and_replaced_with_a_manifest() {
         stdout.contains("error[E0308]: mismatched types #50"),
         "{stdout}"
     );
-    assert!(stdout.len() < big_output().len() / 2);
+    assert!(stdout.len() < output.len() / 2);
     assert_eq!(setup.stored_sources(), 1);
 }
 
 #[test]
 fn output_below_the_threshold_passes_untouched_and_is_not_stored() {
     let setup = Setup::new();
-    let engine = setup.engine(&Config::default());
+    let engine = setup.engine(&test_config());
     assert_eq!(post(&engine, &bash("ls", "a\nb\n")), None);
     assert_eq!(setup.stored_sources(), 0);
 }
@@ -148,7 +158,7 @@ fn output_below_the_threshold_passes_untouched_and_is_not_stored() {
 #[test]
 fn pass_rule_lets_large_output_through() {
     let setup = Setup::new();
-    let mut config = Config::default();
+    let mut config = test_config();
     config
         .policy
         .insert(0, rule(&["Bash"], Some("^cargo "), ActionSpec::Pass));
@@ -169,7 +179,7 @@ fn deny_redirect_denies_pre_tool_use_only() {
                 message: "use ctxgraph search".into(),
             },
         )],
-        ..Config::default()
+        ..test_config()
     };
     let engine = setup.engine(&config);
     let payload = bash("find / -name x", "");
@@ -193,7 +203,7 @@ fn outline_without_graph_lookup_falls_back_to_trimming() {
     let setup = Setup::new();
     let config = Config {
         policy: vec![rule(&["Bash"], None, ActionSpec::Outline)],
-        ..Config::default()
+        ..test_config()
     };
     let engine = setup.engine(&config);
     let answer = post(&engine, &bash("cat big.rs", &big_output())).expect("a replacement");
@@ -206,7 +216,7 @@ fn outline_without_graph_lookup_falls_back_to_trimming() {
 #[test]
 fn ctxgraph_own_commands_and_tools_are_never_trimmed() {
     let setup = Setup::new();
-    let engine = setup.engine(&Config::default());
+    let engine = setup.engine(&test_config());
     for command in [
         "ctxgraph show 1 --lines 1-400",
         "  /usr/local/bin/ctxgraph search error",
@@ -227,7 +237,7 @@ fn ctxgraph_own_commands_and_tools_are_never_trimmed() {
     assert!(
         post(
             &engine,
-            &bash("cargo build 2>&1 | grep ctxgraph", &big_output())
+            &bash("cargo build 2>&1 | tee ctxgraph.log", &big_output())
         )
         .is_some()
     );
@@ -238,7 +248,7 @@ fn ctxgraph_own_commands_and_tools_are_never_trimmed() {
 #[test]
 fn output_that_fits_the_budget_completely_is_allowed() {
     let setup = Setup::new();
-    let mut config = Config::default();
+    let mut config = test_config();
     config.output.selection_budget_bytes = 1_000_000;
     let engine = setup.engine(&config);
     assert_eq!(post(&engine, &bash("cargo build", &big_output())), None);
@@ -247,7 +257,7 @@ fn output_that_fits_the_budget_completely_is_allowed() {
 #[test]
 fn configured_classifier_signals_reach_the_manifest() {
     let setup = Setup::new();
-    let mut config = Config::default();
+    let mut config = test_config();
     config.classifier.push(ClassifierRule {
         name: "my-lint".into(),
         pattern: r"^LINT\[".into(),
@@ -292,7 +302,7 @@ fn registered_policies_run_in_the_configured_order() {
     registries
         .policies
         .register("always-pass", Box::new(|_, _| Ok(Box::new(AlwaysPass))));
-    let mut config = Config::default();
+    let mut config = test_config();
     config.hook.policies = vec!["always-pass".into(), "rules".into()];
     let engine = Engine::assemble(&config, registries, "claude-code", setup.store()).unwrap();
     assert_eq!(post(&engine, &bash("cargo build", &big_output())), None);
@@ -312,7 +322,7 @@ fn configuration_mistakes_name_their_place() {
         .to_string()
     };
 
-    let mut config = Config::default();
+    let mut config = test_config();
     config.output.selector = "fancy".into();
     let err = assemble(&config);
     assert!(
@@ -320,7 +330,7 @@ fn configuration_mistakes_name_their_place() {
         "{err}"
     );
 
-    let mut config = Config::default();
+    let mut config = test_config();
     let mut options = toml::Table::new();
     options.insert("bogus".into(), toml::Value::Integer(1));
     config
@@ -336,7 +346,7 @@ fn configuration_mistakes_name_their_place() {
 
     let config = Config {
         policy: vec![rule(&["Bash"], Some("("), ActionSpec::Pass)],
-        ..Config::default()
+        ..test_config()
     };
     let err = assemble(&config);
     assert!(err.contains("policy rule #1"), "{err}");
@@ -345,7 +355,7 @@ fn configuration_mistakes_name_their_place() {
 #[test]
 fn component_options_reach_the_implementation() {
     let setup = Setup::new();
-    let mut config = Config::default();
+    let mut config = test_config();
     let mut options = toml::Table::new();
     options.insert("max_text_chars".into(), toml::Value::Integer(5));
     config
@@ -419,7 +429,7 @@ impl OutputStore for FaultyStore {
 
 fn fail_open_with(fault: Fault, deadline: Duration) -> (Option<String>, Vec<String>) {
     let engine = Engine::assemble(
-        &Config::default(),
+        &test_config(),
         Registries::with_builtins(),
         "claude-code",
         Box::new(move || Ok(Box::new(FaultyStore(fault)) as Box<dyn OutputStore>)),
@@ -489,7 +499,7 @@ fn counting_factory(opened: Arc<Mutex<u32>>, fails: bool) -> StoreFactory {
 fn small_outputs_never_open_the_store() {
     let opened = Arc::new(Mutex::new(0));
     let engine = Engine::assemble(
-        &Config::default(),
+        &test_config(),
         Registries::with_builtins(),
         "claude-code",
         counting_factory(opened.clone(), false),
@@ -505,7 +515,7 @@ fn small_outputs_never_open_the_store() {
 fn prepare_builds_lazy_parts_and_reports_their_errors() {
     let opened = Arc::new(Mutex::new(0));
     let engine = Engine::assemble(
-        &Config::default(),
+        &test_config(),
         Registries::with_builtins(),
         "claude-code",
         counting_factory(opened.clone(), true),
@@ -519,7 +529,7 @@ fn prepare_builds_lazy_parts_and_reports_their_errors() {
 #[test]
 fn unknown_classifier_is_reported_at_assembly() {
     let setup = Setup::new();
-    let mut config = Config::default();
+    let mut config = test_config();
     config.output.classifiers = vec!["cargo".into(), "nope".into()];
     let err = Engine::assemble(
         &config,
@@ -552,7 +562,7 @@ fn session_start_payload() -> Vec<u8> {
 fn session_start_runs_the_action_only_when_enabled() {
     for (enabled, expected) in [(true, 1), (false, 0)] {
         let setup = Setup::new();
-        let mut config = Config::default();
+        let mut config = test_config();
         config.graph.index_on_session_start = enabled;
         let runs = Arc::new(Mutex::new(0));
         let engine = Engine::assemble(
@@ -589,7 +599,7 @@ fn extract_rust(config: &Config, source: &str) -> Result<Vec<(String, String)>> 
 }
 
 fn with_extractor_option(key: &str, path: &Path) -> Config {
-    let mut config = Config::default();
+    let mut config = test_config();
     let mut table = toml::Table::new();
     table.insert(
         key.into(),
@@ -608,7 +618,7 @@ fn extractor_queries_can_be_extended_or_replaced_from_configuration() {
     let dir = tempfile::tempdir().unwrap();
     let source = "struct S;\nfn f() { let x = 1; }\n";
     assert_eq!(
-        extract_rust(&Config::default(), source).unwrap(),
+        extract_rust(&test_config(), source).unwrap(),
         vec![("type".into(), "S".into()), ("function".into(), "f".into())]
     );
 
@@ -668,7 +678,7 @@ fn files_changed_by_update_tools_reach_the_graph_update() {
     let setup = Setup::new();
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let engine = setup
-        .engine(&Config::default())
+        .engine(&test_config())
         .with_graph_update(Box::new(RecordingUpdate(recorded.clone())));
     let cases = [
         (
@@ -718,7 +728,7 @@ fn files_changed_by_update_tools_reach_the_graph_update() {
 #[test]
 fn update_tools_can_be_configured_away() {
     let setup = Setup::new();
-    let mut config = Config::default();
+    let mut config = test_config();
     config.graph.update_tools.clear();
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let engine = setup
@@ -749,9 +759,9 @@ fn triage_answers_only_calls_that_do_nothing_and_never_opens_the_store() {
             rule(&["Bash"], Some("^cat "), ActionSpec::Outline),
         ]
         .into_iter()
-        .chain(Config::default().policy)
+        .chain(test_config().policy)
         .collect(),
-        ..Config::default()
+        ..test_config()
     };
     let engine = Engine::assemble(
         &config,
@@ -796,4 +806,77 @@ fn triage_answers_only_calls_that_do_nothing_and_never_opens_the_store() {
         assert_eq!(triage(*kind, payload), Triage::Work, "{kind:?}");
     }
     assert_eq!(*opened.lock().unwrap(), 0);
+}
+
+/// Whether the default rules act on `command` printing `stdout`.
+fn default_rules_trim(command: &str, stdout: &str) -> bool {
+    let setup = Setup::new();
+    post(&setup.engine(&Config::default()), &bash(command, stdout)).is_some()
+}
+
+#[test]
+fn by_default_text_the_agent_asked_for_is_not_trimmed() {
+    let output = big_output().repeat(2);
+    for command in [
+        "cat src/lib.rs",
+        "cd app && sed -n 1,400p src/lib.rs",
+        "git status; git diff HEAD~1",
+        "git -C app show HEAD",
+        "cargo test 2>&1 | tail -80",
+        "ls\nhead -50 a.txt",
+        "sudo cat /var/log/syslog",
+        "find . -name '*.rs' | xargs grep -n main",
+    ] {
+        assert!(!default_rules_trim(command, &output), "{command}");
+    }
+    for command in [
+        "cargo build",
+        "make all",
+        "git status",
+        "./concat.sh",
+        "echo category",
+        "npm run tail-logs",
+        "sed -i s/a/b/ f && make",
+    ] {
+        assert!(default_rules_trim(command, &output), "{command}");
+    }
+    // Trimming less than half away is not worth hiding anything.
+    assert!(!default_rules_trim("cargo build", &big_output()));
+}
+
+#[test]
+fn by_default_an_output_the_host_cut_is_shown_at_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().join("s-1/tool-results");
+    std::fs::create_dir_all(&results).unwrap();
+    let full = big_output().repeat(5);
+    let saved = results.join("out.txt");
+    std::fs::write(&saved, &full).unwrap();
+    let mut payload: Value = serde_json::from_slice(&bash("cat build.log", &full[..2000])).unwrap();
+    payload["transcript_path"] = json!(dir.path().join("s-1.jsonl"));
+    payload["tool_response"]["persistedOutputPath"] = json!(saved);
+    payload["tool_response"]["persistedOutputSize"] = json!(full.len());
+
+    let setup = Setup::new();
+    let answer = post(
+        &setup.engine(&Config::default()),
+        payload.to_string().as_bytes(),
+    )
+    .expect("a replacement");
+    let shown = answer["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+        .as_str()
+        .unwrap();
+    assert!((14_000..19_000).contains(&shown.len()), "{}", shown.len());
+    assert!(shown.contains("ctxgraph show 1 --lines A-B"), "{shown}");
+}
+
+#[test]
+fn a_bad_exception_is_reported_when_the_engine_is_prepared() {
+    let setup = Setup::new();
+    let mut config = Config::default();
+    config.policy.truncate(1);
+    config.policy[0].name = Some("mine".to_owned());
+    config.policy[0].except_command = Some("(".to_owned());
+    let err = setup.engine(&config).prepare().unwrap_err().to_string();
+    assert!(err.contains("policy rule \"mine\""), "{err}");
 }

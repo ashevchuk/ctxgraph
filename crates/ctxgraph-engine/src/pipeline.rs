@@ -266,6 +266,9 @@ impl Engine {
     /// their errors surface now.
     pub fn prepare(&self) -> Result<()> {
         self.exemptions()?;
+        for policy in &self.policies {
+            policy.prepare()?;
+        }
         self.classifiers()?;
         self.store()?;
         Ok(())

@@ -5,7 +5,8 @@ stored, where, who can read it, and how to remove it.
 
 ## What is stored
 
-Every output above the trim threshold is stored as it is, in plain text:
+Every output that is trimmed (see `[[policy]]` in the configuration; by
+default the threshold is 16 KiB) is stored as it is, in plain text:
 no paths are excluded, nothing is redacted and nothing expires (design
 decision D8). If a tool printed an environment dump, a `.env` file, a
 private key or a token in a log line, that text is in the database.

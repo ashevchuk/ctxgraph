@@ -15,13 +15,16 @@ itself makes no network connections (a plugin can, only if granted).
 
 ## What it does
 
-- **Trims large output, always with a manifest.** Output over 8 KiB is
-  stored in full and replaced by a selection within a byte budget plus a
-  manifest: how much was shown, every kind of hidden signal with its line
-  range and first example, the summary line, and how to retrieve the rest.
-  Error lines are linked to the functions they point at. Nothing is ever
-  trimmed without a manifest, and any failure lets the output through
-  unchanged.
+- **Trims long logs, always with a manifest.** Build, test and other output
+  over 16 KiB is stored in full and replaced by a selection within a byte
+  budget plus a manifest: how much was shown, every kind of hidden signal
+  with its line range and first example, the summary line, and how to
+  retrieve the rest. Error lines are linked to the functions they point at.
+  Nothing is ever trimmed without a manifest, and any failure lets the
+  output through unchanged.
+- **Leaves alone what the agent asked for**: files, matches and diffs it
+  prints pass as they are. Where Claude Code itself cuts an output down to a
+  2 KB preview, the agent gets a 16 KB selection instead.
 - **Answers whole-file reads with an outline.** Reading a large indexed
   source file returns its definitions with line ranges, so the agent reads
   only the part it needs.
@@ -70,16 +73,17 @@ claude --plugin-dir packaging/claude-code
 
 ## What the agent sees
 
-A `cargo test` run that printed 12 KiB comes back as the selected lines
+A `cargo test` run that printed 24 KiB comes back as the selected lines
 followed by:
 
 ```
-[ctxgraph] Output trimmed: showing 135 of 336 lines (6144 of 12152 bytes). Full output stored as source 1.
+[ctxgraph] Output trimmed: showing 115 of 672 lines (6144 of 24304 bytes). Full output stored as source 1.
 Hidden signals:
-  error: 1 (lines 294-294), first: error: test failed, to rerun pass `--bin demo`
-  warning: 8 (lines 52-296), first: warning: `demo` (bin "demo" test) generated 1 warning (run `cargo fix --bin "demo" -p demo --tests` to apply 1 suggestion)
-  failure: 3 (lines 268-310), first: test parser::tests::rejects_garbage ... FAILED
-  test-summary: 2 (lines 250-292), first: test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+  error: 14 (lines 84-630), first: error: test failed, to rerun pass `--bin demo`
+  warning: 28 (lines 52-632), first: warning: `demo` (bin "demo" test) generated 1 warning (run `cargo fix --bin "demo" -p demo --tests` to apply 1 suggestion)
+  failure: 29 (lines 58-646), first: test parser::tests::rejects_garbage ... FAILED
+  panic: 7 (lines 528-654), first: thread 'parser::tests::rejects_garbage' (1801506) panicked at src/parser.rs:2:47:
+  test-summary: 14 (lines 82-628), first: test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 Summary: test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 Retrieve hidden lines:
   Lines: ctxgraph show 1 --lines A-B
@@ -152,9 +156,9 @@ Phases 1 to 6 of the [implementation plan](docs/plans/2026-12-12-ctxgraph-plan.m
 are done: output trimming, the code graph, MCP, the daemon, WASM plugins,
 process plugins and graph enrichers. CI builds and tests on Linux, macOS
 and Windows. Phase 7 is in progress: the journal after a context
-compaction and the parts of a project are done. Planned next, each to be
-designed first: Codex and Gemini CLI as hosts, and Java, Perl and shell as
-languages.
+compaction and the parts of a project are done. Next is the quality of what
+exists, measured on real projects and sessions. Codex and Gemini CLI as
+hosts, and Java, Perl and shell as languages, are postponed until then.
 
 ## Development
 

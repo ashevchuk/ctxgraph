@@ -54,6 +54,8 @@ impl Env {
         // hook answers in its own process and starts no daemon.
         cmd.env("CTXGRAPH_HOOK__DEADLINE_MS", "60000")
             .env("CTXGRAPH_DAEMON__ENABLED", "false")
+            // The recorded logs are between this and the default.
+            .env("CTXGRAPH_OUTPUT__TRIM_THRESHOLD_BYTES", "8192")
             .env("CTXGRAPH_HOME", &self.home)
             .env("CLAUDE_PROJECT_DIR", &self.project)
             .current_dir(&self.project);

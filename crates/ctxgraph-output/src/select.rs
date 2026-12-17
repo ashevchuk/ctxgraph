@@ -23,6 +23,8 @@ pub struct DefaultSelectorOptions {
     /// Hidden runs up to this many lines are shown instead when the budget
     /// allows; a gap marker would cost about as much as the lines.
     pub fill_gap_lines: usize,
+    /// Spend what is left of the budget on more lines from both ends.
+    pub fill_budget: bool,
 }
 
 impl Default for DefaultSelectorOptions {
@@ -34,6 +36,7 @@ impl Default for DefaultSelectorOptions {
             context_after: 2,
             min_query_word_chars: 4,
             fill_gap_lines: 1,
+            fill_budget: true,
         }
     }
 }
@@ -46,7 +49,8 @@ impl Default for DefaultSelectorOptions {
 /// 2. head and tail;
 /// 3. the remaining signal lines, most severe first, with their context;
 /// 4. lines containing a word of the query;
-/// 5. short hidden runs between shown lines.
+/// 5. short hidden runs between shown lines;
+/// 6. further lines from both ends inward.
 #[derive(Debug, Clone, Default)]
 pub struct DefaultSelector {
     options: DefaultSelectorOptions,
@@ -115,6 +119,9 @@ impl Selector for DefaultSelector {
             }
         }
         picker.fill_gaps(o.fill_gap_lines);
+        if o.fill_budget {
+            picker.fill_from_ends();
+        }
         picker.into_selection()
     }
 }
@@ -210,6 +217,29 @@ impl<'a> Picker<'a> {
                 }
             }
             index = end;
+        }
+    }
+
+    /// Extends the start and the end inward by about the same number of
+    /// bytes. An end stops at a line that does not fit, so what is shown
+    /// there has no holes.
+    fn fill_from_ends(&mut self) {
+        let mut ends = [(0..self.lines.len()), (0..self.lines.len())];
+        let mut spent = [0, 0];
+        let mut open = [true, true];
+        while open.contains(&true) {
+            let end = usize::from(!open[0] || (open[1] && spent[1] < spent[0]));
+            let next = if end == 0 {
+                ends[0].find(|&i| !self.chosen[i])
+            } else {
+                ends[1].rfind(|&i| !self.chosen[i])
+            };
+            let before = self.remaining;
+            if let Some(index) = next {
+                self.take(index);
+            }
+            spent[end] += before - self.remaining;
+            open[end] = self.remaining < before;
         }
     }
 
@@ -311,6 +341,7 @@ mod tests {
             context_after: 1,
             min_query_word_chars: 4,
             fill_gap_lines: 0,
+            fill_budget: false,
         };
         // Below the output's 543 bytes, so lines are picked, but enough for
         // every pick.
@@ -322,6 +353,41 @@ mod tests {
         });
         assert_eq!(shown_lines(&selection), vec![1, 2, 19, 20, 21, 30, 59, 60]);
         assert_eq!(selection.shown.len(), 4);
+    }
+
+    #[test]
+    fn what_is_left_of_the_budget_extends_both_ends() {
+        let owned = numbered(100);
+        let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let signals = [signal(50, SignalKind::Error, Severity::Error)];
+        // Room for 41 lines of 9 bytes: the error with two lines after it,
+        // and 38 more from the ends.
+        let selection = DefaultSelector::default().select(&SelectionInput {
+            lines: &lines,
+            signals: &signals,
+            budget_bytes: 41 * 9,
+            query: None,
+        });
+        let range = |first, last| LineRange { first, last };
+        assert_eq!(
+            selection.shown,
+            vec![range(1, 19), range(50, 52), range(82, 100)]
+        );
+    }
+
+    #[test]
+    fn a_long_line_stops_one_end_and_leaves_no_hole() {
+        let mut owned = numbered(60);
+        owned[11] = "x".repeat(1000);
+        let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let selection = DefaultSelector::default().select(&SelectionInput {
+            lines: &lines,
+            signals: &[],
+            budget_bytes: 30 * 9,
+            query: None,
+        });
+        let range = |first, last| LineRange { first, last };
+        assert_eq!(selection.shown, vec![range(1, 11), range(42, 60)]);
     }
 
     #[test]
@@ -338,6 +404,7 @@ mod tests {
             head_lines: 0,
             tail_lines: 0,
             fill_gap_lines: 0,
+            fill_budget: false,
             ..DefaultSelectorOptions::default()
         };
         // 99 bytes: the warning (51) and its two context lines (39 + 9)
@@ -361,6 +428,7 @@ mod tests {
             head_lines: 3,
             tail_lines: 0,
             context_after: 0,
+            fill_budget: false,
             ..DefaultSelectorOptions::default()
         };
         let selection = DefaultSelector::new(options).select(&SelectionInput {

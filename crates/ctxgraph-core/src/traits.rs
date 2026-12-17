@@ -246,6 +246,12 @@ pub trait Journal: Send + Sync {
 pub trait Policy: Send + Sync {
     fn name(&self) -> &str;
 
+    /// Does setup that is otherwise put off until a call needs it, and
+    /// reports errors in it.
+    fn prepare(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// `None` means no opinion; the next policy is asked.
     fn evaluate(&self, event: &HookEvent) -> Result<Option<Action>>;
 }
@@ -253,6 +259,10 @@ pub trait Policy: Send + Sync {
 impl<T: Policy + ?Sized> Policy for std::sync::Arc<T> {
     fn name(&self) -> &str {
         (**self).name()
+    }
+
+    fn prepare(&self) -> Result<()> {
+        (**self).prepare()
     }
 
     fn evaluate(&self, event: &HookEvent) -> Result<Option<Action>> {

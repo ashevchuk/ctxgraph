@@ -11,10 +11,17 @@ use crate::graph::{ReferenceRules, ReferenceScope};
 use crate::signal::Severity;
 
 const DEFAULT_HOOK_DEADLINE_MS: u64 = 2_000;
-const DEFAULT_TRIM_THRESHOLD_BYTES: usize = 8 * 1024;
+const DEFAULT_TRIM_THRESHOLD_BYTES: usize = 16 * 1024;
 const DEFAULT_SELECTION_BUDGET_BYTES: usize = 6 * 1024;
 const DEFAULT_MANIFEST_BUDGET_BYTES: usize = 2 * 1024;
 /// Below the 10,000 characters Claude Code accepts as added context.
+/// The host shows only a preview of such an output, so even a long selection
+/// replaces less than the agent asked for.
+const DEFAULT_PERSISTED_SELECTION_BYTES: usize = 16 * 1024;
+/// Commands that print text the agent chose: files, parts of files, matches
+/// and diffs. They count at the start of a command and after a pipe, where
+/// they already shorten another command's output.
+const READING_COMMANDS: &str = r"(?:^|[;&|(\n]|\bxargs\s|-exec\s)\s*(?:sudo\s+)?(?:cat|sed\s+-n|head|tail|nl|awk|bat|less|grep|egrep|rg|jq|diff|git\s+(?:-C\s+\S+\s+)?(?:diff|show|log|blame|grep)|gh\s+pr\s+diff)\b";
 const DEFAULT_JOURNAL_BUDGET_BYTES: usize = 6_000;
 const DEFAULT_CHUNK_LINES: usize = 40;
 const DEFAULT_PARALLEL_MIN_LINES: usize = 4096;
@@ -60,18 +67,36 @@ impl Default for Config {
                     name: Some("outline-large-file-read".to_owned()),
                     tools: vec!["Read".to_owned()],
                     command: None,
+                    except_command: None,
                     paths: Vec::new(),
                     without_input: vec!["offset".to_owned(), "limit".to_owned()],
                     min_output_bytes: None,
+                    persisted: None,
                     action: ActionSpec::Outline,
+                },
+                PolicyRule {
+                    name: Some("trim-persisted-output".to_owned()),
+                    tools: vec!["*".to_owned()],
+                    command: None,
+                    except_command: None,
+                    paths: Vec::new(),
+                    without_input: Vec::new(),
+                    min_output_bytes: None,
+                    persisted: Some(true),
+                    action: ActionSpec::Trim {
+                        selection_budget_bytes: Some(DEFAULT_PERSISTED_SELECTION_BYTES),
+                        manifest_budget_bytes: None,
+                    },
                 },
                 PolicyRule {
                     name: Some("trim-large-output".to_owned()),
                     tools: vec!["*".to_owned()],
                     command: None,
+                    except_command: Some(READING_COMMANDS.to_owned()),
                     paths: Vec::new(),
                     without_input: Vec::new(),
                     min_output_bytes: None,
+                    persisted: None,
                     action: ActionSpec::Trim {
                         selection_budget_bytes: None,
                         manifest_budget_bytes: None,
@@ -203,6 +228,11 @@ pub struct PolicyRule {
     /// Regular expression matched against the shell command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// Regular expression the shell command must not match. Asked last and
+    /// compiled on first use, so calls the other conditions rule out do not
+    /// pay for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub except_command: Option<String>,
     /// Glob patterns matched against file paths in the tool input.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
@@ -213,6 +243,10 @@ pub struct PolicyRule {
     /// Overrides `output.trim_threshold_bytes` for this rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_output_bytes: Option<usize>,
+    /// Whether the host must have saved the output to a file, leaving only
+    /// a preview of it for the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persisted: Option<bool>,
     pub action: ActionSpec,
 }
 

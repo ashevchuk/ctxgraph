@@ -5,6 +5,7 @@ use ctxgraph_core::event::{Action, HookEvent};
 use ctxgraph_core::traits::Policy;
 use ctxgraph_core::{Error, Result};
 use regex::Regex;
+use std::sync::OnceLock;
 
 use crate::glob::Glob;
 
@@ -15,10 +16,33 @@ const PATH_FIELDS: &[&str] = &["file_path", "path", "notebook_path"];
 struct CompiledRule {
     tools: Vec<Glob>,
     command: Option<Regex>,
+    except_command: Option<LazyPattern>,
     paths: Vec<Glob>,
     without_input: Vec<String>,
     min_output_bytes: Option<usize>,
+    persisted: Option<bool>,
     action: ActionSpec,
+}
+
+/// A pattern compiled when first asked for.
+#[derive(Debug)]
+struct LazyPattern {
+    /// Where the pattern comes from, for error messages.
+    origin: String,
+    pattern: String,
+    compiled: OnceLock<std::result::Result<Regex, String>>,
+}
+
+impl LazyPattern {
+    fn get(&self) -> Result<&Regex> {
+        self.compiled
+            .get_or_init(|| Regex::new(&self.pattern).map_err(|err| err.to_string()))
+            .as_ref()
+            .map_err(|message| Error::Config {
+                origin: self.origin.clone(),
+                message: message.clone(),
+            })
+    }
 }
 
 /// First matching rule wins. A trim rule without its own size limit only
@@ -45,16 +69,21 @@ impl RulePolicy {
         })
     }
 
-    fn matches(&self, rule: &CompiledRule, event: &HookEvent) -> bool {
+    fn matches(&self, rule: &CompiledRule, event: &HookEvent) -> Result<bool> {
         let tool = event.tool_name.as_deref().unwrap_or_default();
         if !rule.tools.iter().any(|g| g.is_match(tool)) {
-            return false;
+            return Ok(false);
         }
-        if let Some(pattern) = &rule.command {
-            let command = event.tool_input.get("command").and_then(|c| c.as_str());
-            if !command.is_some_and(|c| pattern.is_match(c)) {
-                return false;
+        if let Some(wanted) = rule.persisted {
+            let persisted = event.output.as_ref().is_some_and(|o| o.persisted.is_some());
+            if persisted != wanted {
+                return Ok(false);
             }
+        }
+        if let Some(pattern) = &rule.command
+            && !shell_command(event).is_some_and(|c| pattern.is_match(c))
+        {
+            return Ok(false);
         }
         if !rule.paths.is_empty() {
             let path_matches = PATH_FIELDS
@@ -62,7 +91,7 @@ impl RulePolicy {
                 .filter_map(|field| event.tool_input.get(*field).and_then(|p| p.as_str()))
                 .any(|path| rule.paths.iter().any(|g| g.is_match(path)));
             if !path_matches {
-                return false;
+                return Ok(false);
             }
         }
         if rule
@@ -70,7 +99,7 @@ impl RulePolicy {
             .iter()
             .any(|key| event.tool_input.get(key).is_some_and(|v| !v.is_null()))
         {
-            return false;
+            return Ok(false);
         }
         let min_size = match (&rule.min_output_bytes, &rule.action) {
             (Some(min), _) => Some(*min),
@@ -79,9 +108,14 @@ impl RulePolicy {
             }
             (None, _) => None,
         };
-        match min_size {
-            None => true,
-            Some(min) => output_size(event).is_some_and(|size| size > min as u64),
+        if let Some(min) = min_size
+            && output_size(event).is_none_or(|size| size <= min as u64)
+        {
+            return Ok(false);
+        }
+        match (&rule.except_command, shell_command(event)) {
+            (Some(pattern), Some(command)) => Ok(!pattern.get()?.is_match(command)),
+            _ => Ok(true),
         }
     }
 }
@@ -92,12 +126,24 @@ impl Policy for RulePolicy {
     }
 
     fn evaluate(&self, event: &HookEvent) -> Result<Option<Action>> {
-        Ok(self
-            .rules
-            .iter()
-            .find(|rule| self.matches(rule, event))
-            .map(|rule| rule.action.to_action(&self.output)))
+        for rule in &self.rules {
+            if self.matches(rule, event)? {
+                return Ok(Some(rule.action.to_action(&self.output)));
+            }
+        }
+        Ok(None)
     }
+
+    fn prepare(&self) -> Result<()> {
+        self.rules
+            .iter()
+            .filter_map(|rule| rule.except_command.as_ref())
+            .try_for_each(|pattern| pattern.get().map(drop))
+    }
+}
+
+fn shell_command(event: &HookEvent) -> Option<&str> {
+    event.tool_input.get("command").and_then(|c| c.as_str())
 }
 
 /// Size of the complete output: the persisted file's when the host saved one.
@@ -130,6 +176,11 @@ fn compile(index: usize, rule: &PolicyRule) -> Result<CompiledRule> {
             .map(Regex::new)
             .transpose()
             .map_err(invalid)?,
+        except_command: rule.except_command.as_ref().map(|pattern| LazyPattern {
+            origin: origin(),
+            pattern: pattern.clone(),
+            compiled: OnceLock::new(),
+        }),
         paths: rule
             .paths
             .iter()
@@ -138,6 +189,7 @@ fn compile(index: usize, rule: &PolicyRule) -> Result<CompiledRule> {
             .map_err(invalid)?,
         without_input: rule.without_input.clone(),
         min_output_bytes: rule.min_output_bytes,
+        persisted: rule.persisted,
         action: rule.action.clone(),
     })
 }

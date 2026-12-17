@@ -57,7 +57,7 @@ working directory.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `output.trim_threshold_bytes` | `8192` | Outputs up to this size pass through. |
+| `output.trim_threshold_bytes` | `16384` | Outputs up to this size pass through. |
 | `output.selection_budget_bytes` | `6144` | Bytes of original lines shown in a trimmed output. |
 | `output.manifest_budget_bytes` | `2048` | Bytes for the manifest, separate from the selection. |
 | `output.chunk_lines` | `40` | Lines per stored chunk; search hits point into chunks. |
@@ -72,19 +72,32 @@ working directory.
 ### `[[policy]]`
 
 Rules in priority order; the first rule whose conditions all match decides.
-Setting `policy` replaces the default rules: a `Read` of a whole file (no
-`offset` or `limit`) above the threshold is answered with the file's
-outline from the code graph (or trimmed if the graph has no definitions for
-it), and every other tool's output above the threshold is trimmed.
+Setting `policy` replaces the default rules, which are, in this order:
+
+1. `outline-large-file-read`: a `Read` of a whole file (no `offset` or
+   `limit`) above the threshold is answered with the file's outline from the
+   code graph, or trimmed if the graph has no definitions for it.
+2. `trim-persisted-output`: an output so large that Claude Code saved it to a
+   file and shows the agent a 2 KB preview (over 30,000 characters for Bash)
+   is trimmed with a selection of 16 KB instead.
+3. `trim-large-output`: any other output above the threshold is trimmed,
+   except that of shell commands that print text the agent chose: `cat`, `sed -n`, `head`, `tail`, `nl`, `awk`, `bat`,
+   `less`, `grep`, `egrep`, `rg`, `jq`, `diff`, `git diff`, `show`, `log`,
+   `blame` and `grep`, and `gh pr diff`, anywhere in the command line,
+   including after a pipe.
+
+`ctxgraph config show` prints them in full, to copy and change.
 
 | Field | Meaning |
 |---|---|
 | `name` | Optional, used in error messages. |
 | `tools` | Tool name globs; default `["*"]`. |
 | `command` | Regular expression matched against the shell command. |
+| `except_command` | Regular expression the shell command must not match. |
 | `paths` | Globs matched against the tool input's `file_path`, `path` or `notebook_path`. `*` stops at `/`, `**` does not. |
 | `without_input` | Tool input keys that must be absent, e.g. `["offset", "limit"]` for a whole-file `Read`. |
 | `min_output_bytes` | Output size above which the rule matches. Trim rules without it use `output.trim_threshold_bytes`. |
+| `persisted` | `true`: only outputs the host saved to a file, leaving the agent a preview; `false`: only others. |
 | `action` | `{ kind = "trim" }` (optional `selection_budget_bytes`, `manifest_budget_bytes`), `{ kind = "pass" }`, `{ kind = "deny_redirect", message = "..." }` (needs the PreToolUse hook: `ctxgraph setup --pre-tool-use`), or `{ kind = "outline" }` (the file's outline from the code graph instead of its text; files the graph does not know are trimmed). Outline rules without `min_output_bytes` also use `output.trim_threshold_bytes`. |
 
 ```toml
@@ -132,7 +145,7 @@ Options for one implementation, passed to it unchanged.
 
 | Table | Keys |
 |---|---|
-| `components.selector.default` | `head_lines` (10), `tail_lines` (10), `context_before` (0), `context_after` (2), `min_query_word_chars` (4), `fill_gap_lines` (1) |
+| `components.selector.default` | `head_lines` (10), `tail_lines` (10), `context_before` (0), `context_after` (2), `min_query_word_chars` (4), `fill_gap_lines` (1), `fill_budget` (true: what is left of the budget shows more lines from both ends) |
 | `components.renderer.default` | `max_graph_links` (5), `max_text_chars` (160) |
 | `components.store.sqlite` | `busy_timeout_ms` (1000), `cache_size_kib` (8192), `index_on_write` (false: outputs are indexed for search by the next search) |
 | `components.extractor.<language>` | `query_file` (tree-sitter tags query used instead of the built-in one), `extra_query_file` (query appended to it). Relative paths resolve against the working directory. A changed query re-extracts that language's files. |

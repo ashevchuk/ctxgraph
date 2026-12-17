@@ -237,7 +237,7 @@ fn a_classifier_plugin_answers_the_same_in_the_hook_and_through_the_daemon() {
     let env = Env::new();
     let plugin = support::plugin_dir(env.dir.path(), "examples/go-test-classifier");
     env.configure(&format!(
-        "[output]\nclassifiers = [\"go-test-classifier\", \"generic\"]\n\n[[plugins]]\nname = \"go-test-classifier\"\npath = {:?}\n",
+        "[output]\ntrim_threshold_bytes = 8192\nclassifiers = [\"go-test-classifier\", \"generic\"]\n\n[[plugins]]\nname = \"go-test-classifier\"\npath = {:?}\n",
         plugin.to_string_lossy()
     ));
     let payload = go_test_payload();

@@ -173,7 +173,8 @@ INFERRED edges appear with provenance.
 
 Compaction journal, community detection and overview, hosts Codex and Gemini
 CLI, languages Java, Perl, shell. Each gets its own design update before work
-starts.
+starts. Hosts and languages are postponed until the existing parts hold up on
+real projects and sessions.
 
 ### Compaction journal (design 5.12)
 
@@ -207,3 +208,11 @@ starts.
    after an edit. Check: tests per sign and look-alike; a header switches
    language when an edit adds a class; headers of C and C++ projects
    compared with the number of parse errors in both grammars.
+
+### What is trimmed by default (design 5.15)
+
+1. The rule conditions `persisted` and `except_command`, the default rules, filling the budget.
+   Check: tests of the default rules on commands that print chosen text and
+   ones that only look like it, and on an output Claude Code cut; the
+   recorded sessions replayed before and after.
+2. Check: a pass-through hook stays within its budget (`hook_process`).
