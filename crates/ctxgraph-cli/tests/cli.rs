@@ -847,24 +847,31 @@ fn a_whole_file_read_of_indexed_code_returns_its_outline() {
         source.len()
     );
 
-    // A ranged read is not a whole-file read: it is trimmed, not outlined.
+    // A range is what the outline tells the agent to read: it passes.
     let ranged = env.hook(read_payload(
         &env,
         &file,
         &source,
         &[("offset", 1.into()), ("limit", 2000.into())],
     ));
-    let text = replaced_read_text(&ranged);
-    assert!(text.contains("[ctxgraph] Output trimmed"), "{text}");
+    assert_eq!(ranged.trim(), "");
 }
 
 #[test]
-fn a_whole_file_read_the_graph_does_not_know_is_trimmed() {
+fn a_whole_file_read_the_graph_does_not_know_passes_unless_configured() {
     let env = Env::new();
     let file = env.project.join("notes.txt");
     let content = "a line of notes\n".repeat(1000);
     std::fs::write(&file, &content).unwrap();
-    let text = replaced_read_text(&env.hook(read_payload(&env, &file, &content, &[])));
+    let payload = read_payload(&env, &file, &content, &[]);
+    assert_eq!(env.hook(payload.clone()).trim(), "");
+
+    std::fs::write(
+        env.project.join(".ctxgraph.toml"),
+        "[[policy]]\ntools = [\"Read\"]\naction = { kind = \"outline\" }\n",
+    )
+    .unwrap();
+    let text = replaced_read_text(&env.hook(payload));
     assert!(text.contains("[ctxgraph] Output trimmed"), "{text}");
 }
 

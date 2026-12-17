@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use toml::Table;
 
-use crate::event::{Action, Budget};
+use crate::event::{Action, Budget, OutlineFallback};
 use crate::graph::{ReferenceRules, ReferenceScope};
 use crate::signal::Severity;
 
@@ -72,7 +72,20 @@ impl Default for Config {
                     without_input: vec!["offset".to_owned(), "limit".to_owned()],
                     min_output_bytes: None,
                     persisted: None,
-                    action: ActionSpec::Outline,
+                    action: ActionSpec::Outline {
+                        fallback: OutlineFallback::Pass,
+                    },
+                },
+                PolicyRule {
+                    name: Some("keep-read-text".to_owned()),
+                    tools: vec!["Read".to_owned()],
+                    command: None,
+                    except_command: None,
+                    paths: Vec::new(),
+                    without_input: Vec::new(),
+                    min_output_bytes: None,
+                    persisted: None,
+                    action: ActionSpec::Pass,
                 },
                 PolicyRule {
                     name: Some("trim-persisted-output".to_owned()),
@@ -268,7 +281,10 @@ pub enum ActionSpec {
     DenyRedirect {
         message: String,
     },
-    Outline,
+    Outline {
+        #[serde(default)]
+        fallback: OutlineFallback,
+    },
 }
 
 impl ActionSpec {
@@ -289,7 +305,9 @@ impl ActionSpec {
             Self::DenyRedirect { message } => Action::DenyRedirect {
                 message: message.clone(),
             },
-            Self::Outline => Action::Outline,
+            Self::Outline { fallback } => Action::Outline {
+                fallback: *fallback,
+            },
         }
     }
 }

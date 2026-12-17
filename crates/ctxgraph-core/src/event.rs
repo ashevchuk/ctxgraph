@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 /// Hook points ctxgraph handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookKind {
@@ -82,7 +84,17 @@ pub enum Action {
     Pass,
     Trim { budget: Budget },
     DenyRedirect { message: String },
-    Outline,
+    Outline { fallback: OutlineFallback },
+}
+
+/// What happens to a file that cannot be outlined, because the graph does
+/// not know it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutlineFallback {
+    #[default]
+    Trim,
+    Pass,
 }
 
 /// Byte budgets for a trimmed output. The manifest budget is separate so the

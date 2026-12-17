@@ -76,11 +76,13 @@ Setting `policy` replaces the default rules, which are, in this order:
 
 1. `outline-large-file-read`: a `Read` of a whole file (no `offset` or
    `limit`) above the threshold is answered with the file's outline from the
-   code graph, or trimmed if the graph has no definitions for it.
-2. `trim-persisted-output`: an output so large that Claude Code saved it to a
+   code graph. A file the graph has no definitions for passes.
+2. `keep-read-text`: every other `Read` passes, above all the line ranges an
+   outline tells the agent to read.
+3. `trim-persisted-output`: an output so large that Claude Code saved it to a
    file and shows the agent a 2 KB preview (over 30,000 characters for Bash)
    is trimmed with a selection of 16 KB instead.
-3. `trim-large-output`: any other output above the threshold is trimmed,
+4. `trim-large-output`: any other output above the threshold is trimmed,
    except that of shell commands that print text the agent chose: `cat`, `sed -n`, `head`, `tail`, `nl`, `awk`, `bat`,
    `less`, `grep`, `egrep`, `rg`, `jq`, `diff`, `git diff`, `show`, `log`,
    `blame` and `grep`, and `gh pr diff`, anywhere in the command line,
@@ -98,7 +100,7 @@ Setting `policy` replaces the default rules, which are, in this order:
 | `without_input` | Tool input keys that must be absent, e.g. `["offset", "limit"]` for a whole-file `Read`. |
 | `min_output_bytes` | Output size above which the rule matches. Trim rules without it use `output.trim_threshold_bytes`. |
 | `persisted` | `true`: only outputs the host saved to a file, leaving the agent a preview; `false`: only others. |
-| `action` | `{ kind = "trim" }` (optional `selection_budget_bytes`, `manifest_budget_bytes`), `{ kind = "pass" }`, `{ kind = "deny_redirect", message = "..." }` (needs the PreToolUse hook: `ctxgraph setup --pre-tool-use`), or `{ kind = "outline" }` (the file's outline from the code graph instead of its text; files the graph does not know are trimmed). Outline rules without `min_output_bytes` also use `output.trim_threshold_bytes`. |
+| `action` | `{ kind = "trim" }` (optional `selection_budget_bytes`, `manifest_budget_bytes`), `{ kind = "pass" }`, `{ kind = "deny_redirect", message = "..." }` (needs the PreToolUse hook: `ctxgraph setup --pre-tool-use`), or `{ kind = "outline" }` (the file's outline from the code graph instead of its text; files the graph does not know are trimmed, or pass with `fallback = "pass"`). Outline rules without `min_output_bytes` also use `output.trim_threshold_bytes`. |
 
 ```toml
 [[policy]]

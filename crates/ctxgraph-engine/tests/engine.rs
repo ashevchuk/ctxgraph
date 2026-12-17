@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ctxgraph_core::config::{ActionSpec, ClassifierRule, Config, PolicyRule};
-use ctxgraph_core::event::{Action, HookEvent, HookKind};
+use ctxgraph_core::event::{Action, HookEvent, HookKind, OutlineFallback};
 use ctxgraph_core::output::{
     LineRange, NewSource, PurgeScope, SearchHit, SearchQuery, SourceId, SourceMeta, StoreStats,
     StoredOutput,
@@ -202,7 +202,13 @@ fn deny_redirect_denies_pre_tool_use_only() {
 fn outline_without_graph_lookup_falls_back_to_trimming() {
     let setup = Setup::new();
     let config = Config {
-        policy: vec![rule(&["Bash"], None, ActionSpec::Outline)],
+        policy: vec![rule(
+            &["Bash"],
+            None,
+            ActionSpec::Outline {
+                fallback: OutlineFallback::Trim,
+            },
+        )],
         ..test_config()
     };
     let engine = setup.engine(&config);
@@ -756,7 +762,13 @@ fn triage_answers_only_calls_that_do_nothing_and_never_opens_the_store() {
                     message: "use ctxgraph search".into(),
                 },
             ),
-            rule(&["Bash"], Some("^cat "), ActionSpec::Outline),
+            rule(
+                &["Bash"],
+                Some("^cat "),
+                ActionSpec::Outline {
+                    fallback: OutlineFallback::Trim,
+                },
+            ),
         ]
         .into_iter()
         .chain(test_config().policy)

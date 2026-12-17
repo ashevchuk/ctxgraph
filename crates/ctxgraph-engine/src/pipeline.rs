@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ctxgraph_core::config::Config;
-use ctxgraph_core::event::{Action, Budget, Decision, HookEvent, HookKind};
+use ctxgraph_core::event::{Action, Budget, Decision, HookEvent, HookKind, OutlineFallback};
 use ctxgraph_core::journal::JournalInput;
 use ctxgraph_core::output::{GraphLink, NewSource, RetrievalHint, SourceId, SourceMeta};
 use ctxgraph_core::signal::{ClassifyContext, LineSignal};
@@ -104,7 +104,7 @@ fn acts_at(action: &Action, kind: HookKind) -> bool {
     match action {
         Action::Pass => false,
         Action::DenyRedirect { .. } => kind == HookKind::PreToolUse,
-        Action::Trim { .. } | Action::Outline => kind == HookKind::PostToolUse,
+        Action::Trim { .. } | Action::Outline { .. } => kind == HookKind::PostToolUse,
     }
 }
 
@@ -417,12 +417,15 @@ impl Engine {
             Action::Trim { budget } if event.kind == HookKind::PostToolUse => {
                 self.trim(event, budget)?
             }
-            Action::Outline if event.kind == HookKind::PostToolUse => self.outline(event)?,
+            Action::Outline { fallback } if event.kind == HookKind::PostToolUse => {
+                self.outline(event, fallback)?
+            }
             // Deny and trim only apply at their own hook point; outlines need
             // the code graph, which arrives in phase 3.
-            Action::Pass | Action::Outline | Action::DenyRedirect { .. } | Action::Trim { .. } => {
-                Decision::Allow
-            }
+            Action::Pass
+            | Action::Outline { .. }
+            | Action::DenyRedirect { .. }
+            | Action::Trim { .. } => Decision::Allow,
         })
     }
 
@@ -465,17 +468,20 @@ impl Engine {
     }
 
     /// A whole-file read becomes the file's outline from the graph; files the
-    /// graph does not know are trimmed instead.
-    fn outline(&self, event: &HookEvent) -> Result<Decision> {
-        let budget = self.config.output.default_budget();
+    /// graph does not know get the `fallback`.
+    fn outline(&self, event: &HookEvent, fallback: OutlineFallback) -> Result<Decision> {
+        let without_outline = || match fallback {
+            OutlineFallback::Trim => self.trim(event, self.config.output.default_budget()),
+            OutlineFallback::Pass => Ok(Decision::Allow),
+        };
         let Some(lookup) = &self.graph_lookup else {
-            return self.trim(event, budget);
+            return without_outline();
         };
         let Some(path) = changed_file(event) else {
-            return self.trim(event, budget);
+            return without_outline();
         };
         let Some(entries) = lookup.outline(&path)? else {
-            return self.trim(event, budget);
+            return without_outline();
         };
         let Some(full) = self.host.read_full_output(event)? else {
             return Ok(Decision::Allow);

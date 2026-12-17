@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use ctxgraph_core::event::{Action, Budget, HookEvent, HookKind};
+use ctxgraph_core::event::{Action, Budget, HookEvent, HookKind, OutlineFallback};
 use ctxgraph_core::graph::{
     Confidence, Contribution, EdgeKind, Endpoint, EnrichEdge, EnrichNode, Enrichment, FileGraph,
     NodeId, NodeKind,
@@ -336,7 +336,9 @@ impl Policy for WasmPolicy {
                 },
             },
             WitAction::DenyRedirect(message) => Action::DenyRedirect { message },
-            WitAction::Outline => Action::Outline,
+            WitAction::Outline => Action::Outline {
+                fallback: OutlineFallback::default(),
+            },
         }))
     }
 }

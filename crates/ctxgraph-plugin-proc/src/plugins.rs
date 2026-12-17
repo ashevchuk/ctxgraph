@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ctxgraph_core::event::{Action, Budget, HookEvent, HookKind};
+use ctxgraph_core::event::{Action, Budget, HookEvent, HookKind, OutlineFallback};
 use ctxgraph_core::graph::{
     Contribution, EdgeKind, Endpoint, EnrichEdge, EnrichNode, Enrichment, FileGraph, NodeId,
     NodeKind,
@@ -287,7 +287,9 @@ impl Policy for ProcessPolicy {
                 },
             },
             WireAction::DenyRedirect { message } => Action::DenyRedirect { message },
-            WireAction::Outline => Action::Outline,
+            WireAction::Outline => Action::Outline {
+                fallback: OutlineFallback::default(),
+            },
         }))
     }
 }

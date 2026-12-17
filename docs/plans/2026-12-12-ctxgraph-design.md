@@ -948,6 +948,10 @@ reasons, and what follows from each:
   the end of a pipe, where `tail` or `grep` already shortened the output.
   The exception is asked only for outputs over the threshold, since
   compiling its pattern would cost every other hook call a millisecond.
+  `Read` follows the same principle: only a whole file the graph knows is
+  replaced, by its outline. Documents, logs and line ranges pass
+  (`keep-read-text`); trimming them harmed 23 of 37 such reads over 16 KB,
+  and a range is what the outline itself tells the agent to read.
 - **The selection stopped at a third of its budget** when an output had few
   signals: ten lines from each end and nothing more. What is left of the
   budget now extends both ends. With 6 KB this keeps 59% of the used names
@@ -962,10 +966,11 @@ reasons, and what follows from each:
 - **A trim that saves little is not worth hiding anything.** The threshold
   is 16 KB, so with the default budgets at least half is saved.
 
-With these defaults 50 outputs are trimmed and 30 of them harmed; 26 are
-whole-file reads answered with an outline, after which the agent is meant
-to read the part it needs. Trimming saves 5.6% of all output bytes instead
-of 20%, not counting the previews.
+With these defaults 14 outputs are trimmed and 7 of them harmed: 3 of the 6
+outlines and 4 of the other 8. Trimming saves 1.3% of all output bytes
+instead of 20%, not counting the previews. In sessions like these, which
+read far more than they build, trimming is a safeguard against single huge
+outputs, not a way to save context across the board.
 
 The sessions ran without ctxgraph, so "harmed" means that at least one
 further call would have been needed, not that the work would have failed.

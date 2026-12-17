@@ -103,7 +103,7 @@ impl RulePolicy {
         }
         let min_size = match (&rule.min_output_bytes, &rule.action) {
             (Some(min), _) => Some(*min),
-            (None, ActionSpec::Trim { .. } | ActionSpec::Outline) => {
+            (None, ActionSpec::Trim { .. } | ActionSpec::Outline { .. }) => {
                 Some(self.output.trim_threshold_bytes)
             }
             (None, _) => None,
