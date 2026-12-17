@@ -96,6 +96,9 @@ the next policy in `hook.policies` is asked), `pass`, `trim(budget)`,
 `deny-redirect(message)` or `outline`, or an error. Deny applies before a
 tool runs, trim and outline after; at the other hook point they do
 nothing. Policies run on every hook call, so keep them cheap.
+An `outline` of a file the graph does not know becomes a trim.
+A plugin's policy is asked before the configured rules when it comes first
+in `hook.policies`, so it also decides about a `Read` those would pass.
 
 **extractor**: `info()` returns the plugin's extractor version and file
 extensions; `extract(path, source)` gets a path relative to the project
@@ -113,6 +116,8 @@ for such files instead of `cpp`, not before it. `extract` returns:
 - references: a name used at a line, by the node (key) that uses it, with
   a kind such as `calls`, `imports` or `references`. They are resolved
   against definitions across the project when the graph is queried.
+  A plugin does not say what a call is made on, so `graph.library_methods`
+  does not apply: leave out calls on values that only a library can answer.
 
 The host gives nodes the ids `<path>#<key>`, adds the file node and an
 edge from each node's parent (or the file) to it, and records the plugin

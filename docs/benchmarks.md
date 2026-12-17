@@ -41,6 +41,20 @@ instead.
 
 ## Results
 
+### Hooks with the trimming rules of design 5.15, 2026-12-17
+
+Same machine, load average about 4, 200 runs, with the hook code of commit
+`6a6bcf8` and before the graph changes that followed.
+
+| Operation | Own process | Through the daemon | Budget | Status |
+|---|---|---|---|---|
+| Pass-through, no plugins | 1.10 ms above the baseline p50 (2.93 ms) | 0.46 ms above | p50 ≤ 1.5 ms above the baseline (D14) | met |
+| Trim 1 MB, no plugins | p95 51.2 ms | p95 48.2 ms | p95 ≤ 50 ms (D11) | missed by 1.2 ms in its own process |
+| Edit, 2,000-line file, one line changed | p95 49.1 ms | p95 18.5 ms | p95 ≤ 20 ms through the daemon (D12) | met |
+
+The pattern of `except_command` accounts for about 0.7 ms of a trim. The
+rest of the difference from the previous run is not attributed.
+
 ### Process plugins, 2026-12-13 (phase 6)
 
 Same machine, load average about 3, 200 runs. A process policy (the
@@ -182,7 +196,8 @@ comes from the query's patterns: a one-pattern query compiles in 1 to
 
 - Pass-through never compiles a regular expression. The store, the
   registered classifiers and the exemption patterns are built on the first
-  trim; tool-name globs of the forms `*`, `name` and `prefix*` are matched
+  trim, and a rule's `except_command` on the first output over the
+  threshold; tool-name globs of the forms `*`, `name` and `prefix*` are matched
   without a regex. Compiling the first regex of a process costs about a
   millisecond.
 - Full-text indexing is deferred to the next search. Indexing 1 MB into the

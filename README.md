@@ -22,9 +22,10 @@ itself makes no network connections (a plugin can, only if granted).
   retrieve the rest. Error lines are linked to the functions they point at.
   Nothing is ever trimmed without a manifest, and any failure lets the
   output through unchanged.
-- **Leaves alone what the agent asked for**: files, matches and diffs it
-  prints pass as they are. Where Claude Code itself cuts an output down to a
-  2 KB preview, the agent gets a 16 KB selection instead.
+- **Leaves alone what the agent asked for**: files, line ranges, matches
+  and diffs it reads or prints pass as they are. Where Claude Code itself
+  cuts an output down to a 2 KB preview, the agent gets a 16 KB selection
+  instead.
 - **Answers whole-file reads with an outline.** Reading a large indexed
   source file returns its definitions with line ranges, so the agent reads
   only the part it needs.
@@ -116,9 +117,11 @@ files the agent edits are re-extracted as it goes. `ctxgraph index` does
 the same by hand.
 
 Calls and imports across files are resolved by name to the nearest
-definitions; a name with too many candidates is reported as ambiguous
-rather than guessed. Each edge says how it was established, for example
-`calls (inferred 0.80 by graphify)`.
+definitions. A name with too many candidates is reported as ambiguous
+rather than guessed, and so is a call like `items.len()`, which more likely
+means a library type than the project's own `len`
+(`graph.library_methods`). Each edge says how it was established, for
+example `calls (inferred 0.80 by graphify)`.
 
 ## After a compaction
 
