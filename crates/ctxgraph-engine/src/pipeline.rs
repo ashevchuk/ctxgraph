@@ -420,8 +420,7 @@ impl Engine {
             Action::Outline { fallback } if event.kind == HookKind::PostToolUse => {
                 self.outline(event, fallback)?
             }
-            // Deny and trim only apply at their own hook point; outlines need
-            // the code graph, which arrives in phase 3.
+            // Each action applies only at its own hook point.
             Action::Pass
             | Action::Outline { .. }
             | Action::DenyRedirect { .. }

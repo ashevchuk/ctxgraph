@@ -158,10 +158,11 @@ is stored where, who can read it and how to remove it.
 Phases 1 to 6 of the [implementation plan](docs/plans/2026-12-12-ctxgraph-plan.md)
 are done: output trimming, the code graph, MCP, the daemon, WASM plugins,
 process plugins and graph enrichers. CI builds and tests on Linux, macOS
-and Windows. Phase 7 is in progress: the journal after a context
-compaction and the parts of a project are done. Next is the quality of what
-exists, measured on real projects and sessions. Codex and Gemini CLI as
-hosts, and Java, Perl and shell as languages, are postponed until then.
+and Windows. Of phase 7, the journal after a context compaction and the
+parts of a project are done, and the default trimming rules and the graph
+were corrected from recorded sessions and real projects. Codex and Gemini
+CLI as hosts, and Java, Perl and shell as languages, are postponed until
+the existing parts hold up in daily use.
 
 ## Development
 

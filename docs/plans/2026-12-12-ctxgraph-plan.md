@@ -8,10 +8,24 @@ change the design. A change of design goes into the design document first.
 Each step lists what it produces and the check that marks it done. A step is
 done only when its check has been run and passed.
 
-## Status (2026-12-13)
+## Status (2026-12-17)
 
-Phases 1 to 6 are done, each with its checks run and CI green on Linux,
-macOS and Windows. Phase 7 is open.
+Phases 1 to 6 are done: their checks were run, and CI builds and tests on
+Linux, macOS and Windows. One budget does not hold at present: a 1 MB trim
+in the hook's own process takes 51.2 ms at p95 against 50 ms (D11, see
+`docs/benchmarks.md`).
+
+Phase 7:
+
+| Item | Design | State |
+|---|---|---|
+| Compaction journal | 5.12 | done |
+| Communities | 5.13 | done |
+| The language of a `.h` file | 5.14 | done |
+| What is trimmed by default | 5.15 | done |
+| Definitions and calls the graph misses or invents | 5.4 | done |
+| C++ type references, macros and conversion operators in the graph | none yet | open |
+| Hosts Codex and Gemini CLI; languages Java, Perl, shell | none yet | postponed until the existing parts hold up on real projects and sessions |
 
 The `SessionStart` hook (phase 3, step 3) is installed by `ctxgraph
 setup` and the packaged plugin; tests check the installed settings and
@@ -171,10 +185,8 @@ INFERRED edges appear with provenance.
 
 ## Phase 7: later
 
-Compaction journal, community detection and overview, hosts Codex and Gemini
-CLI, languages Java, Perl, shell. Each gets its own design update before work
-starts. Hosts and languages are postponed until the existing parts hold up on
-real projects and sessions.
+The items and their state are in the status table above. Each gets its own
+design update before work starts.
 
 ### Compaction journal (design 5.12)
 
