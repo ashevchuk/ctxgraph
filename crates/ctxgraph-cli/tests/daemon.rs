@@ -164,6 +164,28 @@ impl Env {
     }
 }
 
+/// Copies an executable and waits until it can be started: a process that
+/// another test starts meanwhile inherits the copy's open file for a moment,
+/// and Linux refuses to run a file open for writing.
+fn copy_binary(from: &Path, to: &Path) {
+    std::fs::copy(from, to).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match Command::new(to).arg("--version").output() {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => {
+                result.unwrap();
+                return;
+            }
+        }
+    }
+}
+
 /// A daemon a test started; killed when the test ends, even by a failed
 /// assertion, so none outlives its temporary home.
 struct Daemon(std::process::Child);
@@ -328,7 +350,7 @@ fn a_daemon_of_another_build_is_not_used() {
         .dir
         .path()
         .join(if cfg!(windows) { "other.exe" } else { "other" });
-    std::fs::copy(&env.binary, &other).unwrap();
+    copy_binary(&env.binary, &other);
     let mut daemon = env.start_daemon_with(&other, &[]);
     wait_until("the other build's daemon answers", || {
         env.status_with(&other).0
@@ -345,7 +367,7 @@ fn a_daemon_of_another_build_is_not_used() {
     // foreign request ends it. A running executable can be renamed on
     // every platform, but not written to.
     std::fs::rename(&other, other.with_extension("old")).unwrap();
-    std::fs::copy(&env.binary, &other).unwrap();
+    copy_binary(&env.binary, &other);
     std::fs::File::options()
         .write(true)
         .open(&other)
