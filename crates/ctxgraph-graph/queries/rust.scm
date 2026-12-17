@@ -28,6 +28,13 @@
     name: (identifier) @name)
   (#not-match? @_path "^(std|core|alloc)(::|$)")) @reference.call
 
+; What a macro is given is not parsed; a name before parentheses is a call.
+(token_tree
+  (identifier) @name
+  .
+  (token_tree) @_arguments
+  (#match? @_arguments "^\\(")) @reference.call
+
 (use_declaration
   argument: (scoped_identifier
     name: (identifier) @name)) @reference.import

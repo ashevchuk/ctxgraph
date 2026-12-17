@@ -352,6 +352,10 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   were wrong and about 53 of 60 remaining links of such calls are right.
   The cost: a project's own `get` or `bind` called on a value is listed,
   not linked.
+- A Rust macro call names only a macro (`matches!` is not a method
+  `matches`). The grammar leaves a macro's arguments unparsed, so a name
+  before parentheses there counts as a call; tests make most of theirs
+  inside `assert!` and `assert_eq!`.
 - A file starting like a markup document is rejected by the built-in
   extractors (`Extractor::rejects`): Qt translations are XML named `.ts`.
 - Resolution happens in Rust over the candidates SQL

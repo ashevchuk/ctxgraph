@@ -263,7 +263,13 @@ pub enum Receiver {
     /// A value or a module, whose functions are called the same way
     /// (`os.getcwd()` in Python).
     ValueOrModule,
+    /// Nothing: a macro is expanded (`matches!(a, b)` in Rust), which can
+    /// only name a macro.
+    Macro,
 }
+
+/// Kind of the nodes that macro definitions become.
+const MACRO_KIND: &str = "macro";
 
 impl Receiver {
     pub fn name(self) -> &'static str {
@@ -271,6 +277,7 @@ impl Receiver {
             Self::None => "none",
             Self::Value => "value",
             Self::ValueOrModule => "value_or_module",
+            Self::Macro => "macro",
         }
     }
 
@@ -279,12 +286,17 @@ impl Receiver {
         match name {
             "value" => Self::Value,
             "value_or_module" => Self::ValueOrModule,
+            "macro" => Self::Macro,
             _ => Self::None,
         }
     }
 
     fn can_reach(self, target: &NodeKind) -> bool {
-        self != Self::Value || matches!(target, NodeKind::Method | NodeKind::Custom(_))
+        match self {
+            Self::None | Self::ValueOrModule => true,
+            Self::Value => matches!(target, NodeKind::Method | NodeKind::Custom(_)),
+            Self::Macro => matches!(target, NodeKind::Custom(kind) if kind == MACRO_KIND),
+        }
     }
 }
 
@@ -621,8 +633,8 @@ pub fn resolve_reference<'a>(
         if in_scope.is_empty() {
             continue;
         }
-        let library_method =
-            receiver != Receiver::None && rules.library_methods.contains(&in_scope[0].name);
+        let library_method = matches!(receiver, Receiver::Value | Receiver::ValueOrModule)
+            && rules.library_methods.contains(&in_scope[0].name);
         return if library_method {
             Resolution::Ambiguous {
                 candidates: in_scope.len(),
@@ -848,6 +860,12 @@ mod tests {
         assert_eq!(resolve(Receiver::Value, &decode), "1 linked");
         assert_eq!(resolve(Receiver::ValueOrModule, &decode), "2 linked");
         assert_eq!(resolve(Receiver::Value, &decode[1..]), "unresolved");
+        let expanded = Node {
+            kind: NodeKind::Custom("macro".to_owned()),
+            ..def("b/z.rs", "decode_row")
+        };
+        assert_eq!(resolve(Receiver::Macro, &decode), "unresolved");
+        assert_eq!(resolve(Receiver::Macro, &[expanded]), "1 linked");
         assert_eq!(resolve(Receiver::None, &[method("len")]), "1 linked");
         assert_eq!(
             resolve(Receiver::Value, &[method("len")]),

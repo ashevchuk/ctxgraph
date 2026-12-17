@@ -288,7 +288,7 @@ impl QueryExtractor {
                 } else {
                     raw
                 };
-                if !name.is_empty() {
+                if !name.is_empty() && !is_separate_token(found_name) {
                     let receiver = if kind == EdgeKind::Calls {
                         self.receiver(found_name, &text)
                     } else {
@@ -313,6 +313,11 @@ impl QueryExtractor {
         name: tree_sitter::Node<'tree>,
         text: &impl Fn(tree_sitter::Node<'tree>) -> String,
     ) -> Receiver {
+        match name.parent().map(|parent| parent.kind()) {
+            Some("macro_invocation") => return Receiver::Macro,
+            Some("token_tree") => return self.receiver_among_tokens(name, text),
+            _ => {}
+        }
         let mut member = name;
         // `value.cast<int>()` wraps the name in a template node.
         while let Some(parent) = member.parent()
@@ -334,6 +339,33 @@ impl QueryExtractor {
         }
     }
 
+    /// The same for a name in the unparsed arguments of a Rust macro.
+    fn receiver_among_tokens<'tree>(
+        &self,
+        name: tree_sitter::Node<'tree>,
+        text: &impl Fn(tree_sitter::Node<'tree>) -> String,
+    ) -> Receiver {
+        let is = |node: Option<tree_sitter::Node<'tree>>, token: &str| {
+            node.is_some_and(|node| text(node) == token)
+        };
+        if is(name.next_sibling(), "!") {
+            return Receiver::Macro;
+        }
+        let before = name.prev_sibling();
+        if !is(before, ".") {
+            return Receiver::None;
+        }
+        let object = before.and_then(|dot| dot.prev_sibling());
+        let on_enclosing = object.is_some_and(|object| {
+            ENCLOSING_OBJECTS.contains(&text(object).as_str()) && !is(object.prev_sibling(), ".")
+        });
+        if on_enclosing {
+            Receiver::None
+        } else {
+            self.spec.member_receiver
+        }
+    }
+
     fn expand<'tree>(&self, node: tree_sitter::Node<'tree>) -> tree_sitter::Node<'tree> {
         if self.spec.expand_to.is_empty() || self.spec.expand_to.contains(&node.kind()) {
             return node;
@@ -347,6 +379,17 @@ impl QueryExtractor {
         }
         node
     }
+}
+
+/// Whether `name` among the unparsed arguments of a macro is followed by
+/// something other than its own arguments: query anchors skip punctuation,
+/// so `a, (b)` matches like `a(b)`.
+fn is_separate_token(name: tree_sitter::Node<'_>) -> bool {
+    name.parent()
+        .is_some_and(|parent| parent.kind() == "token_tree")
+        && name
+            .next_sibling()
+            .is_none_or(|next| !matches!(next.kind(), "token_tree" | "!"))
 }
 
 /// An item that can enclose others while names are worked out.

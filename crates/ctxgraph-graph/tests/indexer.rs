@@ -827,3 +827,40 @@ impl Show for &mut Wrapper<T> { fn f() {} }
         ]
     );
 }
+
+#[test]
+fn rust_macros_are_not_functions_and_calls_in_their_arguments_are_seen() {
+    let source = "\
+fn f() {
+    matches!(a, B);
+    assert_eq!(bare(1), self.own(), \"{}\", self.x.field());
+    assert!(deep(v.value(Some(2))), format!(\"{}\", Type::named()));
+    vec![list, (tuple, 1)];
+}
+";
+    let extractor = builtin("rust").unwrap().unwrap();
+    let calls: Vec<String> = extractor
+        .extract(Path::new("a.rs"), source.as_bytes())
+        .unwrap()
+        .references
+        .into_iter()
+        .map(|r| format!("{} {}", r.name, r.receiver.name()))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "matches macro",
+            "assert_eq macro",
+            "bare none",
+            "own none",
+            "field value",
+            "assert macro",
+            "deep none",
+            "value value",
+            "Some none",
+            "format macro",
+            "named none",
+            "vec macro",
+        ]
+    );
+}
