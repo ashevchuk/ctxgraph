@@ -1,0 +1,17 @@
+{"type":"mode","mode":"default","sessionId":"00000000-0000-4000-8000-000000000001"}
+{"type":"user","uuid":"u-1","sessionId":"00000000-0000-4000-8000-000000000001","cwd":"/home/user/project","message":{"role":"user","content":"Fix the parser"}}
+{"type":"assistant","uuid":"a-1","message":{"role":"assistant","content":[{"type":"text","text":"Reading."},{"type":"tool_use","id":"toolu_01","name":"Read","input":{"file_path":"/home/user/project/src/parser.rs"}}]}}
+{"type":"user","uuid":"u-2","message":{"role":"user","content":[{"tool_use_id":"toolu_01","type":"tool_result","content":"fn parse() {}","is_error":false}]},"toolUseResult":{"type":"text"}}
+{"type":"assistant","uuid":"a-2","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_02","name":"Bash","input":{"command":"cargo test","description":"Run tests"}}]}}
+{"type":"user","uuid":"u-3","message":{"role":"user","content":[{"type":"tool_result","content":"Exit code 101\nerror: test failed","is_error":true,"tool_use_id":"toolu_02"}]},"toolUseResult":"Error: Exit code 101"}
+{"type":"some-future-entry","payload":{"type":"tool_use","id":"toolu_99"}}
+{"type":"assistant","uuid":"a-3","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_03","name":"Edit","input":{"file_path":"/home/user/project/src/parser.rs","old_string":"{}","new_string":"{ 1 }"}},{"type":"tool_use","id":"toolu_04","name":"Edit","input":{"file_path":"/home/user/project/src/lexer.rs","old_string":"a","new_string":"b"}}]}}
+{"type":"user","uuid":"u-4","message":{"role":"user","content":[{"tool_use_id":"toolu_03","type":"tool_result","content":"The file has been updated."}]}}
+{"type":"user","uuid":"u-5","message":{"role":"user","content":[{"tool_use_id":"toolu_04","type":"tool_result","content":"String to replace not found in file.","is_error":true}]}}
+{"type":"system","subtype":"compact_boundary","compactMetadata":{"trigger":"auto","preTokens":180000}}
+{"type":"assistant","uuid":"a-4","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_05","name":"Bash","input":{"command":"cargo test"}}]}}
+{"type":"user","uuid":"u-6","message":{"role":"user","content":[{"tool_use_id":"toolu_05","type":"tool_result","content":"ok","is_error":false}]}}
+{"type":"assistant","uuid":"a-5","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_06","name":"Bash","input":{"command":"cargo run","run_in_background":true}}]}}
+{"type":"user","uuid":"u-7","message":{"role":"user","content":[{"tool_use_id":"toolu_06","type":"tool_result","content":"Command running in background","is_error":false}]}}
+{"type":"assistant","uuid":"a-6","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_07","name":"mcp__docs__search","input":{"query":"parser"}}]}}
+{"type":"assistant","uuid":"a-7","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_08","name":"Ba

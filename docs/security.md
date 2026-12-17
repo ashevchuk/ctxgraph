@@ -13,6 +13,10 @@ private key or a token in a log line, that text is in the database.
 Each stored output also records the session id, the project root, the tool
 name, the tool input (for Bash, the command line) and the time.
 
+The journal added after a compaction (`[journal]` in the configuration) is
+not stored. It quotes command lines from Claude Code's own transcript, so a
+secret typed into a command can come back into the agent's context.
+
 ## Where it is and who can read it
 
 The database is one SQLite file per project root, by default under

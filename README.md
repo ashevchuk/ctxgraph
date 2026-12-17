@@ -115,6 +115,15 @@ definitions; a name with too many candidates is reported as ambiguous
 rather than guessed. Each edge says how it was established, for example
 `calls (inferred 0.80 by graphify)`.
 
+## After a compaction
+
+When Claude Code compacts a long conversation, ctxgraph reminds the agent
+what it did: files edited, commands that still fail, other commands with
+their outcome, stored outputs and files read, within 6,000 bytes. The
+whole list is `ctxgraph journal <session>` or the MCP tool
+`session_journal`. It is read from Claude Code's own transcript, and
+`journal.enabled = false` turns it off.
+
 ## Plugins
 
 ```sh
@@ -141,10 +150,10 @@ is stored where, who can read it and how to remove it.
 Phases 1 to 6 of the [implementation plan](docs/plans/2026-12-12-ctxgraph-plan.md)
 are done: output trimming, the code graph, MCP, the daemon, WASM plugins,
 process plugins and graph enrichers. CI builds and tests on Linux, macOS
-and Windows. Planned next (phase 7, each to be designed first): community
-detection and a graph overview by community, a journal for resuming after
-context compaction, Codex and Gemini CLI as hosts, and Java, Perl and
-shell as languages.
+and Windows. Phase 7 is in progress: the journal after a context
+compaction is done. Planned next, each to be designed first: community
+detection and a graph overview by community, Codex and Gemini CLI as
+hosts, and Java, Perl and shell as languages.
 
 ## Development
 

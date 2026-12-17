@@ -20,6 +20,7 @@ use ctxgraph_engine::ops;
 use ctxgraph_engine::setup::{HOME_ENV, env_vars, project_root};
 use ctxgraph_engine::{ErrorSink, FileErrorLog, IndexRun, Paths, Setup};
 use ctxgraph_graph::query::PathOptions;
+use ctxgraph_host_claude::CLAUDE_CONFIG_DIR;
 
 /// Claude Code tells hooks the project root through this variable.
 
@@ -78,6 +79,15 @@ enum Command {
     },
     /// Show what the project's database holds.
     Stats,
+    /// Print what an agent session edited, ran and read, from the host's
+    /// transcript of it.
+    Journal {
+        /// Session id, as named in the journal added after a compaction.
+        session: String,
+        /// Host that ran the session.
+        #[arg(long, default_value = CLAUDE_CODE_HOST)]
+        host: String,
+    },
     /// Query the code graph.
     #[command(subcommand)]
     Graph(GraphCommand),
@@ -428,6 +438,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             print!("{}", ops::show(&setup, &source, range, !raw)?);
         }
         Command::Stats => print!("{}", ops::stats(&setup)?),
+        Command::Journal { session, host } => {
+            print!("{}", ops::session_journal(&setup, &host, &session)?);
+        }
         Command::Graph(command) => print!("{}", graph(&setup, command)?),
         Command::Daemon(command) => return daemon(&setup, &command),
         Command::Plugin(PluginCommand::List) => print!("{}", plugin::list(&setup)),
@@ -468,9 +481,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
     Ok(ExitCode::SUCCESS)
 }
-
-/// Claude Code keeps user settings here unless `CLAUDE_CONFIG_DIR` moves them.
-const CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 
 fn settings_path(scope: Scope, project: Option<PathBuf>) -> Result<PathBuf> {
     if let Scope::User = scope {

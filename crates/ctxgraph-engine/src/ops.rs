@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use ctxgraph_core::graph::{Direction, EdgeKind, Node, NodeId};
+use ctxgraph_core::journal::JournalInput;
 use ctxgraph_core::output::{LineRange, SearchMode, SearchQuery, SourceId};
 use ctxgraph_core::traits::{GraphStore, OutputStore};
 use ctxgraph_core::{Error, Result};
@@ -109,6 +110,34 @@ pub fn show(
         }
     }
     Ok(out)
+}
+
+/// The whole journal of a session.
+pub fn session_journal(setup: &Setup, host: &str, session: &str) -> Result<String> {
+    let config = &setup.resolved.config;
+    let registries = setup.registries()?;
+    let log = registries
+        .hosts
+        .build(host, config)?
+        .find_session_log(session)?
+        .ok_or_else(|| not_found(format!("{host} has no transcript of session {session}")))?;
+    let text = registries
+        .journals
+        .build(&config.journal.implementation, config)?
+        .write(
+            &JournalInput {
+                log: &log,
+                outputs: &setup.open_store()?.session_outputs(session)?,
+                project_root: &setup.project_root,
+                retrieval: &[],
+            },
+            usize::MAX,
+        );
+    Ok(if text.is_empty() {
+        "Nothing to report: no edits, commands or reads in this project.\n".to_owned()
+    } else {
+        text
+    })
 }
 
 pub fn stats(setup: &Setup) -> Result<String> {

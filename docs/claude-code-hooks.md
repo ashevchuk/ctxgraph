@@ -119,3 +119,33 @@ sets its own deadline (anti-goal A2).
   `filenames` / counts, not `content`; ctxgraph leaves those outputs alone.
 - Behaviour in interactive sessions and with the `--output-format
   stream-json` transcript: only `claude -p` was tested.
+
+## SessionStart and the transcript
+
+Measured on Claude Code 2.1.351 (Linux, 2026-12-17).
+
+After a compaction `SessionStart` runs with `source: "compact"` and the
+same `session_id`, between `PreCompact` and `PostCompact`; only the latter
+carries the summary. This answer adds text to the model's context:
+
+```json
+{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "<text>"}}
+```
+
+According to the reference, text over 10,000 characters is saved to a file
+and replaced by its path and a preview.
+
+`transcript_path` names the session's transcript,
+`<configuration directory>/projects/<project>/<session id>.jsonl`, one JSON
+entry per line. It keeps growing across compactions. The format is not a
+documented interface; ctxgraph relies on these parts only
+(`fixtures/claude-code/transcript.jsonl`):
+
+- `type` is `assistant` or `user`; entries of other types are skipped.
+- `message.content` is an array of blocks, or a string without tool calls.
+- A `tool_use` block has `id`, `name` and `input`.
+- A `tool_result` block has `tool_use_id` and, for a failed or refused
+  call, `is_error: true`.
+
+A transcript without any assistant message, or whose tool calls are all
+unreadable, is reported in the error log as a changed format.

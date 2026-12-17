@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use ctxgraph_core::output::{
     LineRange, NewSource, PurgeScope, SearchHit, SearchMode, SearchQuery, SourceId, SourceMeta,
-    StoreStats,
+    StoreStats, StoredOutput,
 };
 use ctxgraph_core::signal::Severity;
 use ctxgraph_core::traits::OutputStore;
@@ -135,6 +135,18 @@ impl SqliteOutputStore {
     }
 }
 
+/// Reads the first six columns of a query in the order of [`SourceMeta`].
+fn source_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<SourceMeta> {
+    Ok(SourceMeta {
+        host: row.get(0)?,
+        session_id: row.get(1)?,
+        project_root: row.get::<_, Option<String>>(2)?.map(PathBuf::from),
+        tool_name: row.get(3)?,
+        tool_input: row.get(4)?,
+        created_unix_ms: row.get(5)?,
+    })
+}
+
 impl OutputStore for SqliteOutputStore {
     fn put(&self, source: &NewSource<'_>) -> ctxgraph_core::Result<SourceId> {
         let tx = self.conn.unchecked_transaction().map_err(storage_error)?;
@@ -225,19 +237,32 @@ impl OutputStore for SqliteOutputStore {
                 "SELECT host, session_id, project_root, tool_name, tool_input, created_unix_ms
                  FROM sources WHERE id = ?1",
                 [id],
-                |row| {
-                    Ok(SourceMeta {
-                        host: row.get(0)?,
-                        session_id: row.get(1)?,
-                        project_root: row.get::<_, Option<String>>(2)?.map(PathBuf::from),
-                        tool_name: row.get(3)?,
-                        tool_input: row.get(4)?,
-                        created_unix_ms: row.get(5)?,
-                    })
-                },
+                source_meta,
             )
             .optional()
             .map_err(storage_error)
+    }
+
+    fn session_outputs(&self, session_id: &str) -> ctxgraph_core::Result<Vec<StoredOutput>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT host, session_id, project_root, tool_name, tool_input, created_unix_ms,
+                        id, total_lines, total_bytes
+                 FROM sources WHERE session_id = ?1 ORDER BY id DESC",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map([session_id], |row| {
+                Ok(StoredOutput {
+                    id: SourceId(row.get::<_, i64>(6)?.to_string()),
+                    meta: source_meta(row)?,
+                    total_lines: row.get(7)?,
+                    total_bytes: row.get(8)?,
+                })
+            })
+            .map_err(storage_error)?;
+        rows.collect::<Result<_, _>>().map_err(storage_error)
     }
 
     fn search(&self, query: &SearchQuery) -> ctxgraph_core::Result<Vec<SearchHit>> {

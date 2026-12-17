@@ -171,6 +171,20 @@ INFERRED edges appear with provenance.
 
 ## Phase 7: later
 
-Community detection and overview, compaction/resume journal, hosts Codex and
-Gemini CLI, languages Java, Perl, shell. Each gets its own design update
-before work starts.
+Compaction journal, community detection and overview, hosts Codex and Gemini
+CLI, languages Java, Perl, shell. Each gets its own design update before work
+starts.
+
+### Compaction journal (design 5.12)
+
+1. Core types and traits; the Claude Code host reads a session's transcript
+   and encodes added context. Check: tests on a fixture transcript with
+   failures, unfinished calls, unknown entries and a changed format.
+2. The default journal, `[journal]` configuration, the engine's answer to
+   `SessionStart`. Check: a property test that the text fits the budget and
+   shown plus omitted equals the total; hook tests for `sources` and
+   `enabled`.
+3. `ctxgraph journal`, MCP `session_journal`, documentation. Check: CLI and
+   MCP tests; every configuration key and command documented.
+4. Check: a 20 MB transcript within 300 ms in a release build; a live
+   compaction in Claude Code delivers the journal.

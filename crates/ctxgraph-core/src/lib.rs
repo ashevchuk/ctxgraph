@@ -7,6 +7,7 @@ pub mod config;
 pub mod error;
 pub mod event;
 pub mod graph;
+pub mod journal;
 pub mod output;
 pub mod plugin;
 pub mod signal;

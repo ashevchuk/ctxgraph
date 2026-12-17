@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use ctxgraph_core::event::{Decision, HookKind};
+use ctxgraph_core::journal::{CallOutcome, CallWork};
 use ctxgraph_core::traits::Host;
 use ctxgraph_host_claude::{ClaudeCodeHost, ClaudeCodeOptions};
 use serde_json::{Value, json};
@@ -326,4 +327,109 @@ fn symlink_out_of_tool_results_is_refused() {
     let link = s.results.join("link.txt");
     std::os::unix::fs::symlink(&secret, &link).unwrap();
     assert!(read_full(&persisted_payload(&s, SESSION, &link)).is_err());
+}
+
+fn session_start(transcript: &Path) -> Vec<u8> {
+    json!({
+        "session_id": "s-1",
+        "cwd": "/home/user/project",
+        "hook_event_name": "SessionStart",
+        "source": "compact",
+        "transcript_path": transcript,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[test]
+fn a_transcript_gives_every_call_with_its_outcome() {
+    let transcript = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/claude-code/transcript.jsonl");
+    let event = host()
+        .decode(HookKind::SessionStart, &session_start(&transcript))
+        .unwrap();
+    assert_eq!(event.session_source.as_deref(), Some("compact"));
+    let log = host().session_log(&event).unwrap().unwrap();
+    let file = |name: &str| PathBuf::from(format!("/home/user/project/src/{name}"));
+    let ran = |command: &str, description: Option<&str>| CallWork::Ran {
+        command: command.to_owned(),
+        description: description.map(str::to_owned),
+    };
+    let calls: Vec<_> = log
+        .calls
+        .iter()
+        .map(|call| (call.tool.as_str(), call.work.clone(), call.outcome))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (
+                "Read",
+                CallWork::Read(file("parser.rs")),
+                CallOutcome::Succeeded
+            ),
+            (
+                "Bash",
+                ran("cargo test", Some("Run tests")),
+                CallOutcome::Failed
+            ),
+            (
+                "Edit",
+                CallWork::Edited(file("parser.rs")),
+                CallOutcome::Succeeded
+            ),
+            (
+                "Edit",
+                CallWork::Edited(file("lexer.rs")),
+                CallOutcome::Failed
+            ),
+            ("Bash", ran("cargo test", None), CallOutcome::Succeeded),
+            ("Bash", ran("cargo run", None), CallOutcome::Background),
+            (
+                "mcp__docs__search",
+                CallWork::Other,
+                CallOutcome::Unfinished
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_session_is_found_by_id_in_any_project_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("-home-user-project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("s-1.jsonl"), fixture("transcript.jsonl")).unwrap();
+    let host = ClaudeCodeHost::new(ClaudeCodeOptions {
+        projects_dir: Some(dir.path().to_path_buf()),
+        ..ClaudeCodeOptions::default()
+    });
+    assert_eq!(
+        host.find_session_log("s-1").unwrap().unwrap().calls.len(),
+        7
+    );
+    assert_eq!(host.find_session_log("s-2").unwrap(), None);
+    assert!(host.find_session_log("../s-1").is_err());
+}
+
+#[test]
+fn added_context_answers_session_start_within_the_hosts_limit() {
+    let event = host()
+        .decode(
+            HookKind::SessionStart,
+            &session_start(Path::new("/t.jsonl")),
+        )
+        .unwrap();
+    let add = |text: String| host().encode(&event, &Decision::AddContext { text });
+    let answer: Value = serde_json::from_str(&add("done".into()).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        answer,
+        json!({"hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": "done"
+        }})
+    );
+    assert!(add("é".repeat(10_000)).is_ok());
+    let error = add("x".repeat(10_001)).unwrap_err().to_string();
+    assert!(error.contains("journal.budget_bytes"), "{error}");
 }

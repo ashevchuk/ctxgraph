@@ -286,6 +286,7 @@ fn time_call(loaded: &LoadedPlugin, project_root: &Path) -> (&'static str, Durat
             }),
             cwd: PathBuf::from("/work"),
             project_root: Some(PathBuf::from("/work")),
+            session_source: None,
             raw: serde_json::Value::Null,
         };
         timed(&mut || {

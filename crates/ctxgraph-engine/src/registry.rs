@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use ctxgraph_core::config::Config;
 use ctxgraph_core::traits::{
-    Chunker, Enricher, Extractor, Host, ManifestRenderer, MentionResolver, Policy, Selector,
-    SignalClassifier,
+    Chunker, Enricher, Extractor, Host, Journal, ManifestRenderer, MentionResolver, Policy,
+    Selector, SignalClassifier,
 };
 use ctxgraph_core::{Error, Result};
 use ctxgraph_graph::mention::DefaultMentionResolver;
@@ -21,6 +21,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use toml::Table;
 
+use crate::journal::DefaultJournal;
 use crate::rules::RulePolicy;
 
 /// Builds an implementation from the full configuration and its own options
@@ -107,6 +108,7 @@ pub struct Registries {
     pub extractors: Registry<dyn Extractor>,
     pub resolvers: Registry<dyn MentionResolver>,
     pub enrichers: Registry<dyn Enricher>,
+    pub journals: Registry<dyn Journal>,
 }
 
 /// Settings for a built-in extractor, read from `[components.extractor.<language>]`.
@@ -188,6 +190,7 @@ impl Registries {
             extractors: Registry::new("extractor"),
             resolvers: Registry::new("resolver"),
             enrichers: Registry::new("enricher"),
+            journals: Registry::new("journal"),
         }
     }
 
@@ -254,6 +257,16 @@ impl Registries {
             );
         }
         r.register_default_resolver(Vec::new());
+        r.journals.register(
+            DefaultJournal::NAME,
+            Box::new(|_, table| {
+                Ok(Box::new(DefaultJournal::new(options(
+                    "journal",
+                    DefaultJournal::NAME,
+                    table,
+                )?)))
+            }),
+        );
         r.policies.register(
             RulePolicy::NAME,
             Box::new(|config, _| Ok(Box::new(RulePolicy::from_config(config)?))),

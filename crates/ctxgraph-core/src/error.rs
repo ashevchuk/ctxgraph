@@ -14,6 +14,8 @@ pub enum Error {
 
     #[error("cannot decode {host} hook payload: {message}")]
     Decode { host: String, message: String },
+    #[error("cannot read {host} transcript: {message}")]
+    Transcript { host: String, message: String },
 
     #[error("cannot encode {host} hook response: {message}")]
     Encode { host: String, message: String },

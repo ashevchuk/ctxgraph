@@ -7,6 +7,7 @@ use ctxgraph_core::config::{ActionSpec, ClassifierRule, Config, PolicyRule};
 use ctxgraph_core::event::{Action, HookEvent, HookKind};
 use ctxgraph_core::output::{
     LineRange, NewSource, PurgeScope, SearchHit, SearchQuery, SourceId, SourceMeta, StoreStats,
+    StoredOutput,
 };
 use ctxgraph_core::signal::Severity;
 use ctxgraph_core::traits::{OutputStore, Policy};
@@ -397,6 +398,9 @@ impl OutputStore for FaultyStore {
         }
     }
     fn meta(&self, _: &SourceId) -> Result<Option<SourceMeta>> {
+        unreachable!()
+    }
+    fn session_outputs(&self, _: &str) -> Result<Vec<StoredOutput>> {
         unreachable!()
     }
     fn search(&self, _: &SearchQuery) -> Result<Vec<SearchHit>> {

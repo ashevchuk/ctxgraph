@@ -2,15 +2,23 @@
 //! `docs/claude-code-hooks.md`.
 
 pub mod settings;
+mod transcript;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ctxgraph_core::event::{Decision, HookEvent, HookKind, PersistedOutput, ToolOutput};
+use ctxgraph_core::journal::SessionLog;
 use ctxgraph_core::traits::Host;
 use ctxgraph_core::{Error, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+/// Claude Code keeps its files here unless the variable moves them.
+pub const CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
+/// Claude Code replaces a longer added context by a reference to a file
+/// the model is not asked to read.
+const MAX_ADDED_CONTEXT_CHARS: usize = 10_000;
 
 /// Settings read from `[components.host.claude-code]`. The defaults match
 /// Claude Code 2.1.332; overriding them adapts to format changes without a
@@ -30,6 +38,13 @@ pub struct ClaudeCodeOptions {
     /// Tools whose name starts with this are MCP tools, whose output is a
     /// string or an array of content blocks.
     pub mcp_prefix: String,
+    /// Tools the journal reports as editing, reading and running commands.
+    pub edit_tools: Vec<String>,
+    pub read_tools: Vec<String>,
+    pub shell_tools: Vec<String>,
+    /// Directory of session transcripts by project; by default `projects`
+    /// under `CLAUDE_CONFIG_DIR` or `~/.claude`.
+    pub projects_dir: Option<PathBuf>,
 }
 
 impl Default for ClaudeCodeOptions {
@@ -45,6 +60,10 @@ impl Default for ClaudeCodeOptions {
             persisted_path_field: "/persistedOutputPath".to_owned(),
             persisted_size_field: "/persistedOutputSize".to_owned(),
             mcp_prefix: "mcp__".to_owned(),
+            edit_tools: fields(&["Edit", "Write", "MultiEdit", "NotebookEdit"]),
+            read_tools: fields(&["Read"]),
+            shell_tools: fields(&["Bash"]),
+            projects_dir: None,
         }
     }
 }
@@ -135,26 +154,22 @@ impl ClaudeCodeHost {
     /// `<transcript dir>/<session id>/tool-results`, where Claude Code saves
     /// large outputs of this session.
     fn tool_results_dir(event: &HookEvent) -> Result<PathBuf> {
-        let valid_session = !event.session_id.is_empty()
-            && event
-                .session_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-        if !valid_session {
-            return Err(decode_error(format!(
-                "session id {:?} is not a plain identifier",
-                event.session_id
-            )));
-        }
-        let transcript = event
-            .raw
-            .get("transcript_path")
-            .and_then(Value::as_str)
-            .ok_or_else(|| decode_error("payload has no transcript_path".to_owned()))?;
-        let parent = Path::new(transcript)
+        check_session_id(&event.session_id).map_err(decode_error)?;
+        let parent = transcript_path(event)?
             .parent()
             .ok_or_else(|| decode_error("transcript_path has no parent".to_owned()))?;
         Ok(parent.join(&event.session_id).join("tool-results"))
+    }
+
+    fn projects_dir(&self) -> Result<PathBuf> {
+        if let Some(dir) = &self.options.projects_dir {
+            return Ok(dir.clone());
+        }
+        let config = std::env::var_os(CLAUDE_CONFIG_DIR)
+            .map(PathBuf::from)
+            .or_else(|| std::env::home_dir().map(|home| home.join(".claude")))
+            .ok_or_else(|| transcript_error("cannot determine the home directory".to_owned()))?;
+        Ok(config.join("projects"))
     }
 }
 
@@ -186,6 +201,9 @@ impl Host for ClaudeCodeHost {
             output,
             cwd: PathBuf::from(cwd),
             project_root: None,
+            session_source: (kind == HookKind::SessionStart)
+                .then(|| text("source"))
+                .flatten(),
             raw,
         })
     }
@@ -206,6 +224,21 @@ impl Host for ClaudeCodeHost {
                     "permissionDecisionReason": reason,
                 }
             }),
+            (Decision::AddContext { text }, HookKind::SessionStart) => {
+                let chars = text.chars().count();
+                if chars > MAX_ADDED_CONTEXT_CHARS {
+                    return Err(encode_error(format!(
+                        "{chars} characters of added context exceed the limit of \
+                         {MAX_ADDED_CONTEXT_CHARS}; lower journal.budget_bytes"
+                    )));
+                }
+                json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "SessionStart",
+                        "additionalContext": text,
+                    }
+                })
+            }
             (decision, kind) => {
                 return Err(encode_error(format!(
                     "{decision:?} is not possible for {kind:?}"
@@ -246,6 +279,41 @@ impl Host for ClaudeCodeHost {
         let bytes = std::fs::read(&file).map_err(|err| decode_error(err.to_string()))?;
         Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
     }
+
+    fn session_log(&self, event: &HookEvent) -> Result<Option<SessionLog>> {
+        transcript::read(transcript_path(event)?, &self.options).map(Some)
+    }
+
+    fn find_session_log(&self, session_id: &str) -> Result<Option<SessionLog>> {
+        check_session_id(session_id).map_err(transcript_error)?;
+        let projects = self.projects_dir()?;
+        transcript::find(&projects, session_id)?
+            .map(|path| transcript::read(&path, &self.options))
+            .transpose()
+    }
+}
+
+/// Session ids become part of file paths.
+fn check_session_id(session_id: &str) -> std::result::Result<(), String> {
+    let valid = !session_id.is_empty()
+        && session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if valid {
+        return Ok(());
+    }
+    Err(format!(
+        "session id {session_id:?} is not a plain identifier"
+    ))
+}
+
+fn transcript_path(event: &HookEvent) -> Result<&Path> {
+    event
+        .raw
+        .get("transcript_path")
+        .and_then(Value::as_str)
+        .map(Path::new)
+        .ok_or_else(|| decode_error("payload has no transcript_path".to_owned()))
 }
 
 /// Text of an MCP result. Results with non-text blocks (images, resources)
@@ -278,6 +346,13 @@ fn remove_pointer(value: &mut Value, pointer: &str) {
 
 fn decode_error(message: String) -> Error {
     Error::Decode {
+        host: ClaudeCodeHost::NAME.to_owned(),
+        message,
+    }
+}
+
+fn transcript_error(message: String) -> Error {
+    Error::Transcript {
         host: ClaudeCodeHost::NAME.to_owned(),
         message,
     }

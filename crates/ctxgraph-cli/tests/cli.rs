@@ -571,6 +571,142 @@ fn session_start_does_not_index_when_disabled() {
     );
 }
 
+/// A Claude Code configuration directory holding the recorded transcript as
+/// session `s-1` of the environment's project, with the files it names.
+fn claude_config_with_transcript(env: &Env) -> PathBuf {
+    std::fs::create_dir_all(env.project.join("src")).unwrap();
+    for file in ["src/parser.rs", "src/lexer.rs"] {
+        std::fs::write(env.project.join(file), "").unwrap();
+    }
+    let config = env.home.with_file_name("claude-config");
+    let sessions = config.join("projects/any-name");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let project = serde_json::to_string(&env.project).unwrap();
+    let transcript = std::fs::read_to_string(repo_file("fixtures/claude-code/transcript.jsonl"))
+        .unwrap()
+        .replace("/home/user/project", project.trim_matches('"'));
+    std::fs::write(sessions.join("s-1.jsonl"), transcript).unwrap();
+    config
+}
+
+/// Starts session `s-1` the way Claude Code does after `source` and returns
+/// the context the hook adds.
+fn context_added_at_session_start(
+    env: &Env,
+    source: &str,
+    extra_env: &[(&str, &str)],
+) -> Option<String> {
+    let transcript = claude_config_with_transcript(env).join("projects/any-name/s-1.jsonl");
+    let payload = serde_json::json!({
+        "session_id": "s-1",
+        "cwd": env.project,
+        "hook_event_name": "SessionStart",
+        "source": source,
+        "transcript_path": transcript,
+    });
+    let mut cmd = env.cmd();
+    cmd.env("CTXGRAPH_GRAPH__INDEX_ON_SESSION_START", "false");
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    let out = cmd
+        .args(["hook", "claude-code", "session-start"])
+        .write_stdin(payload.to_string())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    if out.is_empty() {
+        return None;
+    }
+    let answer: Value = serde_json::from_slice(&out).unwrap();
+    let output = &answer["hookSpecificOutput"];
+    assert_eq!(output["hookEventName"], "SessionStart");
+    Some(output["additionalContext"].as_str().unwrap().to_owned())
+}
+
+#[test]
+fn after_a_compaction_the_agent_gets_the_sessions_journal() {
+    let env = Env::new();
+    let mut large: Value = serde_json::from_slice(&large_bash("cargo test")).unwrap();
+    large["session_id"] = "s-1".into();
+    assert_ne!(env.hook(large.to_string().into_bytes()), "");
+
+    let text = context_added_at_session_start(&env, "compact", &[]).unwrap();
+    for wanted in [
+        "Files edited (1):\n- src/parser.rs (1x)\n",
+        "Other commands (2):\n- in background: cargo run\n- ok: cargo test\n",
+        "(id, tool, size, call) (1):\n- 1: Bash, ",
+        "Whole journal: ctxgraph journal s-1\n",
+    ] {
+        assert!(text.contains(wanted), "{wanted:?} not in {text}");
+    }
+    assert_eq!(env.error_log(), Vec::<String>::new());
+
+    let config = claude_config_with_transcript(&env);
+    let out = env
+        .cmd()
+        .env("CLAUDE_CONFIG_DIR", &config)
+        .args(["journal", "s-1"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let whole = String::from_utf8(out).unwrap();
+    assert!(whole.contains("Files edited (1):"), "{whole}");
+    let out = env
+        .cmd()
+        .env("CLAUDE_CONFIG_DIR", &config)
+        .args(["journal", "s-2"])
+        .assert()
+        .failure()
+        .get_output()
+        .stderr
+        .clone();
+    let error = String::from_utf8(out).unwrap();
+    assert!(error.contains("no transcript of session s-2"), "{error}");
+}
+
+#[test]
+fn the_journal_is_added_only_where_configured() {
+    let env = Env::new();
+    let added = |source: &str, extra: &[(&str, &str)]| {
+        context_added_at_session_start(&env, source, extra).is_some()
+    };
+    assert!(!added("startup", &[]));
+    assert!(!added("resume", &[]));
+    assert!(added(
+        "resume",
+        &[("CTXGRAPH_JOURNAL__SOURCES", "[\"resume\"]")]
+    ));
+    assert!(!added("compact", &[("CTXGRAPH_JOURNAL__ENABLED", "false")]));
+    assert_eq!(env.error_log(), Vec::<String>::new());
+}
+
+#[test]
+fn an_unreadable_transcript_adds_nothing_and_logs_one_line() {
+    let env = Env::new();
+    let payload = serde_json::json!({
+        "session_id": "s-1",
+        "cwd": env.project,
+        "hook_event_name": "SessionStart",
+        "source": "compact",
+        "transcript_path": env.project.join("missing.jsonl"),
+    });
+    env.cmd()
+        .env("CTXGRAPH_GRAPH__INDEX_ON_SESSION_START", "false")
+        .args(["hook", "claude-code", "session-start"])
+        .write_stdin(payload.to_string())
+        .assert()
+        .success()
+        .stdout("");
+    let log = env.error_log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("missing.jsonl"), "{log:?}");
+}
+
 fn graph_nodes(env: &Env) -> u64 {
     let line = graph_line(env);
     line.split(", ")
@@ -885,6 +1021,7 @@ fn mcp_server_answers_every_tool() {
             "output_show",
             serde_json::json!({"source": "1", "lines": "1-3"}),
         ),
+        ("session_journal", serde_json::json!({"session": "s-1"})),
         ("graph_node", serde_json::json!({"name": "scale"})),
         (
             "graph_neighbors",
@@ -901,7 +1038,8 @@ fn mcp_server_answers_every_tool() {
     // Started outside the project, as Claude Code may; the project comes
     // from CLAUDE_PROJECT_DIR.
     let mut cmd = env.cmd();
-    cmd.current_dir(env.home.parent().unwrap());
+    cmd.current_dir(env.home.parent().unwrap())
+        .env("CLAUDE_CONFIG_DIR", claude_config_with_transcript(&env));
     let (list, results) = mcp_session(cmd, &calls);
 
     let mut names: Vec<&str> = list["tools"]
@@ -918,6 +1056,7 @@ fn mcp_server_answers_every_tool() {
     let expect = [
         "1:",
         "     1  ",
+        "Files edited (1):",
         "function scale  util.c:2-2  id: util.c#scale",
         "<- calls (inferred) function main  src/main.rs:3-7",
         "--calls (inferred)-->\nfunction parse",

@@ -45,6 +45,15 @@ pub struct SourceMeta {
     pub created_unix_ms: i64,
 }
 
+/// What the store knows about an output besides its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredOutput {
+    pub id: SourceId,
+    pub meta: SourceMeta,
+    pub total_lines: u64,
+    pub total_bytes: u64,
+}
+
 /// An output to store.
 #[derive(Debug, Clone)]
 pub struct NewSource<'a> {

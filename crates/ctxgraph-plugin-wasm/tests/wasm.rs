@@ -89,6 +89,7 @@ fn event(tool: &str, output: Option<&str>) -> HookEvent {
         }),
         cwd: PathBuf::from("/work"),
         project_root: Some(PathBuf::from("/work")),
+        session_source: None,
         raw: json!({}),
     }
 }

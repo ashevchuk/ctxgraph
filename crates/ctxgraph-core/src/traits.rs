@@ -10,9 +10,10 @@ use crate::graph::{
     AmbiguousReference, Direction, Edge, EdgeKind, Enrichment, FileGraph, FileRecord,
     GraphOverview, GraphStats, Mention, Node, NodeId,
 };
+use crate::journal::{JournalInput, SessionLog};
 use crate::output::{
     Chunk, LineRange, Manifest, NewSource, PurgeScope, SearchHit, SearchQuery, Selection,
-    SelectionInput, SourceId, SourceMeta, StoreStats,
+    SelectionInput, SourceId, SourceMeta, StoreStats, StoredOutput,
 };
 use crate::signal::{ClassifyContext, LineSignal, Signal};
 
@@ -38,6 +39,20 @@ pub trait Host: Send + Sync {
             }),
         }
     }
+
+    /// What the agent did in the event's session so far; `None` when the
+    /// host keeps no record.
+    fn session_log(&self, event: &HookEvent) -> Result<Option<SessionLog>> {
+        let _ = event;
+        Ok(None)
+    }
+
+    /// [`Self::session_log`] of any session; `None` when there is no record
+    /// of it.
+    fn find_session_log(&self, session_id: &str) -> Result<Option<SessionLog>> {
+        let _ = session_id;
+        Ok(None)
+    }
 }
 
 /// Storage of full tool outputs.
@@ -45,6 +60,9 @@ pub trait OutputStore: Send {
     fn put(&self, source: &NewSource<'_>) -> Result<SourceId>;
 
     fn meta(&self, source: &SourceId) -> Result<Option<SourceMeta>>;
+
+    /// Outputs stored from one agent session, newest first.
+    fn session_outputs(&self, session_id: &str) -> Result<Vec<StoredOutput>>;
 
     fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>>;
 
@@ -199,6 +217,15 @@ pub trait ManifestRenderer: Send + Sync {
     /// Renders within `budget_bytes`. When the budget is too small, texts are
     /// dropped before counts.
     fn render(&self, manifest: &Manifest, budget_bytes: usize) -> String;
+}
+
+/// Writes the journal of a session.
+pub trait Journal: Send + Sync {
+    fn name(&self) -> &str;
+
+    /// At most `budget_bytes` of text that says what it leaves out; empty
+    /// when there is nothing to tell.
+    fn write(&self, input: &JournalInput<'_>, budget_bytes: usize) -> String;
 }
 
 /// Decides what to do with an event.

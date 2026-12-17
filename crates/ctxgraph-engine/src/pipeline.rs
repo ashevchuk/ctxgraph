@@ -7,10 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ctxgraph_core::config::Config;
 use ctxgraph_core::event::{Action, Budget, Decision, HookEvent, HookKind};
+use ctxgraph_core::journal::JournalInput;
 use ctxgraph_core::output::{GraphLink, NewSource, RetrievalHint, SourceId, SourceMeta};
 use ctxgraph_core::signal::{ClassifyContext, LineSignal};
 use ctxgraph_core::traits::{
-    Chunker, Host, ManifestRenderer, OutputStore, Policy, Selector, SignalClassifier,
+    Chunker, Host, Journal, ManifestRenderer, OutputStore, Policy, Selector, SignalClassifier,
 };
 use ctxgraph_core::{Error, Result};
 use ctxgraph_graph::query::OutlineEntry;
@@ -19,6 +20,7 @@ use ctxgraph_output::trim::{TrimInput, trim};
 use regex::Regex;
 
 use crate::glob::Glob;
+use crate::journal::journal_retrieval;
 use crate::registry::Registries;
 
 /// Facts about the hook invocation that are not in the payload.
@@ -70,6 +72,7 @@ pub struct Engine {
     selector: Box<dyn Selector>,
     renderer: Box<dyn ManifestRenderer>,
     policies: Vec<Box<dyn Policy>>,
+    journal: Option<Box<dyn Journal>>,
     exemptions: OnceCell<Exemptions>,
     classifier_slots: Vec<ClassifierSlot>,
     classifiers: OnceCell<ClassifierChain>,
@@ -194,6 +197,15 @@ impl Engine {
                 .iter()
                 .map(|name| registries.policies.build(name, config))
                 .collect::<Result<_>>()?,
+            journal: config
+                .journal
+                .enabled
+                .then(|| {
+                    registries
+                        .journals
+                        .build(&config.journal.implementation, config)
+                })
+                .transpose()?,
             exemptions: OnceCell::new(),
             config: config.clone(),
             registries,
@@ -387,7 +399,7 @@ impl Engine {
             {
                 start.run(event)?;
             }
-            return Ok(Decision::Allow);
+            return self.add_journal(event);
         }
         let action = self.chosen_action(event)?;
         // Exemptions only matter when something would happen, so passing
@@ -408,6 +420,34 @@ impl Engine {
             Action::Pass | Action::Outline | Action::DenyRedirect { .. } | Action::Trim { .. } => {
                 Decision::Allow
             }
+        })
+    }
+
+    /// After a compaction the agent gets back what it did in the session.
+    fn add_journal(&self, event: &HookEvent) -> Result<Decision> {
+        let wanted = event
+            .session_source
+            .as_ref()
+            .is_some_and(|source| self.config.journal.sources.contains(source));
+        let (Some(journal), true) = (&self.journal, wanted) else {
+            return Ok(Decision::Allow);
+        };
+        let Some(log) = self.host.session_log(event)? else {
+            return Ok(Decision::Allow);
+        };
+        let text = journal.write(
+            &JournalInput {
+                log: &log,
+                outputs: &self.store()?.session_outputs(&event.session_id)?,
+                project_root: event.project_root.as_deref().unwrap_or(&event.cwd),
+                retrieval: &journal_retrieval(&self.config.journal, &event.session_id),
+            },
+            self.config.journal.budget_bytes,
+        );
+        Ok(if text.is_empty() {
+            Decision::Allow
+        } else {
+            Decision::AddContext { text }
         })
     }
 

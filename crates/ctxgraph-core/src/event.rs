@@ -40,6 +40,9 @@ pub struct HookEvent {
     pub output: Option<ToolOutput>,
     pub cwd: PathBuf,
     pub project_root: Option<PathBuf>,
+    /// Why a session started, in the host's words (`startup`, `compact`,
+    /// ...); only for [`HookKind::SessionStart`].
+    pub session_source: Option<String>,
     /// The undecoded payload; hosts need it to answer in the tool's own shape.
     pub raw: serde_json::Value,
 }
@@ -69,6 +72,8 @@ pub enum Decision {
     Replace { text: String },
     /// Refuse the tool call and tell the model why.
     Deny { reason: String },
+    /// Add `text` to the model's context.
+    AddContext { text: String },
 }
 
 /// What a [`crate::traits::Policy`] wants done with an event.

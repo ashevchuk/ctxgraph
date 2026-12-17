@@ -518,3 +518,20 @@ fn a_range_open_to_the_largest_line_number_reads_to_the_end() {
         .unwrap();
     assert_eq!(past_the_end, Vec::<String>::new());
 }
+
+#[test]
+fn outputs_of_a_session_come_newest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    let first = put(&store, LOG, "s1", "/p");
+    put(&store, LOG, "s2", "/p");
+    let second = put(&store, "one line\n", "s1", "/p");
+    let outputs = store.session_outputs("s1").unwrap();
+    let summary: Vec<_> = outputs
+        .iter()
+        .map(|o| (&o.id, o.total_lines, o.total_bytes))
+        .collect();
+    assert_eq!(summary, [(&second, 1, 9), (&first, 7, LOG.len() as u64)]);
+    assert_eq!(outputs[0].meta, meta("s1", "/p"));
+    assert_eq!(store.session_outputs("s3").unwrap(), Vec::new());
+}

@@ -14,6 +14,8 @@ const DEFAULT_HOOK_DEADLINE_MS: u64 = 2_000;
 const DEFAULT_TRIM_THRESHOLD_BYTES: usize = 8 * 1024;
 const DEFAULT_SELECTION_BUDGET_BYTES: usize = 6 * 1024;
 const DEFAULT_MANIFEST_BUDGET_BYTES: usize = 2 * 1024;
+/// Below the 10,000 characters Claude Code accepts as added context.
+const DEFAULT_JOURNAL_BUDGET_BYTES: usize = 6_000;
 const DEFAULT_CHUNK_LINES: usize = 40;
 const DEFAULT_PARALLEL_MIN_LINES: usize = 4096;
 const DEFAULT_MAX_INDEXED_FILE_BYTES: u64 = 1024 * 1024;
@@ -33,6 +35,7 @@ pub struct Config {
     pub storage: StorageConfig,
     pub log: LogConfig,
     pub graph: GraphConfig,
+    pub journal: JournalConfig,
     pub mcp: McpConfig,
     pub daemon: DaemonConfig,
     pub wasm: WasmConfig,
@@ -77,6 +80,7 @@ impl Default for Config {
             storage: StorageConfig::default(),
             log: LogConfig::default(),
             graph: GraphConfig::default(),
+            journal: JournalConfig::default(),
             mcp: McpConfig::default(),
             daemon: DaemonConfig::default(),
             wasm: WasmConfig::default(),
@@ -462,6 +466,37 @@ impl Default for GraphConfig {
                     "tsx".to_owned(),
                 ],
             ],
+        }
+    }
+}
+
+/// The journal added to an agent's context after its conversation was
+/// compacted (design 5.12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JournalConfig {
+    pub enabled: bool,
+    /// Session starts that get a journal, in the host's words.
+    pub sources: Vec<String>,
+    pub budget_bytes: usize,
+    /// Journal by name.
+    pub implementation: String,
+    /// Ways to get the whole journal, named at its end; `{session}` in
+    /// `call` is replaced by the session id.
+    pub retrieval: Vec<RetrievalTemplate>,
+}
+
+impl Default for JournalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sources: vec!["compact".to_owned()],
+            budget_bytes: DEFAULT_JOURNAL_BUDGET_BYTES,
+            implementation: "default".to_owned(),
+            retrieval: vec![RetrievalTemplate {
+                label: "Whole journal".to_owned(),
+                call: "ctxgraph journal {session}".to_owned(),
+            }],
         }
     }
 }

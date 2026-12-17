@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use ctxgraph_core::graph::{Direction, EdgeKind};
 use ctxgraph_core::output::SearchMode;
+use ctxgraph_engine::hook::CLAUDE_CODE_HOST;
 use ctxgraph_engine::ops;
 use ctxgraph_engine::setup::Setup;
 use ctxgraph_graph::query::PathOptions;
@@ -100,6 +101,13 @@ pub struct OutlineParams {
 pub struct OverviewParams {
     /// Entries per list; default 10.
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct JournalParams {
+    /// Session id, as named in the journal added after a compaction.
+    pub session: String,
 }
 
 /// The ctxgraph MCP server for one project.
@@ -248,6 +256,21 @@ manifest names."
                 .transpose()
                 .map_err(|e| e.to_string())?;
             ops::show(setup, &p.source, range, true).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    #[tool(
+        description = "What an agent session did in this project: files edited, commands with \
+their outcome, failures left open, stored outputs and files read. Use it after the conversation \
+was compacted."
+    )]
+    async fn session_journal(
+        &self,
+        Parameters(p): Parameters<JournalParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.answer(move |setup| {
+            ops::session_journal(setup, CLAUDE_CODE_HOST, &p.session).map_err(|e| e.to_string())
         })
         .await
     }

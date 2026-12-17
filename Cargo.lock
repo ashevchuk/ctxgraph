@@ -737,6 +737,7 @@ dependencies = [
  "ctxgraph-plugin-wasm",
  "ctxgraph-store",
  "directories",
+ "proptest",
  "regex",
  "serde",
  "serde_json",

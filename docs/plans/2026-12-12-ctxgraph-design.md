@@ -729,6 +729,90 @@ falls back to the hook doing the work itself (A2).
   the 20 ms budget; a trim gains little, since the hook still starts and
   the trim itself is unchanged; a pass-through does not use the daemon.
 
+### 5.12 Compaction journal (phase 7)
+
+When the host compacts a conversation, the agent keeps a summary. It holds
+the intent and the plan well, but loses the map of the work. In one measured
+compaction of this project's own development (970k to 50k tokens) the agent
+looked at 31 files in its next 60 tool calls; it had seen 26 of them before
+and edited 17, and the summary named 8. The journal gives that map back.
+
+**Source: the host's transcript, not a record of our own.** The hook payload
+names the session's transcript file, which already holds every call and its
+outcome. Reading it when a compaction happens costs nothing on other hook
+calls, stores no further plain text, and covers sessions from before the
+feature. Considered instead:
+
+- Recording calls in `PostToolUse`: a documented payload, but a database
+  write on calls that pass through today in 1.5 ms, a second plain-text
+  copy of every command, and no failed calls, which Claude Code reports
+  through another event.
+- Journaling edits only: cheap, but blind to files changed by shell
+  commands, and to checks and failures.
+
+The price is that the transcript format is not a documented interface. The
+reader takes only the fields it needs, skips entries it does not know, and
+reports an error when a non-empty transcript has no recognizable assistant
+message, or has tool calls none of which it can read, so a format change is
+visible and never becomes a false "nothing was done". A fixture in the shape
+of real transcripts pins the format.
+
+**Delivery.** Measured on Claude Code 2.1.351: after a compaction
+`SessionStart` runs with `source: "compact"` and the same session id, and
+its `additionalContext` reaches the model. The text limit is 10,000
+characters; longer text is replaced by a file reference, so the journal's
+budget stays below it.
+
+**Content**, newest first within each part:
+
+1. Files edited, with the number of edits. A file named only in shell
+   commands is listed separately as "named in commands", since whether the
+   command changed it is not known. Only paths inside the project count.
+2. Failures still open: the last run of a command failed. A fix checked
+   with a different command line cannot be recognized, and the heading says
+   only what is known: "failed and not repeated successfully".
+3. The other commands, last ones first, with their outcome, one line each.
+4. Stored outputs of the session (id, tool, command), ready for
+   `output_show`.
+5. Files read but not edited.
+
+The anti-goal A1 applies: each shortened part says how many entries it
+leaves out, and the journal ends with how to get the rest. Parts get their
+share of the budget in the order above.
+
+**Limits, stated in the journal's documentation.** Work done by subagents is
+in transcripts of their own and is not included. Commands may contain
+secrets; they come from the transcript, and the journal stores nothing.
+
+**Shape.**
+
+- Core: `SessionLog` (calls in order: tool, file or command, outcome),
+  `Decision::AddContext { text }`, and the trait `Journal` (`SessionLog`
+  plus stored outputs and budget to text), registered like other components
+  with one built-in, `default`.
+- `Host::session_log(event)` and `Host::find_session_log(session id)`, by
+  default none; the Claude Code host implements them and encodes
+  `AddContext` for `SessionStart`. A host without a transcript simply has
+  no journal. Looking a session up by id searches every project directory
+  under Claude Code's `projects`, since how it names them is not documented.
+- `ctxgraph journal <session>` and the MCP tool `session_journal` give the
+  whole journal on request; the injected journal ends with the calls in
+  `journal.retrieval`, by default the CLI command, with the session's id.
+- Configuration `[journal]`: `enabled` (true), `sources` (`["compact"]`;
+  `resume` can be added), `budget_bytes` (6000), `implementation`
+  (`"default"`), `retrieval` (the calls named at its end).
+- Any failure means no journal and one line in the error log (A2). The
+  index started by the same hook does not depend on it.
+
+**Checks.** Fixture transcript with edits, a failure fixed later, a failure
+left open and unknown entries; a property test that the text never exceeds
+the budget and that shown plus omitted equals the total; a 20 MB transcript
+within 300 ms; a live compaction in Claude Code.
+
+**Measured.** For the compaction above the default journal names 26 of the
+31 files; a budget over 6000 bytes names no more of them, 4000 bytes 15.
+A 20.7 MB transcript takes 150 ms (p50, whole hook process).
+
 ## 6. The manifest (core requirement)
 
 Every `Replace` includes a manifest. Required fields:
@@ -851,6 +935,8 @@ or releases without an explicit request.
   `[daemon]`.
 - Within D13: references only target definitions their kind can name
   (section 5.4), and the defaults `file`, `directory`, `project` and 3.
+- Compaction journal (section 5.12): the transcript as source, on by
+  default after a compaction only, its content and budget.
 - Graph built with tree-sitter, deterministic; LLM enrichment only via plugin.
 - Database location: XDG data dir, one database per project root, overridable.
 - Performance budgets in section 8.

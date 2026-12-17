@@ -136,7 +136,8 @@ Options for one implementation, passed to it unchanged.
 | `components.renderer.default` | `max_graph_links` (5), `max_text_chars` (160) |
 | `components.store.sqlite` | `busy_timeout_ms` (1000), `cache_size_kib` (8192), `index_on_write` (false: outputs are indexed for search by the next search) |
 | `components.extractor.<language>` | `query_file` (tree-sitter tags query used instead of the built-in one), `extra_query_file` (query appended to it). Relative paths resolve against the working directory. A changed query re-extracts that language's files. |
-| `components.host.claude-code` | `text_fields` (tool name to JSON pointers of its output text), `drop_on_replace`, `persisted_path_field`, `persisted_size_field`, `mcp_prefix`; see `docs/claude-code-hooks.md` |
+| `components.host.claude-code` | `text_fields` (tool name to JSON pointers of its output text), `drop_on_replace`, `persisted_path_field`, `persisted_size_field`, `mcp_prefix`, `edit_tools`, `read_tools`, `shell_tools` (tools the journal reports as editing, reading and running commands), `projects_dir` (where Claude Code keeps session transcripts; by default `projects` under `CLAUDE_CONFIG_DIR` or `~/.claude`); see `docs/claude-code-hooks.md` |
+| `components.journal.default` | `max_line_chars` (160) |
 
 ### `[storage]` and `[log]`
 
@@ -166,6 +167,27 @@ and the packaged plugin, starts it in the background.
 | `graph.max_mention_lines` | `1000` | Most hidden output lines searched for mentions of code (and the three lines after each signal) when trimming, taken from the most severe signals first. A 1 MB log has tens of thousands; searching all of them added over 200 ms to a trim. |
 | `graph.outline_max_entries` | `300` | Most definitions listed when a whole-file read is answered with an outline. |
 | `graph.update_tools` | `["Edit", "Write", "MultiEdit", "NotebookEdit"]` | Tools whose call changed a file (named by `file_path` or `notebook_path` in the tool input); the file is re-extracted right after the call, or queued while an indexer runs. |
+
+### `[journal]`
+
+After Claude Code compacts a conversation, the `SessionStart` hook adds a
+journal of the session to the agent's context: files edited, other files
+named in commands, commands that failed and were not repeated
+successfully, other commands with their outcome, stored outputs and files
+read. Each part is newest first and says how many entries it leaves out.
+
+It is read from Claude Code's transcript of the session; ctxgraph stores
+nothing for it. Not included: work of subagents, which have transcripts of
+their own, and files outside the project. A command that failed counts as
+repeated only when its text is the same.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `journal.enabled` | `true` | Whether a journal is added at all. |
+| `journal.sources` | `["compact"]` | Session starts that get one, in Claude Code's words: `compact`, `resume`, `startup`, `clear`, `fork`. |
+| `journal.budget_bytes` | `6000` | Longest journal. Claude Code accepts up to 10,000 characters; a longer journal is not added and an error is logged. |
+| `journal.implementation` | `"default"` | Journal by name. |
+| `journal.retrieval` | one entry, `ctxgraph journal {session}` | Ways to get the whole journal, named at its end: a list of `{ label, call }`, with `{session}` replaced by the session id. |
 
 ### `[mcp]`
 
@@ -243,6 +265,7 @@ Limits on every call into a WASM plugin. A call over either limit fails.
 | `ctxgraph hook <host> <event>` | Answers a hook call; the payload is read from stdin. Hosts: `claude-code`. Events: `post-tool-use`, `pre-tool-use`, `session-start`. Always exits 0; failures go to the error log and the tool output passes unchanged. |
 | `ctxgraph search <text> [--source ID] [--session ID] [--mode auto\|words\|substring] [--limit N]` | Searches stored outputs. Prints `source:line  snippet`. |
 | `ctxgraph show <source> [--lines A-B] [--raw]` | Prints lines of a stored output, numbered unless `--raw`; all of them without `--lines`. |
+| `ctxgraph journal <session> [--host NAME]` | The whole journal of a session (see `[journal]`), whichever project directory Claude Code keeps its transcript in. The session id is named at the end of an added journal. |
 | `ctxgraph graph node <name> [--limit N]` | Definitions with that name, qualified name (`Lexer::next`) or node id: kind, file, line range and id. |
 | `ctxgraph graph neighbors <node> [--direction out\|in\|both] [--kind K]... [--limit N]` | Definitions connected to one: out is what it calls, imports, contains or inherits, in is what does that to it. `--kind` (repeatable) keeps only those edge kinds. References with too many definitions to link (`graph.max_reference_candidates`) are listed after the neighbors as ambiguous, with their count. |
 | `ctxgraph graph path <from> <to> [--direction out\|in\|both] [--kind K]... [--max-depth N]` | Shortest chain of edges from one definition to another, at most `--max-depth` (6) edges. |
@@ -285,6 +308,7 @@ error whose text says what was wrong, so the model can correct the call.
 |---|---|---|
 | `output_search` | `text`, `source`, `session`, `mode`, `limit` | `ctxgraph search` |
 | `output_show` | `source`, `lines` | `ctxgraph show` |
+| `session_journal` | `session` | `ctxgraph journal` |
 | `graph_node` | `name`, `limit` | `ctxgraph graph node` |
 | `graph_neighbors` | `node`, `direction` (`out`, `in`, `both`), `kinds`, `limit` | `ctxgraph graph neighbors` |
 | `graph_path` | `from`, `to`, `direction`, `kinds`, `max_depth` | `ctxgraph graph path` |

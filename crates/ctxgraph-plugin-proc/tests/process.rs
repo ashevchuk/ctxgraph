@@ -117,6 +117,7 @@ fn probe() -> HookEvent {
         }),
         cwd: PathBuf::from("/work"),
         project_root: None,
+        session_source: None,
         raw: json!({}),
     }
 }

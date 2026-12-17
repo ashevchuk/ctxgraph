@@ -5,6 +5,7 @@ pub mod enrich;
 pub mod failopen;
 pub mod glob;
 pub mod hook;
+pub mod journal;
 pub mod ops;
 pub mod pipeline;
 pub mod plugins;
