@@ -66,7 +66,8 @@ pub enum EdgeKind {
 impl EdgeKind {
     /// Whether a reference of this kind can point at a node of `target`'s
     /// kind: a call names something callable (a class is called to
-    /// construct it), inheritance names a type. Plugin kinds are allowed.
+    /// construct it), inheritance names a type, and no method is named without
+    /// calling it. Plugin kinds are allowed.
     pub fn can_target(&self, target: &NodeKind) -> bool {
         match (self, target) {
             (_, NodeKind::File) => false,
@@ -75,6 +76,7 @@ impl EdgeKind {
                 NodeKind::Function | NodeKind::Method | NodeKind::Type | NodeKind::Custom(_)
             ),
             (Self::Inherits, kind) => matches!(kind, NodeKind::Type | NodeKind::Custom(_)),
+            (Self::References, kind) => *kind != NodeKind::Method,
             _ => true,
         }
     }
@@ -561,16 +563,36 @@ pub const LIBRARY_METHODS: &[&str] = &[
     "drain",
 ];
 
+/// Stands for [`LIBRARY_METHODS`] in a list of method names.
+pub const BUILTIN_LIBRARY_METHODS: &str = "builtin";
+
+/// The methods in `names`, with [`BUILTIN_LIBRARY_METHODS`] spelled out.
+pub fn library_methods<'a>(names: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+    let mut methods = BTreeSet::new();
+    for name in names {
+        if name == BUILTIN_LIBRARY_METHODS {
+            methods.extend(LIBRARY_METHODS.iter().map(|&m| m.to_owned()));
+        } else {
+            methods.insert(name.to_owned());
+        }
+    }
+    methods
+}
+
+/// Scopes a reference looks in by default, nearest first.
+pub const DEFAULT_REFERENCE_SCOPES: [ReferenceScope; 3] = [
+    ReferenceScope::File,
+    ReferenceScope::Directory,
+    ReferenceScope::Project,
+];
+pub const DEFAULT_MAX_REFERENCE_CANDIDATES: usize = 3;
+
 impl Default for ReferenceRules {
     fn default() -> Self {
         Self {
-            scopes: vec![
-                ReferenceScope::File,
-                ReferenceScope::Directory,
-                ReferenceScope::Project,
-            ],
-            max_candidates: 3,
-            library_methods: LIBRARY_METHODS.iter().map(|&m| m.to_owned()).collect(),
+            scopes: DEFAULT_REFERENCE_SCOPES.to_vec(),
+            max_candidates: DEFAULT_MAX_REFERENCE_CANDIDATES,
+            library_methods: library_methods([BUILTIN_LIBRARY_METHODS]),
         }
     }
 }
@@ -620,10 +642,14 @@ pub fn resolve_reference<'a>(
     rules: &ReferenceRules,
 ) -> Resolution<'a> {
     let directory = from.parent();
+    // A C++ constructor carries its class's name and often sits nearer.
+    let types_only =
+        *kind == EdgeKind::References && candidates.iter().any(|node| node.kind == NodeKind::Type);
     for scope in &rules.scopes {
         let in_scope: Vec<&Node> = candidates
             .iter()
             .filter(|node| kind.can_target(&node.kind) && receiver.can_reach(&node.kind))
+            .filter(|node| !types_only || node.kind == NodeKind::Type)
             .filter(|node| match scope {
                 ReferenceScope::File => node.path == from,
                 ReferenceScope::Directory => node.path.parent() == directory,
@@ -751,6 +777,14 @@ mod tests {
             .len(),
             5
         );
+    }
+
+    #[test]
+    fn builtin_in_a_list_of_library_methods_stands_for_the_built_in_names() {
+        let extended = library_methods([BUILTIN_LIBRARY_METHODS, "refresh"]);
+        assert_eq!(extended.len(), LIBRARY_METHODS.len() + 1);
+        assert!(extended.contains("len") && extended.contains("refresh"));
+        assert_eq!(library_methods(["refresh"]).len(), 1);
     }
 
     #[test]

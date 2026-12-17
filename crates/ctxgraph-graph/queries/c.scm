@@ -9,3 +9,10 @@
 
 (preproc_include
   path: (_) @name) @reference.import
+
+(preproc_function_def
+  name: (identifier) @name) @definition.macro
+
+; Every mention of a type. The extractor leaves out names that are being
+; defined, declared without a body or already a more specific reference.
+(type_identifier) @name @reference.type

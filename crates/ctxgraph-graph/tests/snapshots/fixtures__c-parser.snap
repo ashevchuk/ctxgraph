@@ -11,6 +11,9 @@ edge contains # -> #advance
 edge contains # -> #parse
 ref imports # -> tok L1
 ref imports # -> string L2
+ref references #advance -> parser L8
+ref references #parse -> parser L12
+ref references #parse -> token L13
 ref calls #parse -> tokenize L14
 ref calls #parse -> advance L15
 ref calls #parse -> strlen L16

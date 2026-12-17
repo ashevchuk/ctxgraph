@@ -9,11 +9,16 @@
 //! - `@local.scope` next to a definition's `@name`: a name prefix for that
 //!   definition only (C++ `void Lexer::next()`). Several of them in one
 //!   match are joined, outermost first.
+//! - `@local.type` with `@name`: a type name that means nothing outside the
+//!   captured node (a C++ template parameter); references to it are dropped.
+//! - `@name` may be qualified or carry type arguments; the qualifiers of a
+//!   definition become its prefix.
 //! - `@reference.<kind>` with `@name`: a use of a name. Kinds: `call`,
 //!   `class`/`type`, `implementation`, `import`; anything else is custom.
 //!
 //! Other captures (such as `@doc`) are ignored.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -24,12 +29,15 @@ use ctxgraph_core::graph::{
 };
 use ctxgraph_core::traits::Extractor;
 use ctxgraph_core::{Error, Result};
-use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator};
+use tree_sitter::{Language, Parser, Query, QueryCursor, QueryMatch, StreamingIterator};
 
 /// Bumped whenever the extraction logic changes output for the same query.
 const REVISION: u32 = 2;
 /// How the built-in languages write the object a method runs on.
 const ENCLOSING_OBJECTS: &[&str] = &["self", "this", "cls", "super", "super()"];
+/// C++'s namespace for it; nothing in it is the project's.
+const STANDARD_LIBRARY: &str = "std";
+const LOCAL_TYPE: &str = "local.type";
 /// Hex digits of the query hash in an extractor version.
 const QUERY_HASH_DIGITS: usize = 12;
 
@@ -132,6 +140,7 @@ struct RefCapture {
     kind: EdgeKind,
     name: String,
     receiver: Receiver,
+    name_range: (usize, usize),
     /// Byte range of the captured reference node.
     range: (usize, usize),
     line: u64,
@@ -211,128 +220,185 @@ impl QueryExtractor {
         source: &[u8],
     ) -> (Vec<Captured>, Vec<ScopeCapture>, Vec<RefCapture>) {
         let names = query.capture_names();
-        let text = |node: tree_sitter::Node<'_>| {
-            String::from_utf8_lossy(&source[node.byte_range()]).into_owned()
-        };
+        let source = Source::new(tree, source);
         let mut definitions: BTreeMap<(usize, usize), Captured> = BTreeMap::new();
         let mut scopes = Vec::new();
-        let mut references = Vec::new();
+        let mut references: Vec<RefCapture> = Vec::new();
+        let mut local_types = Vec::new();
 
         let mut cursor = QueryCursor::new();
-        let mut matches = cursor.matches(query, tree.root_node(), source);
+        let mut matches = cursor.matches(query, tree.root_node(), source.bytes);
         while let Some(found) = matches.next() {
-            let mut role = None;
-            let mut name = None;
-            let mut prefix: Option<String> = None;
-            for capture in found.captures() {
-                let capture_name = names[capture.index as usize];
-                match capture_name {
-                    "name" => name = Some(capture.node),
-                    "local.scope" => {
-                        let scope = text(capture.node);
-                        prefix = Some(match prefix {
-                            Some(outer) => format!("{outer}{}{scope}", self.spec.separator),
-                            None => scope,
-                        });
-                    }
-                    _ if capture_name.starts_with("definition.")
-                        || capture_name.starts_with("reference.")
-                        || capture_name.starts_with("scope.") =>
-                    {
-                        role = Some((capture_name, capture.node));
-                    }
-                    _ => {}
-                }
-            }
-            let (Some((role, node)), Some(name)) = (role, name) else {
+            let Some(found) = self.read_match(found, names, &source) else {
                 continue;
             };
-            // An anonymous definition (C++ `enum : uint8_t { ... }`) has an
-            // empty name: nothing can refer to it, and its id would be the
-            // file's.
-            if text(name).is_empty() {
-                continue;
-            }
-            if let Some(kind) = role.strip_prefix("definition.") {
-                let node = self.expand(node);
-                let captured = Captured {
-                    kind: node_kind(kind),
-                    name: text(name),
-                    name_range: (name.start_byte(), name.end_byte()),
-                    range: (node.start_byte(), node.end_byte()),
-                    start_line: node.start_position().row as u64 + 1,
-                    end_line: node.end_position().row as u64 + 1,
-                    prefix,
+            if found.role == LOCAL_TYPE {
+                local_types.push(found.scope(&source));
+            } else if found.role.starts_with("scope.") {
+                scopes.push(found.scope(&source));
+            } else if let Some(kind) = found.role.strip_prefix("definition.") {
+                let Some(captured) = self.definition(node_kind(kind), found, &source) else {
+                    continue;
                 };
                 // One name can be captured by several patterns (a Rust
-                // method is also a function); the more specific kind wins.
+                // method is also a function); the more specific kind wins,
+                // then the one that knows the scope written at the name.
                 definitions
                     .entry(captured.name_range)
                     .and_modify(|kept| {
-                        if specificity(&captured.kind) > specificity(&kept.kind) {
+                        let rank = |c: &Captured| (specificity(&c.kind), c.prefix.is_some());
+                        if rank(&captured) > rank(kept) {
                             *kept = captured.clone();
                         }
                     })
                     .or_insert(captured);
-            } else if role.starts_with("scope.") {
-                scopes.push(ScopeCapture {
-                    name: text(name),
-                    range: (node.start_byte(), node.end_byte()),
-                });
-            } else if let Some(kind) = role.strip_prefix("reference.") {
-                let kind = edge_kind(kind);
-                let found_name = name;
-                let raw = text(name);
-                let name = if kind == EdgeKind::Imports {
-                    import_stem(&raw)
-                } else {
-                    raw
-                };
-                if !name.is_empty() && !is_separate_token(found_name) {
-                    let receiver = if kind == EdgeKind::Calls {
-                        self.receiver(found_name, &text)
-                    } else {
-                        Receiver::None
-                    };
-                    references.push(RefCapture {
-                        kind,
-                        receiver,
-                        name,
-                        range: (node.start_byte(), node.end_byte()),
-                        line: node.start_position().row as u64 + 1,
-                    });
-                }
+            } else if let Some(kind) = found.role.strip_prefix("reference.") {
+                references.extend(self.reference(edge_kind(kind), &found, &source));
             }
         }
+        let more_specific: HashSet<(usize, usize)> = references
+            .iter()
+            .filter(|r| r.kind != EdgeKind::References)
+            .map(|r| r.name_range)
+            .collect();
+        references.retain(|r| {
+            let redundant = r.kind == EdgeKind::References
+                && (definitions.contains_key(&r.name_range)
+                    || more_specific.contains(&r.name_range));
+            let local = local_types
+                .iter()
+                .any(|t| t.name == r.name && contains(t.range, r.name_range));
+            !redundant && !local
+        });
         (definitions.into_values().collect(), scopes, references)
     }
 
-    /// What the call of `name` is made on.
-    fn receiver<'tree>(
+    /// `None` for a match without a role or a name.
+    fn read_match<'query, 'tree>(
         &self,
-        name: tree_sitter::Node<'tree>,
-        text: &impl Fn(tree_sitter::Node<'tree>) -> String,
-    ) -> Receiver {
-        match name.parent().map(|parent| parent.kind()) {
+        found: &QueryMatch<'_, 'tree>,
+        capture_names: &[&'query str],
+        source: &Source<'tree>,
+    ) -> Option<Match<'query, 'tree>> {
+        let mut role = None;
+        let mut name = None;
+        let mut scopes = Vec::new();
+        for capture in found.captures() {
+            let capture_name = capture_names[capture.index as usize];
+            match capture_name {
+                "name" => name = Some(capture.node),
+                "local.scope" => scopes.push(source.text(capture.node)),
+                _ if capture_name.starts_with("definition.")
+                    || capture_name.starts_with("reference.")
+                    || capture_name.starts_with("scope.")
+                    || capture_name == LOCAL_TYPE =>
+                {
+                    role = Some((capture_name, capture.node));
+                }
+                _ => {}
+            }
+        }
+        let (role, node) = role?;
+        let (qualifiers, name) = unqualified(name?, source)?;
+        // An anonymous definition (C++ `enum : uint8_t { ... }`) has an
+        // empty name: nothing can refer to it, and its id would be the
+        // file's.
+        if source.text(name).is_empty() {
+            return None;
+        }
+        if scopes.is_empty() {
+            scopes.clone_from(&qualifiers);
+        }
+        Some(Match {
+            role,
+            node,
+            name,
+            in_std: qualifiers.first().is_some_and(|q| q == STANDARD_LIBRARY),
+            prefix: (!scopes.is_empty()).then(|| scopes.join(self.spec.separator)),
+        })
+    }
+
+    fn definition<'tree>(
+        &self,
+        kind: NodeKind,
+        found: Match<'_, 'tree>,
+        source: &Source<'tree>,
+    ) -> Option<Captured> {
+        let name = found.name;
+        if type_specifier_without_body(name, source).is_some()
+            || is_local_declarator(found.node, source)
+        {
+            return None;
+        }
+        let node = self.expand(found.node, source);
+        Some(Captured {
+            kind,
+            name: definition_name(name, source),
+            name_range: (name.start_byte(), name.end_byte()),
+            range: (node.start_byte(), node.end_byte()),
+            start_line: node.start_position().row as u64 + 1,
+            end_line: node.end_position().row as u64 + 1,
+            prefix: found.prefix,
+        })
+    }
+
+    /// `None` if the name cannot refer to anything in the project.
+    fn reference<'tree>(
+        &self,
+        kind: EdgeKind,
+        found: &Match<'_, 'tree>,
+        source: &Source<'tree>,
+    ) -> Option<RefCapture> {
+        let node = found.name;
+        let meaningless = found.in_std
+            || is_separate_token(node, source)
+            || kind == EdgeKind::References
+                && (is_forward_declaration(node, source) || in_standard_library(node, source));
+        let name = if kind == EdgeKind::Imports {
+            import_stem(&source.text(node))
+        } else {
+            source.text(node)
+        };
+        if meaningless || name.is_empty() {
+            return None;
+        }
+        let receiver = if kind == EdgeKind::Calls {
+            self.receiver(node, source)
+        } else {
+            Receiver::None
+        };
+        Some(RefCapture {
+            kind,
+            receiver,
+            name,
+            name_range: (node.start_byte(), node.end_byte()),
+            range: (found.node.start_byte(), found.node.end_byte()),
+            line: found.node.start_position().row as u64 + 1,
+        })
+    }
+
+    /// What the call of `name` is made on.
+    fn receiver<'tree>(&self, name: tree_sitter::Node<'tree>, source: &Source<'tree>) -> Receiver {
+        match source.parent(name).map(|parent| parent.kind()) {
             Some("macro_invocation") => return Receiver::Macro,
-            Some("token_tree") => return self.receiver_among_tokens(name, text),
+            Some("token_tree") => return self.receiver_among_tokens(name, source),
             _ => {}
         }
         let mut member = name;
         // `value.cast<int>()` wraps the name in a template node.
-        while let Some(parent) = member.parent()
+        while let Some(parent) = source.parent(member)
             && parent.start_byte() == name.start_byte()
         {
             member = parent;
         }
-        let Some(object) = member
-            .parent()
+        let Some(object) = source
+            .parent(member)
             .filter(|parent| self.spec.member_access.contains(&parent.kind()))
             .and_then(|access| access.named_child(0))
         else {
             return Receiver::None;
         };
-        if ENCLOSING_OBJECTS.contains(&text(object).as_str()) {
+        if ENCLOSING_OBJECTS.contains(&source.text(object).as_str()) {
             Receiver::None
         } else {
             self.spec.member_receiver
@@ -343,10 +409,10 @@ impl QueryExtractor {
     fn receiver_among_tokens<'tree>(
         &self,
         name: tree_sitter::Node<'tree>,
-        text: &impl Fn(tree_sitter::Node<'tree>) -> String,
+        source: &Source<'tree>,
     ) -> Receiver {
         let is = |node: Option<tree_sitter::Node<'tree>>, token: &str| {
-            node.is_some_and(|node| text(node) == token)
+            node.is_some_and(|node| source.text(node) == token)
         };
         if is(name.next_sibling(), "!") {
             return Receiver::Macro;
@@ -357,7 +423,8 @@ impl QueryExtractor {
         }
         let object = before.and_then(|dot| dot.prev_sibling());
         let on_enclosing = object.is_some_and(|object| {
-            ENCLOSING_OBJECTS.contains(&text(object).as_str()) && !is(object.prev_sibling(), ".")
+            ENCLOSING_OBJECTS.contains(&source.text(object).as_str())
+                && !is(object.prev_sibling(), ".")
         });
         if on_enclosing {
             Receiver::None
@@ -366,12 +433,16 @@ impl QueryExtractor {
         }
     }
 
-    fn expand<'tree>(&self, node: tree_sitter::Node<'tree>) -> tree_sitter::Node<'tree> {
+    fn expand<'tree>(
+        &self,
+        node: tree_sitter::Node<'tree>,
+        source: &Source<'tree>,
+    ) -> tree_sitter::Node<'tree> {
         if self.spec.expand_to.is_empty() || self.spec.expand_to.contains(&node.kind()) {
             return node;
         }
         let mut current = node;
-        while let Some(parent) = current.parent() {
+        while let Some(parent) = source.parent(current) {
             if self.spec.expand_to.contains(&parent.kind()) {
                 return parent;
             }
@@ -381,15 +452,180 @@ impl QueryExtractor {
     }
 }
 
+/// One match of a query, its captures sorted out.
+struct Match<'query, 'tree> {
+    /// The capture that says what was found, such as `definition.class`.
+    role: &'query str,
+    node: tree_sitter::Node<'tree>,
+    /// The name itself, without qualifiers and type arguments.
+    name: tree_sitter::Node<'tree>,
+    in_std: bool,
+    /// The scope written at the name.
+    prefix: Option<String>,
+}
+
+impl<'tree> Match<'_, 'tree> {
+    fn scope(&self, source: &Source<'tree>) -> ScopeCapture {
+        ScopeCapture {
+            name: source.text(self.name),
+            range: (self.node.start_byte(), self.node.end_byte()),
+        }
+    }
+}
+
+/// Splits a captured name such as `app::Box<T>::get` or `make<int>` into its
+/// qualifiers, outermost first, and the node of the name itself.
+fn unqualified<'tree>(
+    name: tree_sitter::Node<'tree>,
+    source: &Source<'tree>,
+) -> Option<(Vec<String>, tree_sitter::Node<'tree>)> {
+    let mut qualifiers = Vec::new();
+    let mut node = name;
+    while matches!(
+        node.kind(),
+        "qualified_identifier"
+            | "template_function"
+            | "template_method"
+            | "template_type"
+            | "generic_type"
+    ) {
+        if let Some(scope) = node.child_by_field_name("scope") {
+            let template = scope.child_by_field_name("name");
+            qualifiers.push(source.text(template.unwrap_or(scope)));
+        }
+        node = node.child_by_field_name("name")?;
+    }
+    Some((qualifiers, node))
+}
+
+/// The `class Foo` or `enum Foo` that `name` names, if it has no body: it
+/// declares or uses the type defined elsewhere (C and C++).
+fn type_specifier_without_body<'tree>(
+    name: tree_sitter::Node<'tree>,
+    source: &Source<'tree>,
+) -> Option<tree_sitter::Node<'tree>> {
+    source.parent(name).filter(|specifier| {
+        matches!(
+            specifier.kind(),
+            "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier"
+        ) && specifier.child_by_field_name("body").is_none()
+    })
+}
+
+/// Whether a C or C++ function declarator stands inside a function body. The
+/// grammar reads the variable in `Database db(path);` as a function.
+fn is_local_declarator<'tree>(node: tree_sitter::Node<'tree>, source: &Source<'tree>) -> bool {
+    if node.kind() != "function_declarator" {
+        return false;
+    }
+    let mut statement = source.parent(node);
+    while let Some(parent) = statement.filter(|n| n.kind().ends_with("_declarator")) {
+        statement = source.parent(parent);
+    }
+    statement
+        .filter(|statement| statement.kind() == "declaration")
+        .and_then(|statement| source.parent(statement))
+        .is_some_and(|block| matches!(block.kind(), "compound_statement" | "case_statement"))
+}
+
+/// Whether `name` is declared by a statement of its own (`class Foo;`), as
+/// opposed to used as the type of something (`struct Foo *next`).
+fn is_forward_declaration<'tree>(name: tree_sitter::Node<'tree>, source: &Source<'tree>) -> bool {
+    type_specifier_without_body(name, source).is_some_and(|specifier| {
+        source
+            .parent(specifier)
+            .and_then(|parent| parent.child_by_field_name("type"))
+            != Some(specifier)
+    })
+}
+
+/// Whether the outermost qualifier of `name` is C++'s `std`.
+fn in_standard_library<'tree>(name: tree_sitter::Node<'tree>, source: &Source<'tree>) -> bool {
+    let mut node = name;
+    let mut qualifier = None;
+    while let Some(parent) = source.parent(node)
+        && matches!(parent.kind(), "qualified_identifier" | "template_type")
+        && parent.child_by_field_name("name") == Some(node)
+    {
+        qualifier = parent.child_by_field_name("scope").or(qualifier);
+        node = parent;
+    }
+    qualifier.is_some_and(|scope| source.text(scope) == STANDARD_LIBRARY)
+}
+
+/// The name a definition gets: its text, without the parameters that the
+/// grammar makes part of a conversion operator (`operator bool() const`).
+fn definition_name<'tree>(name: tree_sitter::Node<'tree>, source: &Source<'tree>) -> String {
+    let full = source.text(name);
+    if name.kind() != "operator_cast" {
+        return full;
+    }
+    full.split('(').next().unwrap_or_default().trim().to_owned()
+}
+
 /// Whether `name` among the unparsed arguments of a macro is followed by
 /// something other than its own arguments: query anchors skip punctuation,
 /// so `a, (b)` matches like `a(b)`.
-fn is_separate_token(name: tree_sitter::Node<'_>) -> bool {
-    name.parent()
+fn is_separate_token<'tree>(name: tree_sitter::Node<'tree>, source: &Source<'tree>) -> bool {
+    source
+        .parent(name)
         .is_some_and(|parent| parent.kind() == "token_tree")
         && name
             .next_sibling()
             .is_none_or(|next| !matches!(next.kind(), "token_tree" | "!"))
+}
+
+/// The text of a file and the way up its syntax tree.
+struct Source<'tree> {
+    bytes: &'tree [u8],
+    root: tree_sitter::Node<'tree>,
+    /// The way from the root down to the last node asked about.
+    path: RefCell<Vec<tree_sitter::Node<'tree>>>,
+}
+
+impl<'tree> Source<'tree> {
+    fn new(tree: &'tree tree_sitter::Tree, bytes: &'tree [u8]) -> Self {
+        Self {
+            bytes,
+            root: tree.root_node(),
+            path: RefCell::default(),
+        }
+    }
+
+    fn text(&self, node: tree_sitter::Node<'tree>) -> String {
+        String::from_utf8_lossy(&self.bytes[node.byte_range()]).into_owned()
+    }
+
+    /// What [`tree_sitter::Node::parent`] returns. That searches down from
+    /// the root on every call, past all the items before `node`; this
+    /// continues from the last node asked about, which is usually near.
+    fn parent(&self, node: tree_sitter::Node<'tree>) -> Option<tree_sitter::Node<'tree>> {
+        let mut path = self.path.borrow_mut();
+        if let Some(index) = path.iter().position(|known| *known == node) {
+            return index.checked_sub(1).map(|parent| path[parent]);
+        }
+        let range = node.byte_range();
+        while path
+            .last()
+            .is_some_and(|n| n.start_byte() > range.start || n.end_byte() < range.end)
+        {
+            path.pop();
+        }
+        if path.is_empty() {
+            path.push(self.root);
+        }
+        loop {
+            let last = *path.last()?;
+            match last.child_with_descendant(node) {
+                Some(child) if child == node => return Some(last),
+                Some(child) if child != last => path.push(child),
+                _ => {
+                    path.clear();
+                    return node.parent();
+                }
+            }
+        }
+    }
 }
 
 /// An item that can enclose others while names are worked out.
@@ -826,6 +1062,30 @@ mod tests {
             ("os.path", "path"),
         ] {
             assert_eq!(import_stem(raw), stem, "{raw}");
+        }
+    }
+
+    #[cfg(feature = "lang-rust")]
+    #[test]
+    fn the_remembered_path_gives_the_same_parents_as_the_tree() {
+        let bytes = include_bytes!("extract.rs");
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(bytes, None).unwrap();
+        let mut nodes = vec![tree.root_node()];
+        let mut next = 0;
+        while let Some(node) = nodes.get(next).copied() {
+            nodes.extend((0..node.child_count()).filter_map(|i| node.child(i)));
+            next += 1;
+        }
+        let source = Source::new(&tree, bytes);
+        // Level by level, then far apart.
+        let apart = (0..nodes.len()).map(|i| i * 7919 % nodes.len());
+        for index in (0..nodes.len()).chain(apart).step_by(3) {
+            let node = nodes[index];
+            assert_eq!(source.parent(node), node.parent(), "{node:?}");
         }
     }
 }

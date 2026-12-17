@@ -864,3 +864,147 @@ fn f() {
         ]
     );
 }
+
+#[test]
+fn cpp_type_uses_are_references_and_bodiless_declarations_are_not_definitions() {
+    let source = "\
+class Forward;
+enum class Color : int;
+namespace app {
+class Widget : public Base {
+    Item item;
+    std::vector<Entry> entries;
+    ui::Panel* panel;
+    template <typename T> T* as(Key key);
+};
+}
+Result run(const Forward& f, struct Plain* p) { Local l; return static_cast<Other>(l); }
+";
+    let (definitions, references) = extracted("cpp", "a.cpp", source);
+    assert_eq!(
+        definitions,
+        [
+            "module app",
+            "type app::Widget",
+            "method app::Widget::as",
+            "function run"
+        ]
+    );
+    assert_eq!(
+        references,
+        [
+            "inherits Base",
+            "references Item",
+            "references Entry",
+            "references Panel",
+            "references Key",
+            "references Result",
+            "references Forward",
+            "references Plain",
+            "references Local",
+            "references Other",
+        ]
+    );
+}
+
+#[test]
+fn cpp_conversion_operators_and_macros_are_definitions() {
+    let source = "\
+#define SQUARE(x) ((x) * (x))
+struct Flag {
+    operator bool() const { return SQUARE(on); }
+    explicit operator Text() const;
+};
+app::Flag::operator int() const { return 1; }
+";
+    let (definitions, references) = extracted("cpp", "a.cpp", source);
+    assert_eq!(
+        definitions,
+        [
+            "macro SQUARE",
+            "type Flag",
+            "method Flag::operator bool",
+            "method Flag::operator Text",
+            "method app::Flag::operator int",
+        ]
+    );
+    assert_eq!(references, ["calls SQUARE", "references Text"]);
+}
+
+#[test]
+fn c_types_and_macros() {
+    let source = "\
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+struct node;
+typedef struct node { struct node *next; enum kind kind; } node_t;
+node_t *push(struct list *l, item_t i) { return MAX(l, i); }
+";
+    let (definitions, references) = extracted("c", "a.c", source);
+    assert_eq!(
+        definitions,
+        [
+            "macro MAX",
+            "type node_t",
+            "type node_t::node",
+            "function push"
+        ]
+    );
+    assert_eq!(
+        references,
+        [
+            "references node",
+            "references kind",
+            "references node_t",
+            "references list",
+            "references item_t",
+            "calls MAX",
+        ]
+    );
+}
+
+#[test]
+fn a_cpp_variable_with_arguments_is_not_a_function() {
+    let source = "\
+int declared(int x);
+void f() {
+    Database db(path);
+    Widget *panel(parent);
+}
+TEST_CASE(\"x\") {
+    Database other(path);
+}
+";
+    assert_eq!(
+        extracted("cpp", "a.cpp", source).0,
+        ["function declared", "function f"]
+    );
+}
+
+#[test]
+fn a_type_reference_prefers_the_type_to_its_constructor() {
+    let project = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store =
+        SqliteGraphStore::open(&data.path().join("g.sqlite"), &StoreOptions::default()).unwrap();
+    for (name, text) in [
+        ("signal.hpp", "class Signal {\n  Signal();\n};\n"),
+        (
+            "signal.cpp",
+            "Signal::Signal() {}\nvoid reset(Signal *s) {}\n",
+        ),
+    ] {
+        std::fs::write(project.path().join(name), text).unwrap();
+    }
+    Indexer::new(project.path(), &store, extractors(), OPTIONS)
+        .run(&mut |_| {})
+        .unwrap();
+    let found = store
+        .neighbors(
+            &NodeId("signal.cpp#reset".into()),
+            Direction::Outgoing,
+            &[EdgeKind::References],
+        )
+        .unwrap();
+    let ids: Vec<&str> = found.iter().map(|(_, node)| node.id.0.as_str()).collect();
+    assert_eq!(ids, ["signal.hpp#Signal"]);
+}
