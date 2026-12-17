@@ -601,6 +601,9 @@ MCP tools: `output_search`, `output_show`, `graph_node`, `graph_neighbors`,
   the MCP server, plus `ctxgraph setup` that writes the same into Claude Code
   settings for users who don't use the plugin system. `ctxgraph setup
   --remove` undoes it from a saved backup.
+- Both install the same hooks: `PostToolUse` and `SessionStart`; setup adds
+  `PreToolUse` only with `--pre-tool-use`, which `DenyRedirect` policies
+  need. A test compares the plugin's events with what setup installs.
 - Single static-as-possible binary; Linux first, macOS and Windows kept
   buildable in CI.
 

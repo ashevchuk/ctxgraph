@@ -526,13 +526,13 @@ fn setup(project: Option<PathBuf>, args: &SetupArgs) -> Result<()> {
             .and_then(std::fs::canonicalize)
             .context("cannot locate the ctxgraph executable; pass --binary")?,
     };
-    let mut events = vec![Event::PostToolUse];
+    let mut events = vec![Event::PostToolUse, Event::SessionStart];
     if args.pre_tool_use {
         events.push(Event::PreToolUse);
     }
     install(&settings, &backups, &binary, &events)?;
     println!(
-        "Installed the ctxgraph hook into {} (runs {}).",
+        "Installed the ctxgraph hooks into {} (runs {}).",
         settings.display(),
         binary.display()
     );

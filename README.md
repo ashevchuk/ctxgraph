@@ -105,10 +105,10 @@ ctxgraph graph outline src/lib.rs      # definitions of a file with line ranges
 ctxgraph graph overview                # languages, sizes, most referenced
 ```
 
-Run `ctxgraph index` once in a project; after that, files the agent edits
-are re-extracted as it goes. (ctxgraph can also index in the background
-when a session starts, through a `SessionStart` hook, but neither
-`ctxgraph setup` nor the packaged plugin installs that hook yet.)
+Each agent session starts a background index of its project (the
+`SessionStart` hook, installed by `ctxgraph setup` and the plugin), and
+files the agent edits are re-extracted as it goes. `ctxgraph index` does
+the same by hand.
 
 Calls and imports across files are resolved by name to the nearest
 definitions; a name with too many candidates is reported as ambiguous

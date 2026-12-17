@@ -13,11 +13,9 @@ done only when its check has been run and passed.
 Phases 1 to 6 are done, each with its checks run and CI green on Linux,
 macOS and Windows. Phase 7 is open.
 
-Known gap: the `SessionStart` hook that starts background indexing (phase
-3, step 3) works when called, but `ctxgraph setup` and the packaged Claude
-Code plugin do not install it, so a project is indexed only by `ctxgraph
-index` until then. To be fixed first: install and remove the hook in both,
-with tests that check the installed settings.
+The `SessionStart` hook (phase 3, step 3) is installed by `ctxgraph
+setup` and the packaged plugin; tests check the installed settings and
+that both register the same events.
 
 ## Phase 1: feasibility spike (throwaway)
 

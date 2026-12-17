@@ -370,6 +370,13 @@ fn setup_then_remove_leaves_user_settings_byte_identical() {
         command.ends_with(" hook claude-code post-tool-use"),
         "{command}"
     );
+    let command = installed["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(
+        command.ends_with(" hook claude-code session-start"),
+        "{command}"
+    );
     assert_eq!(installed["model"], "opus");
 
     assert!(setup(&["setup", "--remove"]).contains("back to its original content"));
@@ -385,6 +392,10 @@ fn setup_into_a_missing_settings_file_and_remove_deletes_it() {
     assert_eq!(
         installed["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
         "\"/opt/bin/ctxgraph\" hook claude-code post-tool-use"
+    );
+    assert_eq!(
+        installed["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+        "\"/opt/bin/ctxgraph\" hook claude-code session-start"
     );
     env.run(&["setup", "--scope", "local", "--remove"]);
     assert!(!settings.exists());
@@ -993,8 +1004,25 @@ fn the_plugin_runs_commands_the_binary_has() {
                 .collect(),
         );
     }
-    assert_eq!(invocations.len(), 2, "{invocations:?}");
+    assert_eq!(invocations.len(), 3, "{invocations:?}");
     for args in invocations {
         env.cmd().args(&args).arg("--help").assert().success();
     }
+
+    env.run(&["setup", "--scope", "local", "--binary", "/opt/bin/ctxgraph"]);
+    let installed: Value = serde_json::from_slice(
+        &std::fs::read(env.project.join(".claude/settings.local.json")).unwrap(),
+    )
+    .unwrap();
+    let events = |value: &Value| -> Vec<String> {
+        let mut keys: Vec<String> = value["hooks"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(events(&hooks), events(&installed));
 }

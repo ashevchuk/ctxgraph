@@ -11,6 +11,18 @@
           }
         ]
       }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ctxgraph hook claude-code session-start",
+            "timeout": 10
+          }
+        ]
+      }
     ]
   }
 }

@@ -21,6 +21,7 @@ const HOOK_SUBCOMMAND: &str = " hook claude-code ";
 pub enum Event {
     PostToolUse,
     PreToolUse,
+    SessionStart,
 }
 
 impl Event {
@@ -28,6 +29,7 @@ impl Event {
         match self {
             Self::PostToolUse => "PostToolUse",
             Self::PreToolUse => "PreToolUse",
+            Self::SessionStart => "SessionStart",
         }
     }
 
@@ -35,6 +37,7 @@ impl Event {
         match self {
             Self::PostToolUse => "post-tool-use",
             Self::PreToolUse => "pre-tool-use",
+            Self::SessionStart => "session-start",
         }
     }
 }
