@@ -5,7 +5,7 @@
 //! unchanged tree writes nothing.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use ctxgraph_core::graph::FileRecord;
 use ctxgraph_core::traits::{Extractor, GraphStore};
@@ -228,7 +228,7 @@ impl<'a> Indexer<'a> {
 
 /// `path` relative to `root` with `/` separators, as the graph stores it;
 /// `None` for a path outside the root. A relative `path` is taken as
-/// relative to the root already.
+/// relative to the root already. `.` and `..` are resolved by name.
 pub fn relative_path(root: &Path, path: &Path) -> Option<PathBuf> {
     let canonical;
     let relative = if path.is_absolute() {
@@ -243,10 +243,16 @@ pub fn relative_path(root: &Path, path: &Path) -> Option<PathBuf> {
     } else {
         path
     };
-    let parts: Vec<String> = relative
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
+    let mut parts: Vec<String> = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            other => parts.push(other.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
     (!parts.is_empty()).then(|| PathBuf::from(parts.join("/")))
 }
 

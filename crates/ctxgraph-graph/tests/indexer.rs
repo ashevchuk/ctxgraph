@@ -11,7 +11,7 @@ use ctxgraph_core::graph::{
 };
 use ctxgraph_core::traits::{Extractor, GraphStore};
 use ctxgraph_graph::index::{
-    EditOutcome, FileOutcome, IndexOptions, Indexer, index_project, update_or_queue,
+    EditOutcome, FileOutcome, IndexOptions, Indexer, index_project, relative_path, update_or_queue,
 };
 use ctxgraph_graph::lock::LockFiles;
 use ctxgraph_graph::{BUILTIN_LANGUAGES, builtin};
@@ -464,5 +464,20 @@ fn paths_through_a_symlink_to_the_root_are_inside_it() {
     assert_eq!(
         indexer.update_file(&link.join("c/parser.c")).unwrap(),
         FileOutcome::Removed
+    );
+}
+
+#[test]
+fn dot_segments_never_lead_out_of_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let relative = |path: &str| relative_path(&root, Path::new(path));
+    assert_eq!(relative("./src/../lib.rs"), Some(PathBuf::from("lib.rs")));
+    assert_eq!(relative("../outside.rs"), None);
+    assert_eq!(relative("src/../../outside.rs"), None);
+    assert_eq!(relative_path(&root, &root.join("../outside.rs")), None);
+    assert_eq!(
+        relative_path(&root, &root.join("src/../lib.rs")),
+        Some(PathBuf::from("lib.rs"))
     );
 }
