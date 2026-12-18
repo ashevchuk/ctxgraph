@@ -1,14 +1,16 @@
 //! [`GraphStore`] on SQLite, in the same database file as the outputs.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use ctxgraph_core::graph::{
-    AmbiguousReference, Binding, Candidate, Confidence, Direction, ENCLOSING_FIELD, Edge, EdgeKind,
-    FileGraph, FileLink, FileLinks, FileRecord, GraphOverview, GraphStats, Node, NodeId, NodeKind,
-    Qualifier, Receiver, ReferenceRules, ReferenceSite, Resolution, Score, Span, TypeOf,
-    TypeOfKind, ValueType, binding_for, expand_types, resolve_reference,
+    AmbiguousReference, Binding, CALL_STEP, Candidate, Confidence, Direction, ENCLOSING_FIELD,
+    Edge, EdgeKind, FileGraph, FileLink, FileLinks, FileRecord, GraphOverview, GraphStats, Node,
+    NodeId, NodeKind, Qualifier, Receiver, ReferenceRules, ReferenceSite, Resolution, Score, Span,
+    Step, TypeOf, TypeOfKind, ValueType, binding_for, expand_types, last_part, resolve_reference,
+    same_tail, steps,
 };
 use ctxgraph_core::traits::GraphStore;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -74,17 +76,15 @@ impl StoredReference {
             Receiver::ValueOrModule => self
                 .qualifier
                 .as_deref()
+                .filter(|object| !object.contains(CALL_STEP))
                 .and_then(|object| object.rsplit('.').next()),
             _ => self.qualifier.as_deref(),
         }
     }
 
-    /// The name of what a call on a value is made on, if it is a variable,
-    /// parameter or field of the enclosing object.
+    /// The object path of what a call on a value is made on.
     fn object(&self) -> Option<&str> {
-        let object = self.qualifier.as_deref().filter(|_| self.on_value())?;
-        let name = object.strip_prefix(ENCLOSING_FIELD).unwrap_or(object);
-        (!name.contains('.')).then_some(object)
+        self.qualifier.as_deref().filter(|_| self.on_value())
     }
 
     /// The parts of the qualified name enclosing the reference, where they
@@ -143,20 +143,39 @@ trait Definitions {
     /// Variables, parameters and fields named `name`.
     fn bindings(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<StoredBinding>>;
     /// Aliases and functions named `name`, with the types they name.
-    fn type_of(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<TypeOf>>;
+    fn type_of(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<StoredTypeOf>>;
+    /// Definitions named `name`, as references resolve to them.
+    fn candidates_named(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<Candidate>>;
 }
 
-/// Reads `kind, qualified_name, name, types` of `type_of`.
-fn type_of_from_row(row: &Row<'_>) -> rusqlite::Result<TypeOf> {
-    Ok(TypeOf {
-        kind: TypeOfKind::from_name(&row.get::<_, String>(0)?),
-        qualified_name: row.get(1)?,
-        name: row.get(2)?,
-        types: row
-            .get::<_, String>(3)?
-            .split(TYPE_SEPARATOR)
-            .map(str::to_owned)
-            .collect(),
+/// A row of `type_of` and the file it is in.
+#[derive(Clone)]
+struct StoredTypeOf {
+    path: PathBuf,
+    row: TypeOf,
+}
+
+impl StoredTypeOf {
+    /// The function or alias, as it is told apart from those of other files.
+    fn key(&self) -> (PathBuf, String) {
+        (self.path.clone(), self.row.qualified_name.clone())
+    }
+}
+
+/// Reads `kind, qualified_name, name, types, path` of `type_of`.
+fn type_of_from_row(row: &Row<'_>) -> rusqlite::Result<StoredTypeOf> {
+    Ok(StoredTypeOf {
+        path: PathBuf::from(row.get::<_, String>(4)?),
+        row: TypeOf {
+            kind: TypeOfKind::from_name(&row.get::<_, String>(0)?),
+            qualified_name: row.get(1)?,
+            name: row.get(2)?,
+            types: row
+                .get::<_, String>(3)?
+                .split(TYPE_SEPARATOR)
+                .map(str::to_owned)
+                .collect(),
+        },
     })
 }
 
@@ -191,9 +210,9 @@ impl Definitions for SqliteGraphStore {
         rows.collect::<Result<_, _>>().map_err(storage_error)
     }
 
-    fn type_of(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<TypeOf>> {
+    fn type_of(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<StoredTypeOf>> {
         let sql = format!(
-            "SELECT t.kind, t.qualified_name, t.name, t.types
+            "SELECT t.kind, t.qualified_name, t.name, t.types, tf.path
              FROM type_of t JOIN files tf ON tf.id = t.file_id
              WHERE t.name = ?1 AND {} = ?2",
             self.family("tf")
@@ -203,6 +222,10 @@ impl Definitions for SqliteGraphStore {
             .query_map(params![name, family], type_of_from_row)
             .map_err(storage_error)?;
         rows.collect::<Result<_, _>>().map_err(storage_error)
+    }
+
+    fn candidates_named(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<Candidate>> {
+        self.candidates(name, family)
     }
 }
 
@@ -215,7 +238,7 @@ struct AllDefinitions {
     /// By name and language family.
     bindings: HashMap<(String, String), Vec<StoredBinding>>,
     /// By name and language family.
-    type_of: HashMap<(String, String), Vec<TypeOf>>,
+    type_of: HashMap<(String, String), Vec<StoredTypeOf>>,
 }
 
 impl Definitions for AllDefinitions {
@@ -241,8 +264,13 @@ impl Definitions for AllDefinitions {
             .collect())
     }
 
-    fn type_of(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<TypeOf>> {
+    fn type_of(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<StoredTypeOf>> {
         let found = self.type_of.get(&(name.to_owned(), family.to_owned()));
+        Ok(found.cloned().unwrap_or_default())
+    }
+
+    fn candidates_named(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<Candidate>> {
+        let found = self.candidates.get(&(name.to_owned(), family.to_owned()));
         Ok(found.cloned().unwrap_or_default())
     }
 }
@@ -251,12 +279,87 @@ impl Definitions for AllDefinitions {
 struct Resolver<'a, D> {
     definitions: &'a D,
     rules: &'a ReferenceRules,
-    /// By name and language family.
-    known: HashMap<(String, String), Qualifier>,
-    /// By name and language family.
-    bindings: HashMap<(String, String), NamedBindings>,
-    /// By name and language family.
-    type_of: HashMap<(String, String), Vec<TypeOf>>,
+    known: Names<Qualifier>,
+    bindings: Names<NamedBindings>,
+    /// `Self` replaced by the type it means.
+    type_of: Names<Rc<Vec<StoredTypeOf>>>,
+    candidates: Names<Vec<Candidate>>,
+    /// The types of each binding, by file, scope, name and whether a field.
+    expanded: HashMap<(PathBuf, String, String, bool), ValueTypes>,
+}
+
+/// Values by language family, then by name, found without allocating.
+struct Names<V>(HashMap<String, HashMap<String, V>>);
+
+impl<V> Default for Names<V> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<V> Names<V> {
+    fn get(&self, name: &str, family: &str) -> Option<&V> {
+        self.0.get(family)?.get(name)
+    }
+
+    fn insert(&mut self, name: &str, family: &str, value: V) {
+        let names = self.0.entry(family.to_owned()).or_default();
+        names.insert(name.to_owned(), value);
+    }
+}
+
+/// The function a node is local to and the module it is a member of, by
+/// node id.
+type Containers = HashMap<String, (Option<String>, Option<String>)>;
+
+/// Types, and whether they are only inferred from a call.
+type ValueTypes = (Vec<String>, bool);
+
+/// Bindings initialized from one another are followed this deep.
+const MAX_BINDING_DEPTH: usize = 4;
+/// What a method returning the type it belongs to is written to return.
+const SELF_TYPE: &str = "Self";
+/// Library methods that give the value they are called on, or what it
+/// holds, which counts as the same type (`Arc<Store>` is a `Store`).
+const SAME_TYPE_METHODS: &[&str] = &[
+    "clone",
+    "to_owned",
+    "borrow",
+    "borrow_mut",
+    "as_ref",
+    "as_mut",
+    "as_deref",
+    "deref",
+    "unwrap",
+    "expect",
+    "unwrap_or_default",
+    "lock",
+];
+
+/// Where a value is used: a file, and the qualified name of what uses it.
+#[derive(Clone, Copy)]
+struct Place<'p> {
+    path: &'p Path,
+    scope: &'p str,
+}
+
+/// The parts of a qualified name: `app`, `Store`, `open` of `app::Store::open`.
+fn scope_parts(scope: &str) -> impl Iterator<Item = &str> {
+    scope.split(['.', ':']).filter(|part| !part.is_empty())
+}
+
+/// The part before the last: `Store` of `app::Store::open`.
+fn owner_part(qualified: &str) -> Option<&str> {
+    let parts: Vec<&str> = scope_parts(qualified).collect();
+    parts.len().checked_sub(2).map(|owner| parts[owner])
+}
+
+fn push_new(out: &mut Vec<String>, found: Vec<String>) {
+    for name in found {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
 }
 
 /// The bindings of one name, by where they can be seen from.
@@ -300,9 +403,11 @@ impl<'a, D: Definitions> Resolver<'a, D> {
         Self {
             definitions,
             rules,
-            known: HashMap::new(),
-            bindings: HashMap::new(),
-            type_of: HashMap::new(),
+            known: Names::default(),
+            bindings: Names::default(),
+            type_of: Names::default(),
+            candidates: Names::default(),
+            expanded: HashMap::new(),
         }
     }
 
@@ -322,18 +427,18 @@ impl<'a, D: Definitions> Resolver<'a, D> {
         for name in names {
             self.learn(name, family)?;
         }
-        let binding = match reference.object() {
-            Some(object) => self.binding(reference, object, family)?,
-            None => None,
+        let place = Place {
+            path: Path::new(&reference.path),
+            scope: qualified_name_in(&reference.source),
         };
-        let (types, inferred) = match &binding {
-            Some(binding) => self.expand(binding, family)?,
+        let (types, inferred) = match reference.object() {
+            Some(object) => self.value_types(place, object, family, 0)?,
             None => (Vec::new(), false),
         };
         for written in &types {
             self.learn(type_name(written), family)?;
         }
-        let known = |name: &str| self.known.get(&(name.to_owned(), family.to_owned()));
+        let known = |name: &str| self.known.get(name, family);
         let enclosing: Vec<&Qualifier> = reference.enclosing_names().filter_map(known).collect();
         let types: Vec<ValueType<'_>> = types
             .iter()
@@ -357,68 +462,407 @@ impl<'a, D: Definitions> Resolver<'a, D> {
         Ok(resolve_reference(&site, candidates, self.rules))
     }
 
-    /// The types of `binding`, its aliases and factories followed.
-    fn expand(
+    /// The types of what an object path stands for at `place`; none where
+    /// a step's type is unknown.
+    fn value_types(
         &mut self,
+        place: Place<'_>,
+        path: &str,
+        family: &str,
+        depth: usize,
+    ) -> ctxgraph_core::Result<ValueTypes> {
+        let steps = steps(path);
+        let Some((mut types, mut inferred, taken)) =
+            self.head_types(place, &steps, family, depth)?
+        else {
+            return Ok((Vec::new(), false));
+        };
+        for step in &steps[taken..] {
+            if types.is_empty() {
+                break;
+            }
+            types = if step.call {
+                self.method_returns(&types, step.name, family)?
+            } else {
+                self.field_types(&types, step.name, family, depth)?
+            };
+            inferred = false;
+        }
+        Ok((types, inferred))
+    }
+
+    /// The types of the first steps of an object path that have one
+    /// together, and how many steps that is.
+    fn head_types(
+        &mut self,
+        place: Place<'_>,
+        steps: &[Step<'_>],
+        family: &str,
+        depth: usize,
+    ) -> ctxgraph_core::Result<Option<(Vec<String>, bool, usize)>> {
+        let Some(first) = steps.first() else {
+            return Ok(None);
+        };
+        if !first.call && first.name == ENCLOSING_FIELD.trim_end_matches('.') {
+            return Ok(match steps.get(1) {
+                Some(field) if !field.call => {
+                    let object = format!("{ENCLOSING_FIELD}{}", field.name);
+                    let found = self.binding_types(place, &object, family, depth)?;
+                    found.map(|(types, inferred)| (types, inferred, 2))
+                }
+                _ => {
+                    let found = self.enclosing_type(place, family)?;
+                    found.map(|name| (vec![name], false, 1))
+                }
+            });
+        }
+        if !first.call
+            && let Some((types, inferred)) = self.binding_types(place, first.name, family, depth)?
+        {
+            return Ok(Some((types, inferred, 1)));
+        }
+        // A function, possibly reached through a module or type: `models.make()`.
+        let Some(call) = steps.iter().position(|step| step.call) else {
+            return Ok(None);
+        };
+        let written: Vec<&str> = steps[..=call].iter().map(|step| step.name).collect();
+        let written = written.join(".");
+        let visible = self.visible_functions(place, &written, family)?;
+        let (types, inferred) = self.expand_written(&[written], true, visible.as_ref(), family)?;
+        Ok(Some((types, inferred, call + 1)))
+    }
+
+    /// The types of the bindings `object` names at `place`, if any.
+    fn binding_types(
+        &mut self,
+        place: Place<'_>,
+        object: &str,
+        family: &str,
+        depth: usize,
+    ) -> ctxgraph_core::Result<Option<ValueTypes>> {
+        match self.binding(place, object, family)? {
+            Some((path, binding)) => {
+                Ok(Some(self.binding_types_of(&path, &binding, family, depth)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// The types of a binding: aliases, factories and the object paths of
+    /// its initializer followed.
+    fn binding_types_of(
+        &mut self,
+        path: &Path,
         binding: &Binding,
         family: &str,
-    ) -> ctxgraph_core::Result<(Vec<String>, bool)> {
-        let mut failed = None;
-        let mut type_of = |name: &str| {
-            let key = (name.to_owned(), family.to_owned());
-            if !self.type_of.contains_key(&key) {
-                match self.definitions.type_of(name, family) {
-                    Ok(found) => {
-                        self.type_of.insert(key.clone(), found);
-                    }
-                    Err(err) => {
-                        failed = Some(err);
-                        return Vec::new();
-                    }
-                }
-            }
-            self.type_of[&key].clone()
+        depth: usize,
+    ) -> ctxgraph_core::Result<ValueTypes> {
+        if depth >= MAX_BINDING_DEPTH {
+            return Ok((Vec::new(), false));
+        }
+        let key = (
+            path.to_owned(),
+            binding.scope.clone(),
+            binding.name.clone(),
+            binding.is_field,
+        );
+        if let Some(done) = self.expanded.get(&key) {
+            return Ok(done.clone());
+        }
+        // Initialized from itself, directly or not: no type.
+        self.expanded.insert(key.clone(), (Vec::new(), false));
+        let place = Place {
+            path,
+            scope: &binding.scope,
         };
-        let expanded = expand_types(&binding.types, binding.inferred, &mut type_of);
+        let mut types = Vec::new();
+        let mut inferred = true;
+        for written in &binding.types {
+            let (found, found_inferred) = if written.contains(CALL_STEP) {
+                self.value_types(place, written, family, depth + 1)?
+            } else {
+                let visible = if binding.inferred {
+                    self.visible_functions(place, written, family)?
+                } else {
+                    None
+                };
+                let written = std::slice::from_ref(written);
+                self.expand_written(written, binding.inferred, visible.as_ref(), family)?
+            };
+            inferred &= found_inferred;
+            push_new(&mut types, found);
+        }
+        let expanded = (types, inferred && binding.inferred);
+        self.expanded.insert(key, expanded.clone());
+        Ok(expanded)
+    }
+
+    /// `written` with aliases replaced, and, if inferred, a name that is a
+    /// function by what it returns; of functions, only those in `visible`
+    /// count when it is given.
+    fn expand_written(
+        &mut self,
+        written: &[String],
+        inferred: bool,
+        visible: Option<&HashSet<(PathBuf, String)>>,
+        family: &str,
+    ) -> ctxgraph_core::Result<ValueTypes> {
+        let mut failed = None;
+        let mut type_of = |name: &str| match self.type_rows(name, family) {
+            Ok(rows) => rows
+                .iter()
+                .filter(|r| {
+                    r.row.kind == TypeOfKind::Alias || visible.is_none_or(|v| v.contains(&r.key()))
+                })
+                .map(|r| r.row.clone())
+                .collect(),
+            Err(err) => {
+                failed = Some(err);
+                Vec::new()
+            }
+        };
+        let expanded = expand_types(written, inferred, &mut type_of);
         match failed {
             Some(err) => Err(err),
             None => Ok(expanded),
         }
     }
 
-    /// The variable, parameter or field the object of a call on a value
-    /// names, if the project declares it.
+    /// The functions a call of `written` at `place` resolves to, where
+    /// functions of that name in different places return types; `None`
+    /// where every one counts.
+    fn visible_functions(
+        &mut self,
+        place: Place<'_>,
+        written: &str,
+        family: &str,
+    ) -> ctxgraph_core::Result<Option<HashSet<(PathBuf, String)>>> {
+        let name = last_part(written);
+        let returning: HashSet<(PathBuf, String)> = self
+            .type_rows(name, family)?
+            .iter()
+            .filter(|r| r.row.kind == TypeOfKind::Returns)
+            .filter(|r| same_tail(&r.row.qualified_name, written))
+            .map(StoredTypeOf::key)
+            .collect();
+        if returning.len() < 2 {
+            return Ok(None);
+        }
+        let qualifier = owner_part(written);
+        for part in qualifier.into_iter().chain(scope_parts(place.scope)) {
+            self.learn(part, family)?;
+        }
+        if self.candidates.get(name, family).is_none() {
+            let found = self.definitions.candidates_named(name, family)?;
+            self.candidates.insert(name, family, found);
+        }
+        let known = |name: &str| self.known.get(name, family);
+        let enclosing: Vec<&Qualifier> = scope_parts(place.scope).filter_map(known).collect();
+        let candidates = self
+            .candidates
+            .get(name, family)
+            .map_or(&[][..], Vec::as_slice);
+        let site = ReferenceSite {
+            path: place.path,
+            scope: place.scope,
+            kind: &EdgeKind::Calls,
+            receiver: if qualifier.is_some() {
+                Receiver::None
+            } else {
+                Receiver::NameOrMember
+            },
+            qualifier: qualifier.and_then(known),
+            enclosing: &enclosing,
+            types: &[],
+        };
+        Ok(match resolve_reference(&site, candidates, self.rules) {
+            Resolution::Targets(nodes) => Some(
+                nodes
+                    .iter()
+                    .map(|n| (n.path.clone(), n.qualified_name.clone()))
+                    .collect(),
+            ),
+            _ => None,
+        })
+    }
+
+    /// What a method `name` of any of `types` returns, a type's own method
+    /// over one it inherits.
+    fn method_returns(
+        &mut self,
+        types: &[String],
+        name: &str,
+        family: &str,
+    ) -> ctxgraph_core::Result<Vec<String>> {
+        let rows = self.type_rows(name, family)?;
+        let mut returned = Vec::new();
+        for written in types {
+            let owners = self.owners(written, family)?;
+            let declared = owners.iter().flatten().any(|owner| {
+                rows.iter()
+                    .any(|r| owner_part(&r.row.qualified_name) == Some(owner.as_str()))
+            });
+            if !declared && SAME_TYPE_METHODS.contains(&name) {
+                push_new(&mut returned, vec![written.clone()]);
+                continue;
+            }
+            for owner in owners {
+                let found: Vec<String> = rows
+                    .iter()
+                    .filter(|r| r.row.kind == TypeOfKind::Returns)
+                    .filter(|r| {
+                        owner
+                            .iter()
+                            .any(|o| owner_part(&r.row.qualified_name) == Some(o))
+                    })
+                    .flat_map(|r| r.row.types.clone())
+                    .collect();
+                if !found.is_empty() {
+                    push_new(&mut returned, found);
+                    break;
+                }
+            }
+        }
+        Ok(self.expand_written(&returned, false, None, family)?.0)
+    }
+
+    /// The declared types of a field `name` of any of `types`, a type's
+    /// own field over one it inherits.
+    fn field_types(
+        &mut self,
+        types: &[String],
+        name: &str,
+        family: &str,
+        depth: usize,
+    ) -> ctxgraph_core::Result<Vec<String>> {
+        if self.bindings.get(name, family).is_none() {
+            let found = self.definitions.bindings(name, family)?;
+            self.bindings
+                .insert(name, family, NamedBindings::new(found));
+        }
+        let Some(named) = self.bindings.get(name, family) else {
+            return Ok(Vec::new());
+        };
+        let fields: Vec<(PathBuf, Binding)> = named
+            .fields
+            .iter()
+            .map(|&index| {
+                let row = &named.rows[index];
+                (row.path.clone(), row.binding.clone())
+            })
+            .collect();
+        let mut found = Vec::new();
+        for written in types {
+            for owner in self.owners(written, family)? {
+                let mut any = false;
+                for (path, field) in &fields {
+                    if owner.iter().any(|o| last_part(&field.scope) == o) {
+                        any = true;
+                        let (types, _) = self.binding_types_of(path, field, family, depth + 1)?;
+                        push_new(&mut found, types);
+                    }
+                }
+                if any {
+                    break;
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The names a member of `written` may belong to: the type itself, then
+    /// the types it inherits from.
+    fn owners(&mut self, written: &str, family: &str) -> ctxgraph_core::Result<[Vec<String>; 2]> {
+        let name = type_name(written);
+        self.learn(name, family)?;
+        let bases = self.known.get(name, family);
+        let bases = bases.map_or_default(|known| known.bases.clone());
+        Ok([vec![name.to_owned()], bases])
+    }
+
+    /// The innermost type enclosing `place`.
+    fn enclosing_type(
+        &mut self,
+        place: Place<'_>,
+        family: &str,
+    ) -> ctxgraph_core::Result<Option<String>> {
+        let parts: Vec<&str> = scope_parts(place.scope).collect();
+        for part in parts.into_iter().rev() {
+            self.learn(part, family)?;
+            let known = self.known.get(part, family);
+            if known.is_some_and(|k| k.definitions.iter().any(|d| d.kind == NodeKind::Type)) {
+                return Ok(Some(part.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The aliases and functions named `name`; a function returning `Self`
+    /// returns the type it belongs to.
+    fn type_rows(
+        &mut self,
+        name: &str,
+        family: &str,
+    ) -> ctxgraph_core::Result<Rc<Vec<StoredTypeOf>>> {
+        if let Some(rows) = self.type_of.get(name, family) {
+            return Ok(Rc::clone(rows));
+        }
+        {
+            let mut found = self.definitions.type_of(name, family)?;
+            for row in &mut found {
+                let owner = owner_part(&row.row.qualified_name).map(str::to_owned);
+                if let Some(owner) = owner {
+                    for written in &mut row.row.types {
+                        if written == SELF_TYPE {
+                            written.clone_from(&owner);
+                        }
+                    }
+                }
+            }
+            let found = Rc::new(found);
+            self.type_of.insert(name, family, Rc::clone(&found));
+            Ok(found)
+        }
+    }
+
+    /// The variable, parameter or field `object` names at `place`, if the
+    /// project declares it, and its file.
     fn binding(
         &mut self,
-        reference: &StoredReference,
+        place: Place<'_>,
         object: &str,
         family: &str,
-    ) -> ctxgraph_core::Result<Option<Binding>> {
+    ) -> ctxgraph_core::Result<Option<(PathBuf, Binding)>> {
         let name = object.strip_prefix(ENCLOSING_FIELD).unwrap_or(object);
-        let key = (name.to_owned(), family.to_owned());
-        if !self.bindings.contains_key(&key) {
+        if self.bindings.get(name, family).is_none() {
             let found = self.definitions.bindings(name, family)?;
-            self.bindings.insert(key.clone(), NamedBindings::new(found));
+            self.bindings
+                .insert(name, family, NamedBindings::new(found));
         }
-        let known = |name: &str| self.known.get(&(name.to_owned(), family.to_owned()));
-        let enclosing: Vec<&Qualifier> = reference.enclosing_names().filter_map(known).collect();
+        for part in scope_parts(place.scope) {
+            self.learn(part, family)?;
+        }
+        let known = |name: &str| self.known.get(name, family);
+        let enclosing: Vec<&Qualifier> = scope_parts(place.scope).filter_map(known).collect();
         let site = ReferenceSite {
-            path: Path::new(&reference.path),
-            scope: qualified_name_in(&reference.source),
-            kind: &reference.kind,
-            receiver: reference.receiver,
+            path: place.path,
+            scope: place.scope,
+            kind: &EdgeKind::Calls,
+            receiver: Receiver::Value,
             qualifier: None,
             enclosing: &enclosing,
             types: &[],
         };
-        let rows = self.bindings[&key].seen_from(site.path);
-        Ok(binding_for(rows, object, &site).cloned())
+        let Some(named) = self.bindings.get(name, family) else {
+            return Ok(None);
+        };
+        let found = binding_for(named.seen_from(site.path), object, &site);
+        Ok(found.map(|(path, binding)| (path.to_owned(), binding.clone())))
     }
 
     /// Makes sure `known` has `name`.
     fn learn(&mut self, name: &str, family: &str) -> ctxgraph_core::Result<()> {
-        let key = (name.to_owned(), family.to_owned());
-        if self.known.contains_key(&key) {
+        if self.known.get(name, family).is_some() {
             return Ok(());
         }
         let mut definitions = self.definitions.named(name, family)?;
@@ -440,7 +884,7 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             definitions,
             bases,
         };
-        self.known.insert(key, known);
+        self.known.insert(name, family, known);
         Ok(())
     }
 }
@@ -713,24 +1157,57 @@ impl SqliteGraphStore {
         Ok(out)
     }
 
+    /// The function each node is local to and the module it is a member of,
+    /// by node id: [`LOCAL_TO`] and [`IN_MODULE`] for every node in one pass.
+    fn containers(&self) -> ctxgraph_core::Result<Containers> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT e.dst, o.kind, o.qualified_name FROM edges e JOIN nodes o ON o.id = e.src
+                 WHERE e.kind = 'contains' AND o.kind IN ('function', 'method', 'module')",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(storage_error)?;
+        let mut found = Containers::new();
+        for row in rows {
+            let (id, kind, container) = row.map_err(storage_error)?;
+            let (local_to, in_module) = found.entry(id).or_default();
+            let slot = if kind == "module" {
+                in_module
+            } else {
+                local_to
+            };
+            slot.get_or_insert(container);
+        }
+        Ok(found)
+    }
+
     /// Every alias and return type, by name and language family.
-    fn all_type_of(&self) -> ctxgraph_core::Result<HashMap<(String, String), Vec<TypeOf>>> {
+    fn all_type_of(&self) -> ctxgraph_core::Result<HashMap<(String, String), Vec<StoredTypeOf>>> {
         let sql = format!(
-            "SELECT t.kind, t.qualified_name, t.name, t.types, {}
+            "SELECT t.kind, t.qualified_name, t.name, t.types, tf.path, {}
              FROM type_of t JOIN files tf ON tf.id = t.file_id",
             self.family("tf")
         );
         let mut stmt = self.conn.prepare(&sql).map_err(storage_error)?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((type_of_from_row(row)?, row.get::<_, String>(4)?))
+                Ok((type_of_from_row(row)?, row.get::<_, String>(5)?))
             })
             .map_err(storage_error)?;
-        let mut found: HashMap<(String, String), Vec<TypeOf>> = HashMap::new();
+        let mut found: HashMap<(String, String), Vec<StoredTypeOf>> = HashMap::new();
         for row in rows {
             let (row, family) = row.map_err(storage_error)?;
             found
-                .entry((row.name.clone(), family))
+                .entry((row.row.name.clone(), family))
                 .or_default()
                 .push(row);
         }
@@ -787,8 +1264,9 @@ impl SqliteGraphStore {
         let mut nodes_by_id = HashMap::new();
         let mut candidates: HashMap<(String, String), Vec<Candidate>> = HashMap::new();
         {
+            let mut containers = self.containers()?;
             let sql = format!(
-                "SELECT {NODE_COLUMNS}, {LOCAL_TO}, {IN_MODULE}, {} FROM nodes n JOIN files f ON f.id = n.file_id
+                "SELECT {NODE_COLUMNS}, {} FROM nodes n JOIN files f ON f.id = n.file_id
                  ORDER BY f.path, n.start_line, n.qualified_name",
                 self.family("f")
             );
@@ -796,13 +1274,19 @@ impl SqliteGraphStore {
             let rows = stmt
                 .query_map([], |row| {
                     Ok((
-                        candidate_from_row(row)?,
-                        row.get::<_, String>(NODE_COLUMN_COUNT + 2)?,
+                        node_from_row(row)?,
+                        row.get::<_, String>(NODE_COLUMN_COUNT)?,
                     ))
                 })
                 .map_err(storage_error)?;
             for row in rows {
-                let (candidate, family) = row.map_err(storage_error)?;
+                let (node, family) = row.map_err(storage_error)?;
+                let (local_to, in_module) = containers.remove(&node.id.0).unwrap_or_default();
+                let candidate = Candidate {
+                    node,
+                    local_to,
+                    in_module,
+                };
                 let node = &candidate.node;
                 if node.kind != NodeKind::File {
                     nodes_by_id.insert(node.id.0.clone(), node.clone());

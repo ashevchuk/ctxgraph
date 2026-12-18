@@ -568,3 +568,199 @@ void viaUnknown() { auto store = unknownFactory(); store->record(); }
     // Without a known return type the rules for a value decide.
     assert!(calls("use/main.cpp#viaUnknown").contains(&"use/log.h#CallbackLog::record".to_owned()));
 }
+
+fn calls_of(graph: &Indexed, node: &str) -> Vec<String> {
+    let found = graph
+        .store
+        .neighbors(&id(node), Direction::Outgoing, &[EdgeKind::Calls]);
+    ids(found.unwrap().into_iter().map(|(_, n)| n.id))
+}
+
+#[test]
+fn calls_on_fields_and_results_of_calls_link_by_their_types() {
+    let graph = indexed_project(
+        "cpp",
+        &[
+            (
+                "src/model.h",
+                "\
+class Engine { public: void start(); };
+class Car { public: Engine engine; Engine* motor(); };
+class Garage { public: Car car; Car* find(int slot); };
+Garage* openGarage();
+",
+            ),
+            ("use/pump.h", "class Pump { public: void start(); };\n"),
+            (
+                "use/main.cpp",
+                "\
+void fields(Garage& g) { g.car.engine.start(); }
+void results(Garage& g) { g.find(1)->motor()->start(); }
+void factory() { openGarage()->car.engine.start(); }
+void method(Garage& g) { auto car = g.find(2); car->motor()->start(); }
+",
+            ),
+        ],
+    );
+    let start = ["src/model.h#Engine::start"];
+    for caller in ["fields", "results", "factory", "method"] {
+        let found = calls_of(&graph, &format!("use/main.cpp#{caller}"));
+        let starts: Vec<&String> = found.iter().filter(|t| t.ends_with("start")).collect();
+        assert_eq!(
+            starts,
+            start.iter().collect::<Vec<_>>(),
+            "{caller}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn a_rust_chain_through_self_returning_constructors_links_by_type() {
+    let graph = indexed_project(
+        "rust",
+        &[
+            (
+                "src/store.rs",
+                "\
+pub struct Store;
+pub struct Conn;
+impl Store {
+    pub fn new() -> Self { Store }
+    pub fn conn(&self) -> Conn { Conn }
+}
+impl Conn {
+    pub fn exec(&self) {}
+}
+",
+            ),
+            (
+                "src/pool.rs",
+                "pub struct Pool;\nimpl Pool {\n    pub fn exec(&self) {}\n}\n",
+            ),
+            (
+                "src/main.rs",
+                "\
+fn chain() { Store::new().conn().exec(); }
+struct App { store: Store }
+impl App {
+    fn run(&self) { let c = self.store.conn(); c.exec(); }
+    fn cloned(&self) { let store = self.store.clone(); store.conn().exec(); }
+}
+",
+            ),
+        ],
+    );
+    for caller in [
+        "src/main.rs#chain",
+        "src/main.rs#App::run",
+        "src/main.rs#App::cloned",
+    ] {
+        let found = calls_of(&graph, caller);
+        let execs: Vec<&String> = found.iter().filter(|t| t.ends_with("exec")).collect();
+        assert_eq!(execs, ["src/store.rs#Conn::exec"], "{caller}: {found:?}");
+    }
+}
+
+#[test]
+fn a_python_method_result_on_a_field_links_by_its_return_type() {
+    let graph = indexed_project(
+        "python",
+        &[
+            (
+                "app/store.py",
+                "\
+class Conn:
+    def execute(self):
+        pass
+
+class Store:
+    def connect(self) -> Conn:
+        return Conn()
+",
+            ),
+            (
+                "app/cursor.py",
+                "class Cursor:\n    def execute(self):\n        pass\n",
+            ),
+            (
+                "app/main.py",
+                "\
+from app.store import Store
+
+class Service:
+    def __init__(self):
+        self.store = Store()
+
+    def run(self):
+        conn = self.store.connect()
+        conn.execute()
+",
+            ),
+        ],
+    );
+    let found = calls_of(&graph, "app/main.py#Service.run");
+    let executes: Vec<&String> = found.iter().filter(|t| t.ends_with("execute")).collect();
+    assert_eq!(executes, ["app/store.py#Conn.execute"], "{found:?}");
+}
+
+#[test]
+fn a_factory_means_the_function_its_call_resolves_to() {
+    let graph = indexed_project(
+        "cpp",
+        &[
+            (
+                "model/types.h",
+                "\
+class Alpha { public: void run(); };
+class Beta { public: void run(); };
+",
+            ),
+            ("a/one.h", "Alpha make();\n"),
+            ("b/two.h", "Beta make();\n"),
+            (
+                "a/main.cpp",
+                "\
+#include \"a/one.h\"
+void useAlpha() { auto x = make(); x.run(); }
+",
+            ),
+        ],
+    );
+    let found = calls_of(&graph, "a/main.cpp#useAlpha");
+    let runs: Vec<&String> = found.iter().filter(|t| t.ends_with("run")).collect();
+    assert_eq!(runs, ["model/types.h#Alpha::run"], "{found:?}");
+}
+
+#[test]
+fn a_typescript_method_result_on_a_field_links_by_its_return_type() {
+    let graph = indexed_project(
+        "typescript",
+        &[
+            (
+                "src/repo.ts",
+                "\
+export class Row { save(): void {} }
+export class Repo { find(id: number): Row { return new Row(); } }
+",
+            ),
+            ("src/draft.ts", "export class Draft { save(): void {} }\n"),
+            (
+                "src/service.ts",
+                "\
+import { Repo } from './repo';
+export class Service {
+  private repo: Repo = new Repo();
+  run(): void {
+    const row = this.repo.find(1);
+    row.save();
+    this.repo.find(2).save();
+  }
+}
+",
+            ),
+        ],
+    );
+    let found = calls_of(&graph, "src/service.ts#Service.run");
+    let saves: Vec<&String> = found.iter().filter(|t| t.ends_with("save")).collect();
+    assert_eq!(saves, ["src/repo.ts#Row.save"], "{found:?}");
+}

@@ -72,7 +72,7 @@
     declarator: (_) @binding.name
     value: [
       (call_expression
-        function: [(identifier) (qualified_identifier) (template_function)] @binding.value)
+        function: [(identifier) (qualified_identifier) (template_function) (field_expression)] @binding.value)
       (new_expression type: (_) @binding.value)
     ]))
 

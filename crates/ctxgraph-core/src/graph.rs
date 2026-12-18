@@ -486,6 +486,32 @@ pub struct Binding {
 /// (`self.store.load()`): this prefix, then the field's name.
 pub const ENCLOSING_FIELD: &str = "self.";
 
+/// Ends a step of an object path that calls what it names, its arguments
+/// left out: `repo.find()`.
+pub const CALL_STEP: &str = "()";
+
+/// One step of an object path such as `self.repo.find().items`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Step<'a> {
+    /// Possibly qualified for a call of a function (`app::make`).
+    pub name: &'a str,
+    pub call: bool,
+}
+
+/// The steps of an object path, in the order they are taken.
+pub fn steps(path: &str) -> Vec<Step<'_>> {
+    path.split('.')
+        .filter(|step| !step.is_empty())
+        .map(|step| match step.strip_suffix(CALL_STEP) {
+            Some(name) => Step { name, call: true },
+            None => Step {
+                name: step,
+                call: false,
+            },
+        })
+        .collect()
+}
+
 /// The binding `object` means where `site` refers to it: a local of the
 /// innermost enclosing function, else a field of an enclosing type or of a
 /// type one inherits from, else a name at the top level of the file.
@@ -495,7 +521,7 @@ pub fn binding_for<'b>(
     bindings: impl IntoIterator<Item = (&'b std::path::Path, &'b Binding)>,
     object: &str,
     site: &ReferenceSite<'_>,
-) -> Option<&'b Binding> {
+) -> Option<(&'b std::path::Path, &'b Binding)> {
     let (fields_only, name) = match object.strip_prefix(ENCLOSING_FIELD) {
         Some(field) => (true, field),
         None => (false, object),
@@ -534,10 +560,10 @@ pub fn binding_for<'b>(
     };
     bindings
         .into_iter()
-        .filter_map(|(path, binding)| rank(path, binding).map(|rank| (rank, binding)))
+        .filter_map(|(path, binding)| rank(path, binding).map(|rank| (rank, (path, binding))))
         // A written type over one inferred from the initializer.
-        .max_by_key(|(rank, binding)| (*rank, !binding.inferred))
-        .map(|(_, binding)| binding)
+        .max_by_key(|(rank, (_, binding))| (*rank, !binding.inferred))
+        .map(|(_, found)| found)
 }
 
 /// A type a value was declared with, and what the project knows of it.
@@ -577,16 +603,12 @@ impl ValueType<'_> {
 }
 
 /// Whether one qualified name ends with the other, part by part.
-fn same_tail(a: &str, b: &str) -> bool {
-    let parts = |name: &str| -> Vec<String> {
-        name.split(['.', ':'])
-            .filter(|p| !p.is_empty())
-            .map(str::to_owned)
-            .collect()
+pub fn same_tail(a: &str, b: &str) -> bool {
+    let parts = |name| {
+        let name: &str = name;
+        name.split(['.', ':']).filter(|p| !p.is_empty()).rev()
     };
-    let (a, b) = (parts(a), parts(b));
-    let n = a.len().min(b.len());
-    a[a.len() - n..] == b[b.len() - n..]
+    parts(a).zip(parts(b)).all(|(a, b)| a == b)
 }
 
 /// What the graph knows about an indexed file.
@@ -1089,11 +1111,18 @@ impl Candidate {
     /// Rust modules are files and directories, and a crate's directory may
     /// be spelled with `-` for `_`.
     fn lies_in_path(&self, qualifier: &str) -> bool {
-        self.node
-            .path
-            .with_extension("")
-            .iter()
-            .any(|part| part.to_string_lossy().replace('-', "_") == qualifier)
+        let path = &self.node.path;
+        let directories = path.parent().into_iter().flat_map(std::path::Path::iter);
+        let spells = |part: &std::ffi::OsStr| {
+            part.to_str().is_some_and(|part| {
+                part.len() == qualifier.len()
+                    && part
+                        .bytes()
+                        .zip(qualifier.bytes())
+                        .all(|(a, b)| if a == b'-' { b == b'_' } else { a == b })
+            })
+        };
+        directories.chain(path.file_stem()).any(spells)
     }
 
     /// Whether the definition stands where `qualifier` does, which is how the
@@ -1142,7 +1171,7 @@ fn outer_of<'a>(qualified: &'a str, name: &str) -> &'a str {
 }
 
 /// `Database` for `app::index::Database`.
-fn last_part(qualified: &str) -> &str {
+pub fn last_part(qualified: &str) -> &str {
     qualified.rsplit([':', '.']).next().unwrap_or_default()
 }
 
@@ -1211,14 +1240,15 @@ pub fn resolve_reference<'a>(
         c.node.kind == NodeKind::Method
     });
 
-    let directory = site.path.parent();
+    let file = site.path.as_os_str();
+    let directory = directory_of(site.path);
     for scope in &rules.scopes {
         let mut in_scope: Vec<&Candidate> = possible
             .iter()
             .copied()
             .filter(|c| match scope {
-                ReferenceScope::File => c.node.path == site.path,
-                ReferenceScope::Directory => c.node.path.parent() == directory,
+                ReferenceScope::File => c.node.path.as_os_str() == file,
+                ReferenceScope::Directory => directory_of(&c.node.path) == directory,
                 ReferenceScope::Project => true,
             })
             .collect();
@@ -1249,6 +1279,15 @@ pub fn resolve_reference<'a>(
         };
     }
     Resolution::Unresolved
+}
+
+/// The directory of a stored path, which is project-relative with `/`
+/// separators: compared as bytes, as `Path::parent` would compare them
+/// part by part.
+fn directory_of(path: &std::path::Path) -> &[u8] {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let end = bytes.iter().rposition(|&b| b == b'/').unwrap_or(0);
+    &bytes[..end]
 }
 
 /// How many different things the candidates are: overloads in one file, and
@@ -1511,6 +1550,24 @@ mod tests {
     }
 
     #[test]
+    fn object_paths_split_into_names_fields_and_calls() {
+        let step = |name, call| Step { name, call };
+        assert_eq!(
+            steps("self.repo.find().items"),
+            [
+                step("self", false),
+                step("repo", false),
+                step("find", true),
+                step("items", false)
+            ]
+        );
+        assert_eq!(
+            steps("app::make().run()"),
+            [step("app::make", true), step("run", true)]
+        );
+    }
+
+    #[test]
     fn aliases_and_factories_are_replaced_by_the_types_they_name() {
         let row = |kind, qualified: &str, types: &[&str]| TypeOf {
             kind,
@@ -1591,7 +1648,7 @@ mod tests {
                 types: &[],
             };
             let found = binding_for(bindings.iter().map(|(p, b)| (*p, b)), object, &site);
-            found.map(|b| b.types[0].clone())
+            found.map(|(_, b)| b.types[0].clone())
         };
         assert_eq!(found("app::Store::open", "db").unwrap(), "Local");
         assert_eq!(found("app::Store::close", "db").unwrap(), "Field");

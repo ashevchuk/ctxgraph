@@ -25,15 +25,15 @@ use std::sync::OnceLock;
 
 use crate::retained::RetainedTrees;
 use ctxgraph_core::graph::{
-    ANY_EXTENSION, Binding, Confidence, ENCLOSING_FIELD, Edge, EdgeKind, FileGraph, Node, NodeId,
-    NodeKind, Receiver, Reference, Span, TypeOf, TypeOfKind,
+    ANY_EXTENSION, Binding, CALL_STEP, Confidence, ENCLOSING_FIELD, Edge, EdgeKind, FileGraph,
+    Node, NodeId, NodeKind, Receiver, Reference, Span, TypeOf, TypeOfKind,
 };
 use ctxgraph_core::traits::Extractor;
 use ctxgraph_core::{Error, Result};
 use tree_sitter::{Language, Parser, Query, QueryCursor, QueryMatch, StreamingIterator};
 
 /// Bumped whenever the extraction logic changes output for the same query.
-const REVISION: u32 = 6;
+const REVISION: u32 = 7;
 /// How the built-in languages write the object a method runs on.
 const ENCLOSING_OBJECTS: &[&str] = &["self", "this", "cls"];
 /// Objects whose method is the parent's, not the enclosing type's own.
@@ -78,6 +78,23 @@ const QUALIFIED_NAMES: &[&str] = &[
     "nested_type_identifier",
     "attribute",
     "member_expression",
+];
+/// Calls, with what they call as their `function`.
+const CALLS: &[&str] = &["call_expression", "call"];
+/// Expressions a call on which is made on what they wrap: `open()?.read()`.
+const PASS_THROUGH: &[&str] = &[
+    "try_expression",
+    "await_expression",
+    "non_null_expression",
+    "parenthesized_expression",
+];
+/// Names of a called function, possibly qualified or with type arguments.
+const CALLEE_NAMES: &[&str] = &[
+    "identifier",
+    "qualified_identifier",
+    "scoped_identifier",
+    "template_function",
+    "generic_function",
 ];
 /// Types with type arguments.
 const GENERIC_TYPES: &[&str] = &[
@@ -388,7 +405,8 @@ impl QueryExtractor {
                 .iter()
                 .any(|capture| names[capture.index as usize].starts_with(BINDING));
             if is_binding {
-                bindings.extend(read_binding(found, names, &source));
+                let method_call = |callee| self.method_call_path(callee, &source);
+                bindings.extend(read_binding(found, names, &source, &method_call));
                 continue;
             }
             let is_type_of = found
@@ -630,7 +648,18 @@ impl QueryExtractor {
         object: tree_sitter::Node<'tree>,
         source: &Source<'tree>,
     ) -> Option<String> {
-        if self.spec.member_access.contains(&object.kind()) || object.kind() == "attribute" {
+        let kind = object.kind();
+        if PASS_THROUGH.contains(&kind) {
+            return self.object_path(object.named_child(0)?, source);
+        }
+        if CALLS.contains(&kind) {
+            let function = object.child_by_field_name("function")?;
+            return Some(format!(
+                "{}{CALL_STEP}",
+                self.callee_path(function, source)?
+            ));
+        }
+        if self.is_member_access(object) {
             let inner = object.named_child(0)?;
             let last = u32::try_from(object.named_child_count().checked_sub(1)?).ok()?;
             let member = object.named_child(last)?;
@@ -638,7 +667,8 @@ impl QueryExtractor {
                 return None;
             }
             let path = self.object_path(inner, source)?;
-            return Some(format!("{path}.{}", source.text(member)));
+            let member = without_type_arguments(&source.text(member));
+            return Some(format!("{path}.{member}"));
         }
         let text = source.text(object);
         if ENCLOSING_OBJECTS.contains(&text.as_str()) {
@@ -646,6 +676,41 @@ impl QueryExtractor {
         }
         let is_name = matches!(object.kind(), "identifier" | "this" | "self");
         is_name.then_some(text)
+    }
+
+    /// What a call calls, as an object path without its last call step.
+    fn callee_path<'tree>(
+        &self,
+        function: tree_sitter::Node<'tree>,
+        source: &Source<'tree>,
+    ) -> Option<String> {
+        if self.is_member_access(function) {
+            return self.object_path(function, source);
+        }
+        CALLEE_NAMES
+            .contains(&function.kind())
+            .then(|| without_type_arguments(&source.text(function)))
+    }
+
+    /// The object path of an initializer calling a method, given what it
+    /// calls: `repo.find()` for `repo.find`.
+    fn method_call_path<'tree>(
+        &self,
+        callee: tree_sitter::Node<'tree>,
+        source: &Source<'tree>,
+    ) -> Option<String> {
+        let call = source
+            .parent(callee)
+            .filter(|parent| CALLS.contains(&parent.kind()))?;
+        if self.is_member_access(callee) {
+            self.object_path(call, source)
+        } else {
+            None
+        }
+    }
+
+    fn is_member_access(&self, node: tree_sitter::Node<'_>) -> bool {
+        self.spec.member_access.contains(&node.kind()) || node.kind() == "attribute"
     }
 
     fn member_of(&self, object: &str) -> Receiver {
@@ -931,10 +996,12 @@ fn read_alias<'tree>(
 
 /// A variable, parameter or field and its types, from a match of the
 /// `binding.*` captures; `None` where nothing names a type.
+/// `method_call` gives the object path of an initializer calling a method.
 fn read_binding<'tree>(
     found: &QueryMatch<'_, 'tree>,
     capture_names: &[&str],
     source: &Source<'tree>,
+    method_call: &dyn Fn(tree_sitter::Node<'tree>) -> Option<String>,
 ) -> Option<BindingCapture> {
     let captured = |wanted: &str| {
         found
@@ -952,7 +1019,10 @@ fn read_binding<'tree>(
         None => (captured(BINDING_VALUE)?, true),
     };
     let mut types = Vec::new();
-    type_names(written, source, &[], &mut types);
+    match method_call(written).filter(|_| inferred) {
+        Some(path) => types.push(path),
+        None => type_names(written, source, &[], &mut types),
+    }
     types.retain(|name| name != ENCLOSING_TYPE);
     types.truncate(MAX_BINDING_TYPES);
     (!types.is_empty()).then(|| BindingCapture {
@@ -1021,7 +1091,7 @@ fn read_type_of<'tree>(
             function_name(captured(TYPE_OF_FUNCTION)?, source)?,
         )
     };
-    types.retain(|name| name != ENCLOSING_TYPE);
+    // `Self` is kept: the store knows which type a function belongs to.
     types.truncate(MAX_BINDING_TYPES);
     (!types.is_empty()).then(|| TypeOfCapture {
         kind,
@@ -1136,6 +1206,13 @@ fn type_names<'tree>(
     for child in node.named_children(&mut cursor) {
         type_names(child, source, transparent, out);
     }
+}
+
+/// `make` for `make<T>` or `make::<T>`, without whitespace.
+fn without_type_arguments(text: &str) -> String {
+    let name = text.split('<').next().unwrap_or_default();
+    let name: String = name.split_whitespace().collect();
+    name.trim_end_matches(':').to_owned()
 }
 
 fn push_new(out: &mut Vec<String>, name: String) {

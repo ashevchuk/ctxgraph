@@ -413,6 +413,25 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   `let store = open()?`) has the function's return type, a declared one;
   Rust's `Result` and `Option` around a return type count as what they
   hold, since `?` or `unwrap` takes it out.
+- A function named where a type is inferred means the definitions a call
+  of that name from the declaration resolves to, so a function of the same
+  name in an unrelated file lends it no return type; when the call does not
+  resolve to one meaning, every function of that name with matching
+  qualifiers counts.
+- The object of a call is kept as a path of steps: names, fields, and calls
+  with their arguments left out (`a.b().c()` is made on `a.b()`,
+  `make().run()` on `make()`); an initializer that calls a method keeps the
+  same path (`auto x = repo.find()`). Its type is worked out step by step:
+  a name has the types of its binding, a field the declared types of that
+  field of the type before it or of a type that one inherits from, a call
+  of a method the return type of that method found the same way, and a call
+  of a function the return type of the function the call resolves to; a
+  return type `Self` means the type the method belongs to. A library
+  method that gives the value it is called on or what that holds
+  (`clone`, `unwrap`, `lock`, `as_ref` and the like), where the type
+  declares no method of that name, keeps the type. A step whose
+  type is unknown leaves the call to the rules for a value. Bindings
+  initialized from one another are followed four deep, so a cycle ends.
 - Macros without a semicolon (`Q_OBJECT`, `LIB_BEGIN_NAMESPACE`, a
   `LIB_INLINE` or `LIB_DEPRECATED(...)` in front of a declaration) and Qt's
   `slots`, `signals`, `Q_PROPERTY(...)` and the types in `SIGNAL(...)` break
@@ -817,7 +836,9 @@ falls back to the hook doing the work itself (A2).
   store, the graph store, and extractors whose compiled queries and
   retained parse trees (`daemon.retained_trees` files) let an edited file
   re-parse incrementally: the edit is the changed byte range between the
-  retained and the new text, and the result is the same graph as a full
+  retained and the new text, widened to whole UTF-8 characters (the parser
+  reads characters, so a range ending inside one leaves a stale token
+  reused), and the result is the same graph as a full
   parse (tested; when the re-parsed tree has a syntax error the file is
   parsed again in full, because error recovery depends on the reused
   nodes). Session-start indexing runs in the daemon instead of a spawned

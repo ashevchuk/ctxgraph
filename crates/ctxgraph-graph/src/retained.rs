@@ -87,17 +87,24 @@ impl RetainedTrees {
 }
 
 /// The single edit turning `old` into `new`: everything between their
-/// common prefix and common suffix.
+/// common prefix and common suffix, widened to whole UTF-8 characters.
 pub(crate) fn input_edit(old: &[u8], new: &[u8]) -> InputEdit {
-    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let mut prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    // The parser reads whole characters: an edit inside one changes it.
+    while prefix > 0 && (is_continuation(old.get(prefix)) || is_continuation(new.get(prefix))) {
+        prefix -= 1;
+    }
     let room = old.len().min(new.len()) - prefix;
-    let suffix = old
+    let mut suffix = old
         .iter()
         .rev()
         .zip(new.iter().rev())
         .take(room)
         .take_while(|(a, b)| a == b)
         .count();
+    while suffix > 0 && is_continuation(old.get(old.len() - suffix)) {
+        suffix -= 1;
+    }
     let old_end = old.len() - suffix;
     let new_end = new.len() - suffix;
     InputEdit {
@@ -108,6 +115,11 @@ pub(crate) fn input_edit(old: &[u8], new: &[u8]) -> InputEdit {
         old_end_position: point_at(old, old_end),
         new_end_position: point_at(new, new_end),
     }
+}
+
+/// Whether `byte` continues a UTF-8 character rather than starting one.
+fn is_continuation(byte: Option<&u8>) -> bool {
+    byte.is_some_and(|&b| b & 0b1100_0000 == 0b1000_0000)
 }
 
 /// Row and byte column of `byte` in `text`.
@@ -127,6 +139,21 @@ fn point_at(text: &[u8], byte: usize) -> Point {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_edit_covers_whole_characters() {
+        // `é` to `è` shares the first byte; `é` to `ĩ` the last.
+        let edit = input_edit("aé b".as_bytes(), "aè b".as_bytes());
+        assert_eq!(
+            (edit.start_byte, edit.old_end_byte, edit.new_end_byte),
+            (1, 3, 3)
+        );
+        let edit = input_edit("aé".as_bytes(), "aĩ".as_bytes());
+        assert_eq!(
+            (edit.start_byte, edit.old_end_byte, edit.new_end_byte),
+            (1, 3, 3)
+        );
+    }
 
     #[test]
     fn the_edit_spans_only_what_changed() {

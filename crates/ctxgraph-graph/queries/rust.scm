@@ -81,8 +81,13 @@
 
 (let_declaration
   pattern: (identifier) @binding.name
-  value: (call_expression
-    function: (identifier) @binding.value))
+  value: [
+    (call_expression
+      function: [(identifier) (field_expression)] @binding.value)
+    (try_expression
+      (call_expression
+        function: (field_expression) @binding.value))
+  ])
 
 (let_declaration
   pattern: (identifier) @binding.name
@@ -102,3 +107,9 @@
 (type_item
   name: (type_identifier) @type_of.alias
   type: (_) @type_of.type)
+
+; Type parameters, which name no type outside their item.
+(_
+  type_parameters: (type_parameters
+    (type_parameter
+      name: (type_identifier) @name))) @local.type

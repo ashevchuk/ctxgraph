@@ -1326,7 +1326,7 @@ class Suite:
         [
             "store field of \"Suite\": Store",
             "log in \"Suite.__init__\": Log",
-            "client field of \"Suite\": api.Client (inferred)",
+            "client field of \"Suite\": api.Client() (inferred)",
             "count field of \"Suite\": Counter",
             "found in \"Suite.run\": find (inferred)",
         ]
@@ -1394,7 +1394,7 @@ void Holder::flush() {
             "write self.log_ value",
             "c a.b value",
             "make - name_or_member",
-            "run - value",
+            "run make() value",
         ]
     );
     let python = "\
@@ -1464,7 +1464,11 @@ fn run() { let store = open(p)?; let other = make(); }
 ";
     assert_eq!(
         type_of_in("rust", "a.rs", rust),
-        ["alias Shared Store", "returns open Store"]
+        [
+            "alias Shared Store",
+            "returns open Store",
+            "returns Store::new Self"
+        ]
     );
     assert_eq!(
         bindings_in("rust", "a.rs", rust),
@@ -1489,5 +1493,23 @@ async function run() { const store = await load(); }
             "returns load Store",
             "returns Page.view View",
         ]
+    );
+}
+
+#[test]
+fn rust_type_parameters_are_not_types() {
+    let rust = "\
+pub struct Registry<T> { items: Vec<T> }
+impl<T: ?Sized> Registry<T> {
+    pub fn build(&self) -> Box<T> { todo!() }
+    pub fn first(&self) -> Result<T, Error> { todo!() }
+}
+fn make<U: Default>(seed: U) -> U { let copy: U = seed; copy }
+fn open() -> Store { Store }
+";
+    assert_eq!(type_of_in("rust", "a.rs", rust), ["returns open Store"]);
+    assert_eq!(
+        bindings_in("rust", "a.rs", rust),
+        ["items field of \"Registry\": Vec"]
     );
 }
