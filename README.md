@@ -36,16 +36,16 @@ itself makes no network connections (a plugin can, only if granted).
 - **Serves both through MCP** (`ctxgraph mcp`), so the agent retrieves
   hidden lines and queries the graph as tools.
 - **Stays fast.** A per-user daemon keeps compiled patterns, open databases
-  and parse trees warm; hooks hand it their work and fall back to doing it
-  themselves when it is absent or slow. Measured budgets are in
+  and parse trees warm; hooks start it on demand, hand it their work and
+  fall back to doing it themselves when it is absent or slow
+  (`ctxgraph daemon status|stop`). Measured budgets are in
   [docs/benchmarks.md](docs/benchmarks.md).
 - **Is extensible.** Classifiers, selectors, policies, languages and graph
   enrichers can be added as sandboxed WebAssembly components or as
   programs in any language speaking JSON-RPC; most behavior is also
   configurable without code (declarative classifiers, policy rules).
-- **Imports graphify.** An adapter brings
-  graphify's inferred edges, concepts and documents into the graph, with
-  their confidence scores.
+- **Imports graphify.** An adapter brings graphify's inferred edges,
+  concepts and documents into the graph, with their confidence scores.
 
 ## Install
 
@@ -72,6 +72,18 @@ brings the hooks and the MCP server at once (with `ctxgraph` on `PATH`):
 claude --plugin-dir packaging/claude-code
 ```
 
+To take it out again:
+
+```sh
+ctxgraph setup --remove        # with the --scope used for setup
+claude mcp remove ctxgraph     # if the MCP server was added (same --scope)
+ctxgraph daemon stop
+```
+
+Stored outputs and code graphs stay in the data directory until deleted
+(`ctxgraph stats` prints the path); [docs/security.md](docs/security.md)
+lists what is stored where and how to remove it.
+
 ## What the agent sees
 
 A `cargo test` run that printed 24 KiB comes back as the selected lines
@@ -96,6 +108,7 @@ The full output stays available, from the shell or the MCP tools:
 ```sh
 ctxgraph search "rejects_garbage" --source 1
 ctxgraph show 1 --lines 260-300
+ctxgraph stats                     # what the project's database holds, and where
 ctxgraph purge --this-project
 ```
 
@@ -116,15 +129,24 @@ Each agent session starts a background index of its project (the
 files the agent edits are re-extracted as it goes. `ctxgraph index` does
 the same by hand.
 
-Calls and imports across files are resolved by name to the nearest
-definitions. A call on a variable, parameter or field whose type is
-written in its declaration (`Store store; store.save()`) links to that
-type's member, and makes no edge if the type is a library's. A name with
-too many candidates is reported as ambiguous rather than guessed, and so is
-a call like `items.len()` on a value of unknown type, which more likely
-means a library type than the project's own `len`
-(`graph.library_methods`). Each edge says how it was established, for
-example `calls (inferred 0.80 by graphify)`.
+References are resolved when the graph is queried:
+
+- A name links to the nearest definitions the referring file can see. In C
+  and C++ these are the definitions in the files it includes, and `static`
+  or anonymous-namespace definitions stay within their own file and the
+  files including it. A local variable or parameter hides a function of
+  its name.
+- A call on a variable, parameter or field links to a member of its type.
+  The type comes from the declaration, a constructor or factory in the
+  initializer, a call chain (`repo.find().items`), or the collection or map
+  a loop goes over (`for item in &self.items`). A library type, built-in
+  types such as `str` included, makes no edge.
+- A name with too many candidates is reported as ambiguous rather than
+  guessed, and so is a call like `items.len()` on a value of unknown type,
+  which more likely means a library type than the project's own `len`
+  (`graph.library_methods`).
+- Each edge says how it was established, for example
+  `calls (inferred 0.80 by graphify)`.
 
 ## After a compaction
 
@@ -163,15 +185,17 @@ are done: output trimming, the code graph, MCP, the daemon, WASM plugins,
 process plugins and graph enrichers. CI builds and tests on Linux, macOS
 and Windows. Of phase 7, the journal after a context compaction and the
 parts of a project are done, and the default trimming rules and the graph
-were corrected from recorded sessions and real projects. Codex and Gemini
-CLI as hosts, and Java, Perl and shell as languages, are postponed until
-the existing parts hold up in daily use.
+were corrected from recorded sessions and real projects. Open: on an NVMe
+disk, a 1 MB trim in the hook's own process and an edit through the daemon
+take longer than their budgets ([benchmarks](docs/benchmarks.md)). Codex
+and Gemini CLI as hosts, and Java, Perl and shell as languages, are
+postponed until the existing parts hold up in daily use.
 
 ## Development
 
 ```sh
 cargo test --workspace
-cargo bench -p ctxgraph-cli --bench hook_process   # fails over budget
+cargo bench -p ctxgraph-cli --bench hook_process   # exits non-zero when a budget is missed
 ```
 
 The tests build the guest plugins in `plugins/` for WebAssembly, so they
