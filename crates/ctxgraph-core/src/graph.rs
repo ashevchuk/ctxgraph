@@ -349,6 +349,9 @@ pub struct FileGraph {
     pub references: Vec<Reference>,
     pub bindings: Vec<Binding>,
     pub type_of: Vec<TypeOf>,
+    /// Definitions visible only in this file and the files including it
+    /// (C and C++ internal linkage).
+    pub file_local: Vec<NodeId>,
 }
 
 /// What a type alias stands for, or what a function returns.
@@ -538,24 +541,28 @@ pub fn binding_for<'b>(
         if binding.is_field {
             let owner = last_part(&binding.scope);
             if encloses(&binding.scope, site.scope) && !binding.scope.is_empty() {
-                Some((3, binding.scope.len()))
+                Some((4, binding.scope.len()))
             } else if parts.contains(&owner) {
-                Some((2, 0))
+                Some((3, 0))
             } else if site
                 .enclosing
                 .iter()
                 .any(|q| q.bases.iter().any(|b| b == owner))
             {
-                Some((1, 0))
+                Some((2, 0))
             } else {
                 None
             }
-        } else if fields_only || path != site.path || !encloses(&binding.scope, site.scope) {
+        } else if fields_only || !encloses(&binding.scope, site.scope) {
             None
+        } else if path != site.path {
+            // A top-level name of a file the referring one imports.
+            let imported = site.imported.is_some_and(|files| files.contains(path));
+            (binding.scope.is_empty() && imported).then_some((0, 0))
         } else if binding.scope.is_empty() {
-            Some((0, 0))
+            Some((1, 0))
         } else {
-            Some((4, binding.scope.len()))
+            Some((5, binding.scope.len()))
         }
     };
     bindings
@@ -707,8 +714,8 @@ pub struct ReferenceRules {
     pub library_methods: BTreeSet<String>,
 }
 
-/// Methods of the standard collections, strings, iterators and files of the
-/// built-in languages, and of the DOM.
+/// Methods of the standard collections, strings, iterators, files and output
+/// streams of the built-in languages, and of the DOM.
 pub const LIBRARY_METHODS: &[&str] = &[
     "len",
     "size",
@@ -828,6 +835,9 @@ pub const LIBRARY_METHODS: &[&str] = &[
     "read",
     "write",
     "flush",
+    "print",
+    "println",
+    "printf",
     "seek",
     "encode",
     "decode",
@@ -918,6 +928,12 @@ pub struct AmbiguousReference {
     pub reason: Ambiguity,
 }
 
+/// A set of files one file imports, directly or not.
+pub trait ImportedFiles: std::fmt::Debug {
+    /// Whether the file at the stored `path` is in the set.
+    fn contains(&self, path: &std::path::Path) -> bool;
+}
+
 /// Where a reference stands and how it is written.
 #[derive(Debug, Clone, Copy)]
 pub struct ReferenceSite<'a> {
@@ -934,6 +950,10 @@ pub struct ReferenceSite<'a> {
     pub enclosing: &'a [&'a Qualifier],
     /// For a call on a value, the types it was declared with.
     pub types: &'a [ValueType<'a>],
+    /// The files the referring file imports, directly or through the files
+    /// those import; `None` where they are not known, which hides the
+    /// definitions local to other files.
+    pub imported: Option<&'a dyn ImportedFiles>,
 }
 
 /// What stands before a qualified name, and what the project knows of it.
@@ -1045,12 +1065,22 @@ pub struct Candidate {
     /// Qualified name of the module it is a member of: in a JavaScript
     /// object, reached through the object's name.
     pub in_module: Option<String>,
+    /// Visible only in its own file and the files including it.
+    pub file_local: bool,
 }
 
 impl Candidate {
     /// A local function can be handed out, so only a reference that is known
     /// not to be made on a value rules it out.
     fn is_visible_from(&self, site: &ReferenceSite<'_>) -> bool {
+        if self.file_local
+            && self.node.path != site.path
+            && !site
+                .imported
+                .is_some_and(|files| files.contains(&self.node.path))
+        {
+            return false;
+        }
         // A Rust `use` makes a module's member a name of its own.
         let reached_by_name_only = !self.node.qualified_name.contains("::");
         if let Some(module) = &self.in_module
@@ -1229,6 +1259,13 @@ pub fn resolve_reference<'a>(
             _ => qualifier.narrow(&mut possible),
         }
     }
+    let by_name = matches!(
+        site.receiver,
+        Receiver::Name | Receiver::NameOrMember | Receiver::None
+    );
+    if let Some(imported) = site.imported.filter(|_| by_name) {
+        narrow_to_imported_files(&mut possible, site.path, imported);
+    }
     if matches!(site.receiver, Receiver::NameOrMember | Receiver::Enclosing) {
         narrow_to_own_members(&mut possible, site);
     }
@@ -1279,6 +1316,49 @@ pub fn resolve_reference<'a>(
         };
     }
     Resolution::Unresolved
+}
+
+/// Keeps the definitions in the referring file and the files it imports,
+/// where some lie there and some do not. A definition elsewhere stays if it
+/// has the qualified name of one kept, and either shares its file stem or
+/// no other file of its own stem declares it: `impl.cpp` defining what the
+/// included `api.h` declares stays, `two.cpp` beside its own `two.h` does
+/// not.
+fn narrow_to_imported_files(
+    candidates: &mut Vec<&Candidate>,
+    from: &std::path::Path,
+    imported: &dyn ImportedFiles,
+) {
+    let seen: Vec<bool> = candidates
+        .iter()
+        .map(|c| c.node.path.as_os_str() == from.as_os_str() || imported.contains(&c.node.path))
+        .collect();
+    let mut inside: Vec<&Candidate> = Vec::new();
+    let mut outside: Vec<&Candidate> = Vec::new();
+    for (&candidate, &seen) in candidates.iter().zip(&seen) {
+        if seen {
+            inside.push(candidate);
+        } else {
+            outside.push(candidate);
+        }
+    }
+    if inside.is_empty() || outside.is_empty() {
+        return;
+    }
+    let same_stem =
+        |a: &Candidate, b: &Candidate| a.node.path.file_stem() == b.node.path.file_stem();
+    let defines_kept = |c: &Candidate| {
+        let kept = |k: &&Candidate| k.node.qualified_name == c.node.qualified_name;
+        let declared_apart = outside.iter().any(|o| {
+            o.node.qualified_name == c.node.qualified_name
+                && o.node.path != c.node.path
+                && same_stem(o, c)
+        });
+        inside.iter().any(|k| kept(k) && same_stem(k, c))
+            || (inside.iter().any(kept) && !declared_apart)
+    };
+    let mut seen = seen.into_iter();
+    candidates.retain(|c| seen.next().unwrap_or(false) || defines_kept(c));
 }
 
 /// The directory of a stored path, which is project-relative with `/`
@@ -1377,6 +1457,7 @@ mod tests {
             qualifier: None,
             enclosing: &[],
             types: &[],
+            imported: None,
         };
         resolve_reference(&site, candidates.leak(), rules)
     }
@@ -1386,6 +1467,7 @@ mod tests {
             node,
             local_to: None,
             in_module: None,
+            file_local: false,
         }
     }
 
@@ -1442,6 +1524,7 @@ mod tests {
             qualifier,
             enclosing: &enclosing.iter().collect::<Vec<_>>(),
             types: &[],
+            imported: None,
         };
         match resolve_reference(&site, candidates, &ReferenceRules::default()) {
             Resolution::Unresolved => Vec::new(),
@@ -1493,6 +1576,7 @@ mod tests {
             qualifier: None,
             enclosing: &[],
             types: &types,
+            imported: None,
         };
         match resolve_reference(&site, candidates, &ReferenceRules::default()) {
             Resolution::Unresolved => None,
@@ -1646,6 +1730,7 @@ mod tests {
                 qualifier: None,
                 enclosing: &enclosing,
                 types: &[],
+                imported: None,
             };
             let found = binding_for(bindings.iter().map(|(p, b)| (*p, b)), object, &site);
             found.map(|(_, b)| b.types[0].clone())
@@ -1879,6 +1964,17 @@ mod tests {
             called("main.rs", "run", Receiver::Name, None, &rust),
             ["lib.rs#inner::helper"]
         );
+    }
+
+    #[test]
+    fn a_definition_local_to_its_file_is_hidden_where_imports_are_unknown() {
+        let candidates = [Candidate {
+            file_local: true,
+            ..item("a.cpp", NodeKind::Function, "run")
+        }];
+        let call = |path| called(path, "load", Receiver::NameOrMember, None, &candidates);
+        assert_eq!(call("a.cpp"), ["a.cpp#run"]);
+        assert_eq!(call("b.cpp"), Vec::<String>::new());
     }
 
     #[test]

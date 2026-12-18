@@ -1,16 +1,17 @@
 //! [`GraphStore`] on SQLite, in the same database file as the outputs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use ctxgraph_core::graph::{
     AmbiguousReference, Binding, CALL_STEP, Candidate, Confidence, Direction, ENCLOSING_FIELD,
-    Edge, EdgeKind, FileGraph, FileLink, FileLinks, FileRecord, GraphOverview, GraphStats, Node,
-    NodeId, NodeKind, Qualifier, Receiver, ReferenceRules, ReferenceSite, Resolution, Score, Span,
-    Step, TypeOf, TypeOfKind, ValueType, binding_for, expand_types, last_part, resolve_reference,
-    same_tail, steps,
+    Edge, EdgeKind, FileGraph, FileLink, FileLinks, FileRecord, GraphOverview, GraphStats,
+    ImportedFiles, Node, NodeId, NodeKind, Qualifier, Receiver, ReferenceRules, ReferenceSite,
+    Resolution, Score, Span, Step, TypeOf, TypeOfKind, ValueType, binding_for, expand_types,
+    last_part, resolve_reference, same_tail, steps,
 };
 use ctxgraph_core::traits::GraphStore;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -36,7 +37,136 @@ const ENRICHMENT_KIND: &str = "enrichment";
 /// the project root can start with.
 const ENRICHMENT_PATH_PREFIX: &str = "/enrichment/";
 
+/// The files each file imports, numbered as the resolver meets them.
+#[derive(Default)]
+struct ImportGraph {
+    ids: FxHashMap<OsString, u32>,
+    paths: Vec<PathBuf>,
+    /// By file: the files its imports resolve to.
+    direct: Vec<Option<Rc<[u32]>>>,
+    /// By file: the files it imports, directly or not, as a bit set.
+    closures: Vec<Option<Vec<u64>>>,
+}
+
+impl ImportGraph {
+    fn id(&mut self, path: &Path) -> u32 {
+        if let Some(&id) = self.ids.get(path.as_os_str()) {
+            return id;
+        }
+        let id = u32::try_from(self.paths.len()).expect("fewer than 2^32 files");
+        self.ids.insert(path.as_os_str().to_owned(), id);
+        self.direct.push(None);
+        self.closures.push(None);
+        self.paths.push(path.to_path_buf());
+        id
+    }
+
+    fn closure(&self, file: u32) -> Option<ImportedSet<'_>> {
+        Some(ImportedSet {
+            ids: &self.ids,
+            bits: self.closures.get(file as usize)?.as_ref()?,
+        })
+    }
+}
+
+/// The files one file imports, directly or not.
+#[derive(Debug)]
+struct ImportedSet<'g> {
+    ids: &'g FxHashMap<OsString, u32>,
+    bits: &'g [u64],
+}
+
+impl ImportedSet<'_> {
+    fn has(&self, file: u32) -> bool {
+        has_bit(self.bits, file)
+    }
+}
+
+impl ImportedFiles for ImportedSet<'_> {
+    fn contains(&self, path: &Path) -> bool {
+        self.ids
+            .get(path.as_os_str())
+            .is_some_and(|&id| has_bit(self.bits, id))
+    }
+}
+
+/// `FxHash`, as rustc uses it. File paths are hashed for every candidate of
+/// every reference, where `SipHash`'s resistance to chosen keys buys
+/// nothing: the keys are the project's own paths.
+#[derive(Default)]
+struct FxHasher(u64);
+
+const FX_MULTIPLIER: u64 = 0x517c_c1b7_2722_0a95;
+const FX_ROTATION: u32 = 5;
+
+impl std::hash::Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.0 = (self.0.rotate_left(FX_ROTATION) ^ u64::from_le_bytes(word))
+                .wrapping_mul(FX_MULTIPLIER);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+
+const BITS_PER_WORD: u32 = u64::BITS;
+
+/// Sets bit `id`; whether it was clear.
+fn insert_bit(bits: &mut Vec<u64>, id: u32) -> bool {
+    let word = (id / BITS_PER_WORD) as usize;
+    let mask = 1 << (id % BITS_PER_WORD);
+    if bits.len() <= word {
+        bits.resize(word + 1, 0);
+    }
+    let clear = bits[word] & mask == 0;
+    bits[word] |= mask;
+    clear
+}
+
+fn has_bit(bits: &[u64], id: u32) -> bool {
+    bits.get((id / BITS_PER_WORD) as usize)
+        .is_some_and(|word| word & (1 << (id % BITS_PER_WORD)) != 0)
+}
+
+fn union_bits(bits: &mut Vec<u64>, other: &[u64]) {
+    if bits.len() < other.len() {
+        bits.resize(other.len(), 0);
+    }
+    for (word, more) in bits.iter_mut().zip(other) {
+        *word |= more;
+    }
+}
+
+/// Whether what `path` imports decides among `candidates` for a reference
+/// made from there: a name with definitions in several files, or a
+/// definition local to another file.
+fn depends_on_imports(receiver: Receiver, candidates: &[Candidate], path: &Path) -> bool {
+    let by_name = matches!(
+        receiver,
+        Receiver::Name | Receiver::NameOrMember | Receiver::None
+    );
+    let first = candidates.first().map(|c| c.node.path.as_os_str());
+    let spread = candidates
+        .iter()
+        .any(|c| Some(c.node.path.as_os_str()) != first);
+    let hidden = candidates
+        .iter()
+        .any(|c| c.file_local && c.node.path != path);
+    by_name && spread || hidden
+}
+
+/// `refs.kind` of an import.
+const IMPORTS: &str = "imports";
+
 /// A row of `refs` and the file it is in.
+#[derive(Clone)]
 struct StoredReference {
     source: String,
     name: String,
@@ -146,6 +276,8 @@ trait Definitions {
     fn type_of(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<StoredTypeOf>>;
     /// Definitions named `name`, as references resolve to them.
     fn candidates_named(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<Candidate>>;
+    /// The imports `path` makes.
+    fn imports(&self, path: &Path) -> ctxgraph_core::Result<Vec<StoredReference>>;
 }
 
 /// A row of `type_of` and the file it is in.
@@ -227,6 +359,19 @@ impl Definitions for SqliteGraphStore {
     fn candidates_named(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<Candidate>> {
         self.candidates(name, family)
     }
+
+    fn imports(&self, path: &Path) -> ctxgraph_core::Result<Vec<StoredReference>> {
+        let sql = format!(
+            "SELECT {} FROM refs r JOIN files rf ON rf.id = r.file_id
+             WHERE rf.path = ?1 AND r.kind = '{IMPORTS}'",
+            StoredReference::COLUMNS
+        );
+        let mut stmt = self.conn.prepare_cached(&sql).map_err(storage_error)?;
+        let rows = stmt
+            .query_map([path_text(path)], |row| StoredReference::from_row(row, 0))
+            .map_err(storage_error)?;
+        rows.collect::<Result<_, _>>().map_err(storage_error)
+    }
 }
 
 /// Every definition of the project, for queries that need them all.
@@ -239,6 +384,8 @@ struct AllDefinitions {
     bindings: HashMap<(String, String), Vec<StoredBinding>>,
     /// By name and language family.
     type_of: HashMap<(String, String), Vec<StoredTypeOf>>,
+    /// By the importing file.
+    imports: HashMap<PathBuf, Vec<StoredReference>>,
 }
 
 impl Definitions for AllDefinitions {
@@ -273,6 +420,10 @@ impl Definitions for AllDefinitions {
         let found = self.candidates.get(&(name.to_owned(), family.to_owned()));
         Ok(found.cloned().unwrap_or_default())
     }
+
+    fn imports(&self, path: &Path) -> ctxgraph_core::Result<Vec<StoredReference>> {
+        Ok(self.imports.get(path).cloned().unwrap_or_default())
+    }
 }
 
 /// Resolves references, remembering what the project knows of each name.
@@ -284,6 +435,7 @@ struct Resolver<'a, D> {
     /// `Self` replaced by the type it means.
     type_of: Names<Rc<Vec<StoredTypeOf>>>,
     candidates: Names<Vec<Candidate>>,
+    imports: ImportGraph,
     /// The types of each binding, by file, scope, name and whether a field.
     expanded: HashMap<(PathBuf, String, String, bool), ValueTypes>,
 }
@@ -365,33 +517,59 @@ fn push_new(out: &mut Vec<String>, found: Vec<String>) {
 /// The bindings of one name, by where they can be seen from.
 struct NamedBindings {
     rows: Vec<StoredBinding>,
-    /// Locals and top-level names, seen only from their own file.
+    /// Locals and top-level names, seen from their own file.
     by_path: HashMap<PathBuf, Vec<usize>>,
+    /// Top-level names, also seen from the files importing theirs, with
+    /// the number of their file in [`ImportGraph`].
+    top_level: Vec<(usize, u32)>,
     fields: Vec<usize>,
 }
 
 impl NamedBindings {
-    fn new(rows: Vec<StoredBinding>) -> Self {
+    fn new(rows: Vec<StoredBinding>, imports: &mut ImportGraph) -> Self {
         let mut by_path: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+        let mut top_level = Vec::new();
         let mut fields = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             if row.binding.is_field {
                 fields.push(index);
             } else {
                 by_path.entry(row.path.clone()).or_default().push(index);
+                if row.binding.scope.is_empty() {
+                    top_level.push((index, imports.id(&row.path)));
+                }
             }
         }
         Self {
             rows,
             by_path,
+            top_level,
             fields,
         }
     }
 
-    /// Those that can be seen from `path`.
-    fn seen_from(&self, path: &Path) -> impl Iterator<Item = (&Path, &Binding)> {
+    /// Whether some top-level names lie in files other than `path`.
+    fn top_level_outside(&self, path: &Path) -> bool {
+        self.top_level
+            .iter()
+            .any(|&(index, _)| self.rows[index].path != path)
+    }
+
+    /// Those that can be seen from `path`, which imports `imported`.
+    fn seen_from<'s>(
+        &'s self,
+        path: &'s Path,
+        imported: Option<&'s ImportedSet<'s>>,
+    ) -> impl Iterator<Item = (&'s Path, &'s Binding)> {
         let local = self.by_path.get(path).into_iter().flatten();
-        local.chain(&self.fields).map(|&index| {
+        let elsewhere = self
+            .top_level
+            .iter()
+            .filter(move |&&(index, file)| {
+                imported.is_some_and(|set| set.has(file)) && self.rows[index].path != path
+            })
+            .map(|(index, _)| index);
+        local.chain(elsewhere).chain(&self.fields).map(|&index| {
             let row = &self.rows[index];
             (row.path.as_path(), &row.binding)
         })
@@ -407,8 +585,94 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             bindings: Names::default(),
             type_of: Names::default(),
             candidates: Names::default(),
+            imports: ImportGraph::default(),
             expanded: HashMap::new(),
         }
+    }
+
+    /// The number of `path` in `imports`, its imports followed, where
+    /// they are `needed`.
+    fn imported_for(
+        &mut self,
+        path: &Path,
+        needed: bool,
+        family: &str,
+    ) -> ctxgraph_core::Result<Option<u32>> {
+        if !needed {
+            return Ok(None);
+        }
+        let file = self.imports.id(path);
+        self.follow_imports(file, family)?;
+        Ok(Some(file))
+    }
+
+    /// Records the files `file` imports, directly or through the files
+    /// those import.
+    fn follow_imports(&mut self, file: u32, family: &str) -> ctxgraph_core::Result<()> {
+        if self.imports.closures[file as usize].is_some() {
+            return Ok(());
+        }
+        let mut found = Vec::new();
+        let mut unvisited = vec![file];
+        while let Some(current) = unvisited.pop() {
+            for &target in self.direct_imports(current, family)?.iter() {
+                if !insert_bit(&mut found, target) {
+                    continue;
+                }
+                match &self.imports.closures[target as usize] {
+                    Some(followed) => union_bits(&mut found, followed),
+                    None => unvisited.push(target),
+                }
+            }
+        }
+        self.imports.closures[file as usize] = Some(found);
+        Ok(())
+    }
+
+    /// The files the imports of `file` resolve to.
+    fn direct_imports(&mut self, file: u32, family: &str) -> ctxgraph_core::Result<Rc<[u32]>> {
+        if let Some(found) = &self.imports.direct[file as usize] {
+            return Ok(Rc::clone(found));
+        }
+        let path = self.imports.paths[file as usize].clone();
+        let mut targets = Vec::new();
+        for import in self.definitions.imports(&path)? {
+            let Some(written) = import.qualifier.as_deref() else {
+                continue;
+            };
+            if self.candidates.get(&import.name, family).is_none() {
+                let candidates = self.definitions.candidates_named(&import.name, family)?;
+                self.candidates.insert(&import.name, family, candidates);
+            }
+            let candidates = self
+                .candidates
+                .get(&import.name, family)
+                .map_or(&[][..], Vec::as_slice);
+            let target = Qualifier {
+                name: written.to_owned(),
+                definitions: Vec::new(),
+                bases: Vec::new(),
+            };
+            let site = ReferenceSite {
+                path: &path,
+                scope: "",
+                kind: &import.kind,
+                receiver: Receiver::File,
+                qualifier: Some(&target),
+                enclosing: &[],
+                types: &[],
+                imported: None,
+            };
+            if let Resolution::Targets(nodes) = resolve_reference(&site, candidates, self.rules) {
+                targets.extend(nodes.iter().map(|node| node.path.clone()));
+            }
+        }
+        let found: Rc<[u32]> = targets
+            .iter()
+            .map(|target| self.imports.id(target))
+            .collect();
+        self.imports.direct[file as usize] = Some(Rc::clone(&found));
+        Ok(found)
     }
 
     fn resolve<'c>(
@@ -438,6 +702,10 @@ impl<'a, D: Definitions> Resolver<'a, D> {
         for written in &types {
             self.learn(type_name(written), family)?;
         }
+        let path = Path::new(&reference.path);
+        let needed = depends_on_imports(reference.receiver, candidates, path);
+        let imported = self.imported_for(path, needed, family)?;
+        let imported = imported.and_then(|file| self.imports.closure(file));
         let known = |name: &str| self.known.get(name, family);
         let enclosing: Vec<&Qualifier> = reference.enclosing_names().filter_map(known).collect();
         let types: Vec<ValueType<'_>> = types
@@ -458,6 +726,7 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             qualifier: reference.qualifier().and_then(known),
             enclosing: &enclosing,
             types: &types,
+            imported: imported.as_ref().map(|set| set as &dyn ImportedFiles),
         };
         Ok(resolve_reference(&site, candidates, self.rules))
     }
@@ -656,6 +925,17 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             let found = self.definitions.candidates_named(name, family)?;
             self.candidates.insert(name, family, found);
         }
+        let receiver = if qualifier.is_some() {
+            Receiver::None
+        } else {
+            Receiver::NameOrMember
+        };
+        let needed = self
+            .candidates
+            .get(name, family)
+            .is_some_and(|found| depends_on_imports(receiver, found, place.path));
+        let imported = self.imported_for(place.path, needed, family)?;
+        let imported = imported.and_then(|file| self.imports.closure(file));
         let known = |name: &str| self.known.get(name, family);
         let enclosing: Vec<&Qualifier> = scope_parts(place.scope).filter_map(known).collect();
         let candidates = self
@@ -666,14 +946,11 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             path: place.path,
             scope: place.scope,
             kind: &EdgeKind::Calls,
-            receiver: if qualifier.is_some() {
-                Receiver::None
-            } else {
-                Receiver::NameOrMember
-            },
+            receiver,
             qualifier: qualifier.and_then(known),
             enclosing: &enclosing,
             types: &[],
+            imported: imported.as_ref().map(|set| set as &dyn ImportedFiles),
         };
         Ok(match resolve_reference(&site, candidates, self.rules) {
             Resolution::Targets(nodes) => Some(
@@ -735,11 +1012,7 @@ impl<'a, D: Definitions> Resolver<'a, D> {
         family: &str,
         depth: usize,
     ) -> ctxgraph_core::Result<Vec<String>> {
-        if self.bindings.get(name, family).is_none() {
-            let found = self.definitions.bindings(name, family)?;
-            self.bindings
-                .insert(name, family, NamedBindings::new(found));
-        }
+        self.load_bindings(name, family)?;
         let Some(named) = self.bindings.get(name, family) else {
             return Ok(Vec::new());
         };
@@ -834,14 +1107,16 @@ impl<'a, D: Definitions> Resolver<'a, D> {
         family: &str,
     ) -> ctxgraph_core::Result<Option<(PathBuf, Binding)>> {
         let name = object.strip_prefix(ENCLOSING_FIELD).unwrap_or(object);
-        if self.bindings.get(name, family).is_none() {
-            let found = self.definitions.bindings(name, family)?;
-            self.bindings
-                .insert(name, family, NamedBindings::new(found));
-        }
+        self.load_bindings(name, family)?;
         for part in scope_parts(place.scope) {
             self.learn(part, family)?;
         }
+        let needed = self
+            .bindings
+            .get(name, family)
+            .is_some_and(|named| named.top_level_outside(place.path));
+        let file = self.imported_for(place.path, needed, family)?;
+        let imported = file.and_then(|file| self.imports.closure(file));
         let known = |name: &str| self.known.get(name, family);
         let enclosing: Vec<&Qualifier> = scope_parts(place.scope).filter_map(known).collect();
         let site = ReferenceSite {
@@ -852,12 +1127,23 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             qualifier: None,
             enclosing: &enclosing,
             types: &[],
+            imported: imported.as_ref().map(|set| set as &dyn ImportedFiles),
         };
         let Some(named) = self.bindings.get(name, family) else {
             return Ok(None);
         };
-        let found = binding_for(named.seen_from(site.path), object, &site);
+        let found = binding_for(named.seen_from(site.path, imported.as_ref()), object, &site);
         Ok(found.map(|(path, binding)| (path.to_owned(), binding.clone())))
+    }
+
+    /// Makes sure `bindings` has `name`.
+    fn load_bindings(&mut self, name: &str, family: &str) -> ctxgraph_core::Result<()> {
+        if self.bindings.get(name, family).is_none() {
+            let found = self.definitions.bindings(name, family)?;
+            let named = NamedBindings::new(found, &mut self.imports);
+            self.bindings.insert(name, family, named);
+        }
+        Ok(())
     }
 
     /// Makes sure `known` has `name`.
@@ -969,7 +1255,8 @@ impl SqliteGraphStore {
     /// Definitions named `name` in files of language family `family`.
     fn candidates(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<Candidate>> {
         let sql = format!(
-            "SELECT {NODE_COLUMNS}, {LOCAL_TO}, {IN_MODULE} FROM nodes n JOIN files f ON f.id = n.file_id
+            "SELECT {NODE_COLUMNS}, {LOCAL_TO}, {IN_MODULE}, n.file_local
+             FROM nodes n JOIN files f ON f.id = n.file_id
              WHERE n.name = ?1 AND {} = ?2
              ORDER BY f.path, n.start_line, n.qualified_name",
             self.family("f")
@@ -1190,6 +1477,27 @@ impl SqliteGraphStore {
         Ok(found)
     }
 
+    /// Every import, by the importing file.
+    fn all_imports(&self) -> ctxgraph_core::Result<HashMap<PathBuf, Vec<StoredReference>>> {
+        let sql = format!(
+            "SELECT {} FROM refs r JOIN files rf ON rf.id = r.file_id WHERE r.kind = '{IMPORTS}'",
+            StoredReference::COLUMNS
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(storage_error)?;
+        let rows = stmt
+            .query_map([], |row| StoredReference::from_row(row, 0))
+            .map_err(storage_error)?;
+        let mut found: HashMap<PathBuf, Vec<StoredReference>> = HashMap::new();
+        for row in rows {
+            let import = row.map_err(storage_error)?;
+            found
+                .entry(PathBuf::from(&import.path))
+                .or_default()
+                .push(import);
+        }
+        Ok(found)
+    }
+
     /// Every alias and return type, by name and language family.
     fn all_type_of(&self) -> ctxgraph_core::Result<HashMap<(String, String), Vec<StoredTypeOf>>> {
         let sql = format!(
@@ -1266,7 +1574,7 @@ impl SqliteGraphStore {
         {
             let mut containers = self.containers()?;
             let sql = format!(
-                "SELECT {NODE_COLUMNS}, {} FROM nodes n JOIN files f ON f.id = n.file_id
+                "SELECT {NODE_COLUMNS}, {}, n.file_local FROM nodes n JOIN files f ON f.id = n.file_id
                  ORDER BY f.path, n.start_line, n.qualified_name",
                 self.family("f")
             );
@@ -1276,16 +1584,18 @@ impl SqliteGraphStore {
                     Ok((
                         node_from_row(row)?,
                         row.get::<_, String>(NODE_COLUMN_COUNT)?,
+                        row.get::<_, bool>(NODE_COLUMN_COUNT + 1)?,
                     ))
                 })
                 .map_err(storage_error)?;
             for row in rows {
-                let (node, family) = row.map_err(storage_error)?;
+                let (node, family, file_local) = row.map_err(storage_error)?;
                 let (local_to, in_module) = containers.remove(&node.id.0).unwrap_or_default();
                 let candidate = Candidate {
                     node,
                     local_to,
                     in_module,
+                    file_local,
                 };
                 let node = &candidate.node;
                 if node.kind != NodeKind::File {
@@ -1302,6 +1612,7 @@ impl SqliteGraphStore {
             bases: self.bases()?,
             bindings: self.all_bindings()?,
             type_of: self.all_type_of()?,
+            imports: self.all_imports()?,
         };
         let mut resolver = Resolver::new(&definitions, &self.rules);
         let sql = format!(
@@ -1726,6 +2037,42 @@ impl GraphStore for SqliteGraphStore {
     }
 }
 
+/// Stores the nodes of `graph`, as [`insert_graph`] does.
+fn insert_nodes(
+    tx: &rusqlite::Transaction<'_>,
+    file_id: i64,
+    graph: &FileGraph,
+    own_paths: bool,
+) -> ctxgraph_core::Result<()> {
+    let mut insert_node = tx
+        .prepare_cached(
+            "INSERT INTO nodes (id, file_id, kind, name, qualified_name,
+                                start_byte, end_byte, start_line, end_line, path,
+                                file_local)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )
+        .map_err(storage_error)?;
+    let file_local: HashSet<&NodeId> = graph.file_local.iter().collect();
+    for node in &graph.nodes {
+        insert_node
+            .execute(params![
+                node.id.0,
+                file_id,
+                node.kind.to_string(),
+                node.name,
+                node.qualified_name,
+                node.span.start_byte,
+                node.span.end_byte,
+                node.span.start_line,
+                node.span.end_line,
+                (own_paths && !node.path.as_os_str().is_empty()).then(|| path_text(&node.path)),
+                file_local.contains(&node.id),
+            ])
+            .map_err(storage_error)?;
+    }
+    Ok(())
+}
+
 /// Inserts `graph` under the `files` row `file_id`. With `own_paths`, each
 /// node's own path is stored (an enricher's nodes); otherwise nodes take
 /// their row's path.
@@ -1735,30 +2082,8 @@ fn insert_graph(
     graph: &FileGraph,
     own_paths: bool,
 ) -> ctxgraph_core::Result<()> {
+    insert_nodes(tx, file_id, graph, own_paths)?;
     {
-        let mut insert_node = tx
-            .prepare_cached(
-                "INSERT INTO nodes (id, file_id, kind, name, qualified_name,
-                                        start_byte, end_byte, start_line, end_line, path)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            )
-            .map_err(storage_error)?;
-        for node in &graph.nodes {
-            insert_node
-                .execute(params![
-                    node.id.0,
-                    file_id,
-                    node.kind.to_string(),
-                    node.name,
-                    node.qualified_name,
-                    node.span.start_byte,
-                    node.span.end_byte,
-                    node.span.start_line,
-                    node.span.end_line,
-                    (own_paths && !node.path.as_os_str().is_empty()).then(|| path_text(&node.path)),
-                ])
-                .map_err(storage_error)?;
-        }
         let mut insert_edge = tx
             .prepare_cached(
                 "INSERT INTO edges (src, dst, kind, confidence, origin, file_id, score)
@@ -1852,12 +2177,14 @@ fn node_from_row(row: &Row<'_>) -> rusqlite::Result<Node> {
     })
 }
 
-/// Reads [`NODE_COLUMNS`] followed by [`LOCAL_TO`] and [`IN_MODULE`].
+/// Reads [`NODE_COLUMNS`] followed by [`LOCAL_TO`], [`IN_MODULE`] and
+/// `file_local`.
 fn candidate_from_row(row: &Row<'_>) -> rusqlite::Result<Candidate> {
     Ok(Candidate {
         node: node_from_row(row)?,
         local_to: row.get(NODE_COLUMN_COUNT)?,
         in_module: row.get(NODE_COLUMN_COUNT + 1)?,
+        file_local: row.get(NODE_COLUMN_COUNT + 2)?,
     })
 }
 

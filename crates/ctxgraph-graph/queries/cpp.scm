@@ -104,3 +104,16 @@
 (alias_declaration
   name: (type_identifier) @type_of.alias
   type: (type_descriptor) @type_of.type)
+
+; Internal linkage: an anonymous namespace, and `static` outside a class.
+(namespace_definition !name) @local.file
+
+(translation_unit
+  [(function_definition (storage_class_specifier) @_static)
+   (declaration (storage_class_specifier) @_static)] @local.file
+  (#eq? @_static "static"))
+
+(declaration_list
+  [(function_definition (storage_class_specifier) @_static)
+   (declaration (storage_class_specifier) @_static)] @local.file
+  (#eq? @_static "static"))

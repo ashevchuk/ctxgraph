@@ -52,3 +52,9 @@
 (type_definition
   type: (_) @type_of.type
   declarator: (_) @type_of.alias)
+
+; Internal linkage: `static` at the top level.
+(translation_unit
+  [(function_definition (storage_class_specifier) @_static)
+   (declaration (storage_class_specifier) @_static)] @local.file
+  (#eq? @_static "static"))

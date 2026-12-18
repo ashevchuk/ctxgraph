@@ -149,11 +149,7 @@ fn references_resolve_within_their_language_family() {
         callees("c/parser.c#parse"),
         // C and C++ form one family, but a name alone is no method of a
         // class that does not enclose the call.
-        [
-            "c/parser.c#advance",
-            "c/tok.h#tokenize",
-            "cpp/tok.hpp#text::tokenize"
-        ]
+        ["c/parser.c#advance", "c/tok.h#tokenize"]
     );
 
     let incoming = ids(queries
@@ -763,4 +759,179 @@ export class Service {
     let found = calls_of(&graph, "src/service.ts#Service.run");
     let saves: Vec<&String> = found.iter().filter(|t| t.ends_with("save")).collect();
     assert_eq!(saves, ["src/repo.ts#Row.save"], "{found:?}");
+}
+
+#[test]
+fn a_name_means_the_definitions_in_the_files_included() {
+    let graph = indexed_project(
+        "cpp",
+        &[
+            (
+                "model/types.h",
+                "\
+class Alpha { public: void run(); };
+class Beta { public: void run(); };
+",
+            ),
+            ("a/one.h", "Alpha make();\n"),
+            (
+                "a/one.cpp",
+                "#include \"one.h\"\nAlpha make() { return Alpha(); }\n",
+            ),
+            ("b/two.h", "Beta make();\n"),
+            (
+                "b/two.cpp",
+                "#include \"two.h\"\nBeta make() { return Beta(); }\n",
+            ),
+            ("app/app.h", "#include \"a/one.h\"\n"),
+            ("a/api.h", "Alpha build();\n"),
+            (
+                "a/impl.cpp",
+                "#include \"api.h\"\nAlpha build() { return Alpha(); }\n",
+            ),
+            ("b/two_build.h", "Beta build();\n"),
+            ("b/two_build.cpp", "Beta build() { return Beta(); }\n"),
+            (
+                "use/apart.cpp",
+                "#include \"a/api.h\"\nvoid apart() { build(); }\n",
+            ),
+            (
+                "use/direct.cpp",
+                "#include \"a/one.h\"\nvoid direct() { auto x = make(); x.run(); }\n",
+            ),
+            (
+                "use/through.cpp",
+                "#include \"app/app.h\"\nvoid through() { make(); }\n",
+            ),
+            ("use/none.cpp", "void none() { make(); }\n"),
+        ],
+    );
+    let makes = |caller: &str| -> Vec<String> {
+        let found = calls_of(&graph, caller);
+        found.into_iter().filter(|t| t.ends_with("make")).collect()
+    };
+    let one = ["a/one.cpp#make", "a/one.h#make"];
+    assert_eq!(makes("use/direct.cpp#direct"), one);
+    assert_eq!(makes("use/through.cpp#through"), one);
+    // No definition in what the file includes: every one still counts,
+    // too many to link.
+    assert_eq!(makes("use/none.cpp#none"), Vec::<String>::new());
+    // A definition in a file of another name stays, unless a file of its
+    // own name declares it.
+    let builds: Vec<String> = calls_of(&graph, "use/apart.cpp#apart")
+        .into_iter()
+        .filter(|t| t.ends_with("build"))
+        .collect();
+    assert_eq!(builds, ["a/api.h#build", "a/impl.cpp#build"]);
+    let found = calls_of(&graph, "use/direct.cpp#direct");
+    let runs: Vec<&String> = found.iter().filter(|t| t.ends_with("run")).collect();
+    assert_eq!(runs, ["model/types.h#Alpha::run"], "{found:?}");
+}
+
+#[test]
+fn a_name_in_the_global_namespace_is_no_method() {
+    let graph = indexed_project(
+        "cpp",
+        &[
+            (
+                "tests/vault.cpp",
+                "\
+class Vault { public: void write(int n); void close(int n); };
+void Vault::write(int n) {}
+void Vault::close(int n) {}
+",
+            ),
+            ("src/posix.h", "int close(int fd);\n"),
+            ("src/io.cpp", "void writeAll() { ::write(1); }\n"),
+            ("src/other.cpp", "void flush() { ::close(1); }\n"),
+        ],
+    );
+    assert_eq!(
+        calls_of(&graph, "src/io.cpp#writeAll"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        calls_of(&graph, "src/other.cpp#flush"),
+        ["src/posix.h#close"]
+    );
+}
+
+#[test]
+fn a_definition_with_internal_linkage_is_seen_only_where_it_is_compiled() {
+    let graph = indexed_project(
+        "cpp",
+        &[
+            (
+                "a/config.cpp",
+                "\
+namespace app {
+namespace {
+void run(int db) {}
+struct Row { void read(); };
+void Row::read() {}
+}
+static void helper() {}
+void load() { run(1); helper(); }
+}
+",
+            ),
+            (
+                "a/inline.h",
+                "static inline int twice(int x) { return 2 * x; }\n",
+            ),
+            ("a/math.h", "#include \"inline.h\"\n"),
+            (
+                "b/db.cpp",
+                "\
+#include \"a/math.h\"
+namespace app {
+void salvage() { run(1); helper(); twice(2); }
+}
+",
+            ),
+        ],
+    );
+    assert_eq!(
+        calls_of(&graph, "a/config.cpp#app::load"),
+        ["a/config.cpp#app::helper", "a/config.cpp#app::run"]
+    );
+    assert_eq!(
+        calls_of(&graph, "b/db.cpp#app::salvage"),
+        ["a/inline.h#twice"]
+    );
+}
+
+#[test]
+fn a_global_declared_in_an_included_file_has_its_type() {
+    let graph = indexed_project(
+        "cpp",
+        &[
+            (
+                "model/store.h",
+                "class Store { public: void save(); };\nextern Store store;\n",
+            ),
+            ("cache/cache.h", "class Cache { public: void save(); };\n"),
+            (
+                "app/main.cpp",
+                "#include \"model/store.h\"\nvoid run() { store.save(); }\n",
+            ),
+            (
+                "app/own.cpp",
+                "\
+#include \"model/store.h\"
+#include \"cache/cache.h\"
+Cache store;
+void own() { store.save(); }
+",
+            ),
+        ],
+    );
+    assert_eq!(
+        calls_of(&graph, "app/main.cpp#run"),
+        ["model/store.h#Store::save"]
+    );
+    assert_eq!(
+        calls_of(&graph, "app/own.cpp#own"),
+        ["cache/cache.h#Cache::save"]
+    );
 }

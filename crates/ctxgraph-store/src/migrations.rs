@@ -177,6 +177,11 @@ CREATE TABLE type_of (
 CREATE INDEX type_of_name ON type_of(name);
 CREATE INDEX type_of_file ON type_of(file_id);
 ",
+    // Definitions with C and C++ internal linkage (design 5.4); files are
+    // extracted again, as above.
+    r"
+ALTER TABLE nodes ADD COLUMN file_local INTEGER NOT NULL DEFAULT 0;
+",
 ];
 
 /// Schema version this build writes.

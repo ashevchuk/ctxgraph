@@ -11,6 +11,9 @@
 //!   match are joined, outermost first.
 //! - `@local.type` with `@name`: a type name that means nothing outside the
 //!   captured node (a C++ template parameter); references to it are dropped.
+//! - `@local.file`: the definitions inside the captured node are seen only
+//!   in their own file and the files including it (C and C++ internal
+//!   linkage).
 //! - `@name` may be qualified or carry type arguments; the qualifiers of a
 //!   definition become its prefix.
 //! - `@reference.<kind>` with `@name`: a use of a name. Kinds: `call`,
@@ -33,7 +36,7 @@ use ctxgraph_core::{Error, Result};
 use tree_sitter::{Language, Parser, Query, QueryCursor, QueryMatch, StreamingIterator};
 
 /// Bumped whenever the extraction logic changes output for the same query.
-const REVISION: u32 = 7;
+const REVISION: u32 = 9;
 /// How the built-in languages write the object a method runs on.
 const ENCLOSING_OBJECTS: &[&str] = &["self", "this", "cls"];
 /// Objects whose method is the parent's, not the enclosing type's own.
@@ -45,6 +48,7 @@ const ENCLOSING_TYPE: &str = "Self";
 /// C++'s namespace for it; nothing in it is the project's.
 const STANDARD_LIBRARY: &str = "std";
 const LOCAL_TYPE: &str = "local.type";
+const LOCAL_FILE: &str = "local.file";
 const LOCAL_ALIAS: &str = "local.alias";
 /// Captures of a variable, parameter or field and its type: `binding.name`
 /// or `binding.field` (a field set through the enclosing object), with
@@ -278,6 +282,8 @@ struct Captures {
     references: Vec<RefCapture>,
     bindings: Vec<BindingCapture>,
     type_of: Vec<TypeOfCapture>,
+    /// Byte ranges whose definitions have internal linkage.
+    file_local: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -369,7 +375,7 @@ impl Extractor for QueryExtractor {
         let captured = self.capture(self.query()?, &tree, source);
         let lines = tree.root_node().end_position().row as u64 + 1;
         self.retained.put(path, source, tree);
-        Ok(Builder::new(
+        let mut graph = Builder::new(
             path,
             self.spec.separator,
             captured.definitions,
@@ -381,7 +387,9 @@ impl Extractor for QueryExtractor {
             captured.references,
             captured.bindings,
             captured.type_of,
-        ))
+        );
+        graph.file_local = file_local_nodes(&graph.nodes, &captured.file_local);
+        Ok(graph)
     }
 }
 
@@ -396,10 +404,19 @@ impl QueryExtractor {
         let mut aliases = Vec::new();
         let mut bindings = Vec::new();
         let mut type_of = Vec::new();
+        let mut file_local = Vec::new();
 
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(query, tree.root_node(), source.bytes);
         while let Some(found) = matches.next() {
+            if let Some(local) = found
+                .captures()
+                .iter()
+                .find(|capture| names[capture.index as usize] == LOCAL_FILE)
+            {
+                file_local.push((local.node.start_byte(), local.node.end_byte()));
+                continue;
+            }
             let is_binding = found
                 .captures()
                 .iter()
@@ -474,6 +491,7 @@ impl QueryExtractor {
             references,
             bindings,
             type_of,
+            file_local,
         }
     }
 
@@ -611,7 +629,13 @@ impl QueryExtractor {
             return qualified_by(last_of_path(path).map(|node| source.text(node)));
         }
         if let Some(scopes) = qualifiers_above(name, source) {
-            return (Receiver::None, scopes.into_iter().next());
+            // `::write` names the global namespace, which holds no members.
+            let receiver = if scopes.is_empty() {
+                Receiver::Name
+            } else {
+                Receiver::None
+            };
+            return (receiver, scopes.into_iter().next());
         }
         let mut member = name;
         // `value.cast<int>()` wraps the name in a template node.
@@ -1363,6 +1387,20 @@ impl<'tree> Source<'tree> {
 enum Container {
     Definition(usize),
     Scope(usize),
+}
+
+/// The definitions lying in one of `ranges`.
+fn file_local_nodes(nodes: &[Node], ranges: &[(usize, usize)]) -> Vec<NodeId> {
+    nodes
+        .iter()
+        .filter(|node| node.kind != NodeKind::File)
+        .filter(|node| {
+            ranges
+                .iter()
+                .any(|&(start, end)| start <= node.span.start_byte && node.span.end_byte <= end)
+        })
+        .map(|node| node.id.clone())
+        .collect()
 }
 
 fn contains(outer: (usize, usize), inner: (usize, usize)) -> bool {

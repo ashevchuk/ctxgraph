@@ -822,7 +822,7 @@ fn a_qualified_name_records_its_innermost_qualifier() {
             "Box - name_or_member",
             "Value json none",
             "alone - name_or_member",
-            "global - none",
+            "global - name",
             "make Box none",
             "open index none",
             "path fs none",
@@ -1512,4 +1512,44 @@ fn open() -> Store { Store }
         bindings_in("rust", "a.rs", rust),
         ["items field of \"Registry\": Vec"]
     );
+}
+
+#[test]
+fn internal_linkage_marks_definitions_local_to_their_file() {
+    let file_local = |language: &str, path: &str, source: &str| -> Vec<String> {
+        let graph = builtin(language)
+            .unwrap()
+            .unwrap()
+            .extract(Path::new(path), source.as_bytes())
+            .unwrap();
+        let mut found: Vec<String> = graph.file_local.into_iter().map(|id| id.0).collect();
+        found.sort();
+        found
+    };
+    let cpp = "\
+namespace app {
+namespace {
+struct Row { void read(); };
+void Row::read() {}
+}
+static void helper() {}
+void open() {}
+}
+static int count(void);
+class Pool { static Pool make(); static void reset() {} };
+extern \"C\" { static void hook() {} }
+";
+    assert_eq!(
+        file_local("cpp", "a.cpp", cpp),
+        [
+            "a.cpp#app::Row",
+            "a.cpp#app::Row::read",
+            "a.cpp#app::Row::read@4",
+            "a.cpp#app::helper",
+            "a.cpp#count",
+            "a.cpp#hook",
+        ]
+    );
+    let c = "static int count(void) { return 0; }\nint total(void) { return count(); }\n";
+    assert_eq!(file_local("c", "a.c", c), ["a.c#count"]);
 }

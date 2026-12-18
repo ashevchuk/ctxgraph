@@ -335,6 +335,17 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   (a class is called to construct it), inheritance names a type, other
   kinds name anything (`EdgeKind::can_target`). "Most referenced" counts
   resolved references only.
+- Before the scopes, a name alone or qualified (not a call on a value)
+  keeps the definitions in the files the referring file imports, directly
+  or through the files those import (`#include`, `import`), and in the
+  referring file itself, when some definitions lie there and some do not.
+  A definition outside those files stays when a kept one has the same
+  qualified name and either the same file stem (`one.cpp` defining what
+  the included `one.h` declares) or no other file of the definition's own
+  stem declares it (`model.cpp` defining a class of the included
+  `window.h`), so a declaration does not cost the link to its definition,
+  while `two.cpp` beside a `two.h` that is not included goes with it. Without any definition in the imported files nothing
+  changes, since an include path the graph cannot resolve hides them.
 - Calls qualified with the standard library's namespace (`std::move` in
   C++; `std::`, `core::` and `alloc::` paths in Rust) are not references:
   they can only name the library. Files whose lines are longer than
@@ -348,7 +359,8 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   value or a module. A call on a value never names a free function in C,
   C++ and Rust, where only methods are called that way. If its name is in
   `graph.library_methods`, by default `"builtin"`: the methods of standard
-  collections, strings, iterators, files and the DOM, it is left ambiguous and `neighbors` says
+  collections, strings, iterators, files, output streams (`print`) and the
+  DOM, it is left ambiguous and `neighbors` says
   why. Over four projects (Rust, C++, Python, JavaScript) this removes 1,697
   of 29,115 resolved calls. Read one by one, about 50 of 60 removed links
   were wrong and about 53 of 60 remaining links of such calls are right.
@@ -365,13 +377,18 @@ the error log (anti-goal A2). The hook enforces its own deadline.
 - A definition local to a function is visible only inside that function,
   except to calls made on a value, which may have got it from there. C and
   C++ have no local functions: one is a class the parser misread, and stays
-  visible. Among
+  visible. A C or C++ definition with internal linkage, declared `static`
+  outside a class or inside an anonymous namespace, is visible only in its
+  own file and in the files that include it, directly or not
+  (`FileGraph::file_local`, captured as `@local.file`). Among
   several definitions in the deciding scope, a name alone means the one in
   the innermost block that encloses the reference, and a call on the
   enclosing object (`self.parse()`) means that object's own method. A name
   alone is never a method outside C++ (`Receiver::Name`); in C++ it can be a
   member (`Receiver::NameOrMember`), but only of an enclosing class or of one
-  it inherits from. A name inside Qt's `SIGNAL(...)` or `SLOT(...)` is a
+  it inherits from. A C++ name qualified only by `::` (`::write()`) is in the
+  global namespace, which holds no members, so it is read as a name alone
+  (`Receiver::Name`). A name inside Qt's `SIGNAL(...)` or `SLOT(...)` is a
   member of the object given next to it.
 - An import that names a file (`#include`, JavaScript, TypeScript, Python)
   links to that file's node (`Receiver::File`), never to a definition that
@@ -395,7 +412,9 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   enclosing object (`self.store.load()`, `this->store_`) looks only at
   fields. The object's name is looked up in the function, then in the
   fields of the enclosing types and the types they inherit from, then at
-  the top level of the file. If a member of one of the types is a
+  the top level of the file, then at the top level of the files it
+  imports, directly or not (`extern Store store;` in an included header).
+  If a member of one of the types is a
   candidate, the call means that member and no other rule applies. If none
   of the types is the project's, the call is a library type's and makes no
   edge. Otherwise (the member comes from a base the project does not have,
