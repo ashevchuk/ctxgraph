@@ -13,3 +13,37 @@
 (class_definition
   superclasses: (argument_list
     (identifier) @name)) @reference.implementation
+
+; Variables, parameters and attributes with the types they are annotated
+; with, or with the class called to make them.
+(typed_parameter
+  (identifier) @binding.name
+  type: (type) @binding.type)
+
+(typed_default_parameter
+  name: (identifier) @binding.name
+  type: (type) @binding.type)
+
+(assignment
+  left: (identifier) @binding.name
+  type: (type) @binding.type)
+
+(assignment
+  left: (attribute
+    object: (identifier) @_object
+    attribute: (identifier) @binding.field)
+  type: (type) @binding.type
+  (#any-of? @_object "self" "cls"))
+
+(assignment
+  left: (identifier) @binding.name
+  right: (call
+    function: [(identifier) (attribute)] @binding.value))
+
+(assignment
+  left: (attribute
+    object: (identifier) @_object
+    attribute: (identifier) @binding.field)
+  right: (call
+    function: [(identifier) (attribute)] @binding.value)
+  (#any-of? @_object "self" "cls"))

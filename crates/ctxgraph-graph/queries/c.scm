@@ -16,3 +16,16 @@
 ; Every mention of a type. The extractor leaves out names that are being
 ; defined, declared without a body or already a more specific reference.
 (type_identifier) @name @reference.type
+
+; Variables, parameters and fields with the types they are declared with.
+(declaration
+  type: (_) @binding.type
+  declarator: (_) @binding.name)
+
+(parameter_declaration
+  type: (_) @binding.type
+  declarator: (_) @binding.name)
+
+(field_declaration
+  type: (_) @binding.type
+  declarator: (_) @binding.name)

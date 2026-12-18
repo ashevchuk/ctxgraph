@@ -85,6 +85,7 @@ fn lib_graph() -> FileGraph {
                 line: 11,
             },
         ],
+        bindings: Vec::new(),
     }
 }
 

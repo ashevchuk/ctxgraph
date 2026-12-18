@@ -78,3 +78,44 @@
       key: (property_identifier) @alias.property
       value: (identifier) @name))
   value: [(identifier) (member_expression)] @alias.object) @local.alias
+
+; Variables and fields with the class constructed for them.
+(variable_declarator
+  name: (identifier) @binding.name
+  value: (new_expression
+    constructor: (_) @binding.value))
+
+(assignment_expression
+  left: (identifier) @binding.name
+  right: (new_expression
+    constructor: (_) @binding.value))
+
+(assignment_expression
+  left: (member_expression
+    object: (this)
+    property: (property_identifier) @binding.field)
+  right: (new_expression
+    constructor: (_) @binding.value))
+
+; Variables, parameters and fields with the types they are declared with.
+(variable_declarator
+  name: (identifier) @binding.name
+  type: (type_annotation (_) @binding.type))
+
+(required_parameter
+  pattern: (identifier) @binding.name
+  type: (type_annotation (_) @binding.type))
+
+(optional_parameter
+  pattern: (identifier) @binding.name
+  type: (type_annotation (_) @binding.type))
+
+(public_field_definition
+  name: (property_identifier) @binding.name
+  type: (type_annotation (_) @binding.type))
+
+; `constructor(private store: Store)` declares a field.
+(required_parameter
+  (accessibility_modifier)
+  pattern: (identifier) @binding.field
+  type: (type_annotation (_) @binding.type))

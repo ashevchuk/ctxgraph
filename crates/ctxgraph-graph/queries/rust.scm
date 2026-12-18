@@ -46,3 +46,28 @@
   argument: (scoped_use_list
     list: (use_list
       (identifier) @name))) @reference.import
+
+; Variables, parameters and fields with the types they are declared with,
+; or with the type whose function or literal makes them.
+(let_declaration
+  pattern: (identifier) @binding.name
+  type: (_) @binding.type)
+
+(parameter
+  pattern: (identifier) @binding.name
+  type: (_) @binding.type)
+
+(field_declaration
+  name: (field_identifier) @binding.name
+  type: (_) @binding.type)
+
+(let_declaration
+  pattern: (identifier) @binding.name
+  value: (call_expression
+    function: (scoped_identifier
+      path: (_) @binding.value)))
+
+(let_declaration
+  pattern: (identifier) @binding.name
+  value: (struct_expression
+    name: (_) @binding.value))

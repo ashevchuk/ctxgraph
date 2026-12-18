@@ -5,9 +5,10 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use ctxgraph_core::graph::{
-    AmbiguousReference, Candidate, Confidence, Direction, Edge, EdgeKind, FileGraph, FileLink,
-    FileLinks, FileRecord, GraphOverview, GraphStats, Node, NodeId, NodeKind, Qualifier, Receiver,
-    ReferenceRules, ReferenceSite, Resolution, Score, Span, resolve_reference,
+    AmbiguousReference, Binding, Candidate, Confidence, Direction, ENCLOSING_FIELD, Edge, EdgeKind,
+    FileGraph, FileLink, FileLinks, FileRecord, GraphOverview, GraphStats, Node, NodeId, NodeKind,
+    Qualifier, Receiver, ReferenceRules, ReferenceSite, Resolution, Score, Span, ValueType,
+    binding_for, resolve_reference,
 };
 use ctxgraph_core::traits::GraphStore;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -59,17 +60,79 @@ impl StoredReference {
         })
     }
 
-    /// Names whose meaning in the project decides what this can mean: what
-    /// the name is qualified with and what encloses the reference.
-    fn related_names(&self) -> impl Iterator<Item = &str> {
-        let scope = matches!(self.receiver, Receiver::NameOrMember | Receiver::Enclosing)
-            .then(|| qualified_name_in(&self.source));
-        self.qualifier
-            .as_deref()
+    fn on_value(&self) -> bool {
+        matches!(self.receiver, Receiver::Value | Receiver::ValueOrModule)
+    }
+
+    /// What the name is qualified with, as far as it decides what the name
+    /// means: a call on a value stores the name of its object, which only
+    /// a module's name makes a qualifier.
+    fn qualifier(&self) -> Option<&str> {
+        match self.receiver {
+            Receiver::Value => None,
+            // `os.path.join()` is qualified with the module `path`.
+            Receiver::ValueOrModule => self
+                .qualifier
+                .as_deref()
+                .and_then(|object| object.rsplit('.').next()),
+            _ => self.qualifier.as_deref(),
+        }
+    }
+
+    /// The name of what a call on a value is made on, if it is a variable,
+    /// parameter or field of the enclosing object.
+    fn object(&self) -> Option<&str> {
+        let object = self.qualifier.as_deref().filter(|_| self.on_value())?;
+        let name = object.strip_prefix(ENCLOSING_FIELD).unwrap_or(object);
+        (!name.contains('.')).then_some(object)
+    }
+
+    /// The parts of the qualified name enclosing the reference, where they
+    /// decide what it means.
+    fn enclosing_names(&self) -> impl Iterator<Item = &str> {
+        let decides = matches!(self.receiver, Receiver::NameOrMember | Receiver::Enclosing)
+            || self.object().is_some();
+        decides
+            .then(|| qualified_name_in(&self.source))
             .into_iter()
-            .chain(scope.into_iter().flat_map(|scope| scope.split(['.', ':'])))
+            .flat_map(|scope| scope.split(['.', ':']))
             .filter(|name| !name.is_empty())
     }
+}
+
+/// A row of `bindings` and the file it is in.
+struct StoredBinding {
+    path: PathBuf,
+    binding: Binding,
+}
+
+impl StoredBinding {
+    const COLUMNS: &str = "bf.path, b.scope, b.is_field, b.name, b.types, b.inferred";
+
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            path: PathBuf::from(row.get::<_, String>(0)?),
+            binding: Binding {
+                scope: row.get(1)?,
+                is_field: row.get(2)?,
+                name: row.get(3)?,
+                types: row
+                    .get::<_, String>(4)?
+                    .split(TYPE_SEPARATOR)
+                    .map(str::to_owned)
+                    .collect(),
+                inferred: row.get(5)?,
+            },
+        })
+    }
+}
+
+/// Between the type names of a binding in `bindings.types`.
+const TYPE_SEPARATOR: char = ' ';
+
+/// The name a written type is known by: `Store` for `index::Store`.
+fn type_name(written: &str) -> &str {
+    written.rsplit([':', '.']).next().unwrap_or(written)
 }
 
 /// Finds definitions and base types by name within a language family.
@@ -77,6 +140,8 @@ trait Definitions {
     fn named(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<Node>>;
     /// Names the type `id` inherits from.
     fn bases_of(&self, id: &NodeId) -> ctxgraph_core::Result<Vec<String>>;
+    /// Variables, parameters and fields named `name`.
+    fn bindings(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<StoredBinding>>;
 }
 
 impl Definitions for SqliteGraphStore {
@@ -95,6 +160,20 @@ impl Definitions for SqliteGraphStore {
             .map_err(storage_error)?;
         names.collect::<Result<_, _>>().map_err(storage_error)
     }
+
+    fn bindings(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<StoredBinding>> {
+        let sql = format!(
+            "SELECT {} FROM bindings b JOIN files bf ON bf.id = b.file_id
+             WHERE b.name = ?1 AND {} = ?2",
+            StoredBinding::COLUMNS,
+            self.family("bf")
+        );
+        let mut stmt = self.conn.prepare_cached(&sql).map_err(storage_error)?;
+        let rows = stmt
+            .query_map(params![name, family], StoredBinding::from_row)
+            .map_err(storage_error)?;
+        rows.collect::<Result<_, _>>().map_err(storage_error)
+    }
 }
 
 /// Every definition of the project, for queries that need them all.
@@ -103,6 +182,8 @@ struct AllDefinitions {
     candidates: HashMap<(String, String), Vec<Candidate>>,
     /// Base types by node id.
     bases: HashMap<String, Vec<String>>,
+    /// By name and language family.
+    bindings: HashMap<(String, String), Vec<StoredBinding>>,
 }
 
 impl Definitions for AllDefinitions {
@@ -115,6 +196,18 @@ impl Definitions for AllDefinitions {
     fn bases_of(&self, id: &NodeId) -> ctxgraph_core::Result<Vec<String>> {
         Ok(self.bases.get(&id.0).cloned().unwrap_or_default())
     }
+
+    fn bindings(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<StoredBinding>> {
+        let found = self.bindings.get(&(name.to_owned(), family.to_owned()));
+        Ok(found
+            .into_iter()
+            .flatten()
+            .map(|b| StoredBinding {
+                path: b.path.clone(),
+                binding: b.binding.clone(),
+            })
+            .collect())
+    }
 }
 
 /// Resolves references, remembering what the project knows of each name.
@@ -123,6 +216,44 @@ struct Resolver<'a, D> {
     rules: &'a ReferenceRules,
     /// By name and language family.
     known: HashMap<(String, String), Qualifier>,
+    /// By name and language family.
+    bindings: HashMap<(String, String), NamedBindings>,
+}
+
+/// The bindings of one name, by where they can be seen from.
+struct NamedBindings {
+    rows: Vec<StoredBinding>,
+    /// Locals and top-level names, seen only from their own file.
+    by_path: HashMap<PathBuf, Vec<usize>>,
+    fields: Vec<usize>,
+}
+
+impl NamedBindings {
+    fn new(rows: Vec<StoredBinding>) -> Self {
+        let mut by_path: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+        let mut fields = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            if row.binding.is_field {
+                fields.push(index);
+            } else {
+                by_path.entry(row.path.clone()).or_default().push(index);
+            }
+        }
+        Self {
+            rows,
+            by_path,
+            fields,
+        }
+    }
+
+    /// Those that can be seen from `path`.
+    fn seen_from(&self, path: &Path) -> impl Iterator<Item = (&Path, &Binding)> {
+        let local = self.by_path.get(path).into_iter().flatten();
+        local.chain(&self.fields).map(|&index| {
+            let row = &self.rows[index];
+            (row.path.as_path(), &row.binding)
+        })
+    }
 }
 
 impl<'a, D: Definitions> Resolver<'a, D> {
@@ -131,6 +262,7 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             definitions,
             rules,
             known: HashMap::new(),
+            bindings: HashMap::new(),
         }
     }
 
@@ -143,26 +275,72 @@ impl<'a, D: Definitions> Resolver<'a, D> {
         if candidates.is_empty() {
             return Ok(Resolution::Unresolved);
         }
-        for name in reference.related_names() {
+        let names = reference
+            .qualifier()
+            .into_iter()
+            .chain(reference.enclosing_names());
+        for name in names {
             self.learn(name, family)?;
         }
-        let related: Vec<&Qualifier> = reference
-            .related_names()
-            .filter_map(|name| self.known.get(&(name.to_owned(), family.to_owned())))
-            .collect();
-        let (qualifier, enclosing) = match &reference.qualifier {
-            Some(_) => (related.first().copied(), &related[1..]),
-            None => (None, &related[..]),
+        let binding = match reference.object() {
+            Some(object) => self.binding(reference, object, family)?,
+            None => None,
         };
+        let types = binding.as_ref().map_or(&[][..], |b| &b.types[..]);
+        for written in types {
+            self.learn(type_name(written), family)?;
+        }
+        let known = |name: &str| self.known.get(&(name.to_owned(), family.to_owned()));
+        let enclosing: Vec<&Qualifier> = reference.enclosing_names().filter_map(known).collect();
+        let types: Vec<ValueType<'_>> = types
+            .iter()
+            .filter_map(|written| {
+                Some(ValueType {
+                    written,
+                    known: known(type_name(written))?,
+                    inferred: binding.as_ref().is_some_and(|b| b.inferred),
+                })
+            })
+            .collect();
         let site = ReferenceSite {
             path: Path::new(&reference.path),
             scope: qualified_name_in(&reference.source),
             kind: &reference.kind,
             receiver: reference.receiver,
-            qualifier,
-            enclosing,
+            qualifier: reference.qualifier().and_then(known),
+            enclosing: &enclosing,
+            types: &types,
         };
         Ok(resolve_reference(&site, candidates, self.rules))
+    }
+
+    /// The variable, parameter or field the object of a call on a value
+    /// names, if the project declares it.
+    fn binding(
+        &mut self,
+        reference: &StoredReference,
+        object: &str,
+        family: &str,
+    ) -> ctxgraph_core::Result<Option<Binding>> {
+        let name = object.strip_prefix(ENCLOSING_FIELD).unwrap_or(object);
+        let key = (name.to_owned(), family.to_owned());
+        if !self.bindings.contains_key(&key) {
+            let found = self.definitions.bindings(name, family)?;
+            self.bindings.insert(key.clone(), NamedBindings::new(found));
+        }
+        let known = |name: &str| self.known.get(&(name.to_owned(), family.to_owned()));
+        let enclosing: Vec<&Qualifier> = reference.enclosing_names().filter_map(known).collect();
+        let site = ReferenceSite {
+            path: Path::new(&reference.path),
+            scope: qualified_name_in(&reference.source),
+            kind: &reference.kind,
+            receiver: reference.receiver,
+            qualifier: None,
+            enclosing: &enclosing,
+            types: &[],
+        };
+        let rows = self.bindings[&key].seen_from(site.path);
+        Ok(binding_for(rows, object, &site).cloned())
     }
 
     /// Makes sure `known` has `name`.
@@ -463,6 +641,30 @@ impl SqliteGraphStore {
         Ok(out)
     }
 
+    /// Every binding, by name and language family.
+    fn all_bindings(&self) -> ctxgraph_core::Result<HashMap<(String, String), Vec<StoredBinding>>> {
+        let sql = format!(
+            "SELECT {}, {} FROM bindings b JOIN files bf ON bf.id = b.file_id",
+            StoredBinding::COLUMNS,
+            self.family("bf")
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(storage_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((StoredBinding::from_row(row)?, row.get::<_, String>(6)?))
+            })
+            .map_err(storage_error)?;
+        let mut bindings: HashMap<(String, String), Vec<StoredBinding>> = HashMap::new();
+        for row in rows {
+            let (binding, family) = row.map_err(storage_error)?;
+            bindings
+                .entry((binding.binding.name.clone(), family))
+                .or_default()
+                .push(binding);
+        }
+        Ok(bindings)
+    }
+
     /// Names each type inherits from, by node id.
     fn bases(&self) -> ctxgraph_core::Result<HashMap<String, Vec<String>>> {
         let mut stmt = self
@@ -518,6 +720,7 @@ impl SqliteGraphStore {
         let definitions = AllDefinitions {
             candidates,
             bases: self.bases()?,
+            bindings: self.all_bindings()?,
         };
         let mut resolver = Resolver::new(&definitions, &self.rules);
         let sql = format!(
@@ -1010,6 +1213,24 @@ fn insert_graph(
                     file_id,
                     reference.receiver.name(),
                     reference.qualifier,
+                ])
+                .map_err(storage_error)?;
+        }
+        let mut insert_binding = tx
+            .prepare_cached(
+                "INSERT INTO bindings (file_id, scope, is_field, name, types, inferred)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .map_err(storage_error)?;
+        for binding in &graph.bindings {
+            insert_binding
+                .execute(params![
+                    file_id,
+                    binding.scope,
+                    binding.is_field,
+                    binding.name,
+                    binding.types.join(&TYPE_SEPARATOR.to_string()),
+                    binding.inferred,
                 ])
                 .map_err(storage_error)?;
         }

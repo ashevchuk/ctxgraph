@@ -312,7 +312,7 @@ the error log (anti-goal A2). The hook enforces its own deadline.
 - Graph: `files` (path, content hash, language, extractor version), `nodes`
   (id, kind, name, qualified name, file, span), `edges` (src, dst, kind,
   provenance EXTRACTED/INFERRED, origin plugin), `refs` (src node, target
-  name, kind, line). A node's id is `<path>#<qualified name>`; a later
+  name, kind, line), `bindings` (scope, name, declared types). A node's id is `<path>#<qualified name>`; a later
   definition with the same qualified name in the file adds `@<line>`, and
   further ones starting on that line `.2`, `.3` and so on (minified code,
   macros). The file node is `<path>#`; an anonymous definition (an empty
@@ -383,6 +383,27 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   called functions assigned to a name or to a property of `window` are
   modules, reached only through their name or from inside them (a Rust
   module's members, which `use` names directly, are not), and `var f = Module.f` makes a bare `f()` a call of `Module.f`.
+- A call on a variable, parameter or field links by the type it was
+  declared with. The extractor stores each such name with the type names
+  written in its declaration (`bindings`: where it is visible, its name, the
+  types), and the call with the name of its object. Of a generic type only
+  the outer name counts (`std::vector<Item>` has its own `begin`), except
+  through smart pointers and optionals (`std::unique_ptr<Store>`,
+  `Arc<Store>`, `Optional[Store]`), whose value is used as the one they
+  hold. A type parameter names no type. A field of the
+  enclosing object (`self.store.load()`, `this->store_`) looks only at
+  fields. The object's name is looked up in the function, then in the
+  fields of the enclosing types and the types they inherit from, then at
+  the top level of the file. If a member of one of the types is a
+  candidate, the call means that member and no other rule applies. If none
+  of the types is the project's, the call is a library type's and makes no
+  edge. Otherwise (the member comes from a base the project does not have,
+  or the type is an alias) the rules for a value decide.
+- Where no type is written, a constructor in the initializer stands for it
+  (`Store x(path)`, `auto x = Store(...)`, `let x = Store::new()`,
+  `x = Store()`, `new Store()`). Such a type is inferred: since a function
+  is called the same way, a name that is no type of the project falls back
+  to the rules for a value instead of meaning a library type.
 - Macros without a semicolon (`Q_OBJECT`, `LIB_BEGIN_NAMESPACE`, a
   `LIB_INLINE` or `LIB_DEPRECATED(...)` in front of a declaration) and Qt's
   `slots`, `signals`, `Q_PROPERTY(...)` and the types in `SIGNAL(...)` break

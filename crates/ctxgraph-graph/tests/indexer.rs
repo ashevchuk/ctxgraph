@@ -954,7 +954,7 @@ function outside() { base(); }
             "text Dom value_or_module",
             "other - name",
             "get api value_or_module",
-            "row Dom value_or_module",
+            "row window.Dom value_or_module",
             "base - name",
         ]
     );
@@ -1255,4 +1255,159 @@ fn a_type_reference_prefers_the_type_to_its_constructor() {
         .unwrap();
     let ids: Vec<&str> = found.iter().map(|(_, node)| node.id.0.as_str()).collect();
     assert_eq!(ids, ["signal.hpp#Signal"]);
+}
+
+fn bindings_in(language: &str, path: &str, source: &str) -> Vec<String> {
+    let graph = builtin(language)
+        .unwrap()
+        .unwrap()
+        .extract(Path::new(path), source.as_bytes())
+        .unwrap();
+    graph
+        .bindings
+        .iter()
+        .map(|b| {
+            let place = if b.is_field { "field of" } else { "in" };
+            let how = if b.inferred { " (inferred)" } else { "" };
+            format!(
+                "{} {place} {:?}: {}{how}",
+                b.name,
+                b.scope,
+                b.types.join(" ")
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn declarations_record_the_types_of_their_names() {
+    let cpp = "\
+class Holder {
+  std::unique_ptr<app::Store> store_;
+  int count;
+  void flush(const Log& log);
+};
+Config global;
+template <typename T>
+void apply(T& visitor, std::vector<T> all, Log& log) {}
+void Holder::flush(const Log& log) {
+  app::Store* local = nullptr;
+  Database db(path);
+  auto made = std::make_unique<Cache>();
+  auto copy = makeCopy();
+  for (auto& item : items) { item.go(); }
+}
+";
+    assert_eq!(
+        bindings_in("cpp", "a.cpp", cpp),
+        [
+            "store_ field of \"Holder\": app::Store",
+            "log in \"Holder::flush\": Log",
+            "global in \"\": Config",
+            "all in \"apply\": std::vector",
+            "log in \"apply\": Log",
+            "local in \"Holder::flush\": app::Store",
+            "db in \"Holder::flush\": Database",
+            "made in \"Holder::flush\": Cache (inferred)",
+            "copy in \"Holder::flush\": makeCopy (inferred)",
+        ]
+    );
+    let python = "\
+class Suite:
+    store: Store
+    def __init__(self, log: Optional[Log] = None):
+        self.client = api.Client()
+        self.count: Counter = Counter()
+    def run(self):
+        found = find()
+";
+    assert_eq!(
+        bindings_in("python", "a.py", python),
+        [
+            "store field of \"Suite\": Store",
+            "log in \"Suite.__init__\": Log",
+            "client field of \"Suite\": api.Client (inferred)",
+            "count field of \"Suite\": Counter",
+            "count field of \"Suite\": Counter (inferred)",
+            "found in \"Suite.run\": find (inferred)",
+        ]
+    );
+    let rust = "\
+struct Holder { store: Arc<Store>, me: Box<Self>, items: Vec<Item> }
+impl Holder {
+    fn run(&self, log: &mut Log) {
+        let cache: Cache = todo!();
+        let made = Builder::new();
+        let point = Point { x: 1 };
+    }
+}
+";
+    assert_eq!(
+        bindings_in("rust", "a.rs", rust),
+        [
+            "store field of \"Holder\": Store",
+            "items field of \"Holder\": Vec",
+            "log in \"Holder::run\": Log",
+            "cache in \"Holder::run\": Cache",
+            "made in \"Holder::run\": Builder (inferred)",
+            "point in \"Holder::run\": Point (inferred)",
+        ]
+    );
+    let typescript = "\
+class Page {
+  private view: View;
+  constructor(private api: Api, name: string) {
+    this.cache = new Cache();
+  }
+  run(store: Store<Item>) {
+    const local: Local = make();
+    const made = new ns.Made();
+  }
+}
+";
+    assert_eq!(
+        bindings_in("typescript", "a.ts", typescript),
+        [
+            "view field of \"Page\": View",
+            "api field of \"Page\": Api",
+            "cache field of \"Page\": Cache (inferred)",
+            "store in \"Page.run\": Store",
+            "local in \"Page.run\": Local",
+            "made in \"Page.run\": ns.Made (inferred)",
+        ]
+    );
+}
+
+#[test]
+fn a_call_on_a_value_records_the_names_of_its_object() {
+    let cpp = "\
+void Holder::flush() {
+  store_.save();
+  this->log_->write();
+  a.b.c();
+  make().run();
+}
+";
+    assert_eq!(
+        references_in("cpp", "a.cpp", cpp, &EdgeKind::Calls),
+        [
+            "save store_ value",
+            "write self.log_ value",
+            "c a.b value",
+            "make - name_or_member",
+            "run - value",
+        ]
+    );
+    let python = "\
+def run(self):
+    self.client.upload()
+    os.path.join()
+";
+    assert_eq!(
+        references_in("python", "a.py", python, &EdgeKind::Calls),
+        [
+            "upload self.client value_or_module",
+            "join os.path value_or_module",
+        ]
+    );
 }

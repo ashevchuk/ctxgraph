@@ -117,8 +117,11 @@ files the agent edits are re-extracted as it goes. `ctxgraph index` does
 the same by hand.
 
 Calls and imports across files are resolved by name to the nearest
-definitions. A name with too many candidates is reported as ambiguous
-rather than guessed, and so is a call like `items.len()`, which more likely
+definitions. A call on a variable, parameter or field whose type is
+written in its declaration (`Store store; store.save()`) links to that
+type's member, and makes no edge if the type is a library's. A name with
+too many candidates is reported as ambiguous rather than guessed, and so is
+a call like `items.len()` on a value of unknown type, which more likely
 means a library type than the project's own `len`
 (`graph.library_methods`). Each edge says how it was established, for
 example `calls (inferred 0.80 by graphify)`.

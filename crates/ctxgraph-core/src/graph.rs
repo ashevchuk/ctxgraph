@@ -347,6 +347,130 @@ pub struct FileGraph {
     /// Edges between nodes of this file.
     pub edges: Vec<Edge>,
     pub references: Vec<Reference>,
+    pub bindings: Vec<Binding>,
+}
+
+/// A variable, parameter or field and the types it was declared with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    /// Qualified name of the function it is local to, empty at the top
+    /// level of the file; for a field, of the type it belongs to.
+    pub scope: String,
+    pub is_field: bool,
+    pub name: String,
+    /// Type names as written, possibly qualified (`index::Store`); a value
+    /// of a union type has several.
+    pub types: Vec<String>,
+    /// Whether the types come from a constructor in the initializer, which
+    /// looks the same as a function call.
+    pub inferred: bool,
+}
+
+/// Qualifier of a call on a field of the enclosing object
+/// (`self.store.load()`): this prefix, then the field's name.
+pub const ENCLOSING_FIELD: &str = "self.";
+
+/// The binding `object` means where `site` refers to it: a local of the
+/// innermost enclosing function, else a field of an enclosing type or of a
+/// type one inherits from, else a name at the top level of the file.
+/// `object` starting with [`ENCLOSING_FIELD`] is looked up among fields
+/// only.
+pub fn binding_for<'b>(
+    bindings: impl IntoIterator<Item = (&'b std::path::Path, &'b Binding)>,
+    object: &str,
+    site: &ReferenceSite<'_>,
+) -> Option<&'b Binding> {
+    let (fields_only, name) = match object.strip_prefix(ENCLOSING_FIELD) {
+        Some(field) => (true, field),
+        None => (false, object),
+    };
+    let parts: Vec<&str> = site
+        .scope
+        .split(['.', ':'])
+        .filter(|p| !p.is_empty())
+        .collect();
+    let rank = |path: &std::path::Path, binding: &Binding| -> Option<(u8, usize)> {
+        if binding.name != name {
+            return None;
+        }
+        if binding.is_field {
+            let owner = last_part(&binding.scope);
+            if encloses(&binding.scope, site.scope) && !binding.scope.is_empty() {
+                Some((3, binding.scope.len()))
+            } else if parts.contains(&owner) {
+                Some((2, 0))
+            } else if site
+                .enclosing
+                .iter()
+                .any(|q| q.bases.iter().any(|b| b == owner))
+            {
+                Some((1, 0))
+            } else {
+                None
+            }
+        } else if fields_only || path != site.path || !encloses(&binding.scope, site.scope) {
+            None
+        } else if binding.scope.is_empty() {
+            Some((0, 0))
+        } else {
+            Some((4, binding.scope.len()))
+        }
+    };
+    bindings
+        .into_iter()
+        .filter_map(|(path, binding)| rank(path, binding).map(|rank| (rank, binding)))
+        // A written type over one inferred from the initializer.
+        .max_by_key(|(rank, binding)| (*rank, !binding.inferred))
+        .map(|(_, binding)| binding)
+}
+
+/// A type a value was declared with, and what the project knows of it.
+#[derive(Debug, Clone, Copy)]
+pub struct ValueType<'a> {
+    /// As written, possibly qualified (`index::Store`).
+    pub written: &'a str,
+    /// What the project knows of its last part.
+    pub known: &'a Qualifier,
+    pub inferred: bool,
+}
+
+impl ValueType<'_> {
+    /// The project's definitions of the type, as far as the written
+    /// qualifiers tell them apart.
+    fn definitions(&self) -> impl Iterator<Item = &Node> {
+        self.known
+            .definitions
+            .iter()
+            .filter(|d| same_tail(&d.qualified_name, self.written))
+    }
+
+    fn has_own_member(&self, candidate: &Candidate) -> bool {
+        let container = candidate.container();
+        last_part(container) == self.known.name
+            && same_tail(container, self.written)
+            && self.definitions().next().is_some()
+    }
+
+    fn has_inherited_member(&self, candidate: &Candidate) -> bool {
+        let container = candidate.container();
+        self.known
+            .bases
+            .iter()
+            .any(|base| last_part(container) == base)
+    }
+}
+
+/// Whether one qualified name ends with the other, part by part.
+fn same_tail(a: &str, b: &str) -> bool {
+    let parts = |name: &str| -> Vec<String> {
+        name.split(['.', ':'])
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let (a, b) = (parts(a), parts(b));
+    let n = a.len().min(b.len());
+    a[a.len() - n..] == b[b.len() - n..]
 }
 
 /// What the graph knows about an indexed file.
@@ -670,6 +794,8 @@ pub struct ReferenceSite<'a> {
     pub qualifier: Option<&'a Qualifier>,
     /// What is known of each part of `scope`.
     pub enclosing: &'a [&'a Qualifier],
+    /// For a call on a value, the types it was declared with.
+    pub types: &'a [ValueType<'a>],
 }
 
 /// What stands before a qualified name, and what the project knows of it.
@@ -932,7 +1058,26 @@ pub fn resolve_reference<'a>(
         .collect();
     let on_value = matches!(site.receiver, Receiver::Value | Receiver::ValueOrModule);
     let mut is_known_member = false;
-    if let Some(qualifier) = site.qualifier {
+    if on_value && !site.types.is_empty() {
+        // An override over what it overrides.
+        let own = |c: &Candidate| site.types.iter().any(|t| t.has_own_member(c));
+        let inherited = |c: &Candidate| site.types.iter().any(|t| t.has_inherited_member(c));
+        if possible.iter().any(|c| own(c)) {
+            possible.retain(|c| own(c));
+            is_known_member = true;
+        } else if possible.iter().any(|c| inherited(c)) {
+            possible.retain(|c| inherited(c));
+            is_known_member = true;
+        } else if site
+            .types
+            .iter()
+            .all(|t| !t.inferred && t.definitions().next().is_none())
+        {
+            // A library type's member.
+            return Resolution::Unresolved;
+        }
+    }
+    if let Some(qualifier) = site.qualifier.filter(|_| !is_known_member) {
         match site.receiver {
             Receiver::File => narrow_to_imported(&mut possible, &qualifier.name, site.path),
             _ if on_value => is_known_member = qualifier.narrow_members(&mut possible),
@@ -1076,6 +1221,7 @@ mod tests {
             receiver,
             qualifier: None,
             enclosing: &[],
+            types: &[],
         };
         resolve_reference(&site, candidates.leak(), rules)
     }
@@ -1140,11 +1286,164 @@ mod tests {
             receiver,
             qualifier,
             enclosing: &enclosing.iter().collect::<Vec<_>>(),
+            types: &[],
         };
         match resolve_reference(&site, candidates, &ReferenceRules::default()) {
             Resolution::Unresolved => Vec::new(),
             found => ids(&found),
         }
+    }
+
+    /// The ids a call on a value of `types` (written name, project type
+    /// or not, inferred) links to, `None` without any.
+    fn called_on_typed(
+        receiver: Receiver,
+        types: &[(&str, bool, bool)],
+        candidates: &[Candidate],
+    ) -> Option<Vec<String>> {
+        let known: Vec<Qualifier> = types
+            .iter()
+            .map(|&(written, is_projects, _)| {
+                let name = last_part(written);
+                Qualifier {
+                    name: name.to_owned(),
+                    definitions: if is_projects {
+                        let qualified = format!("app::index::{name}");
+                        vec![item("src/t.h", NodeKind::Type, &qualified).node]
+                    } else {
+                        Vec::new()
+                    },
+                    bases: if name == "Store" {
+                        vec!["Base".to_owned()]
+                    } else {
+                        Vec::new()
+                    },
+                }
+            })
+            .collect();
+        let types: Vec<ValueType<'_>> = types
+            .iter()
+            .zip(&known)
+            .map(|(&(written, _, inferred), known)| ValueType {
+                written,
+                known,
+                inferred,
+            })
+            .collect();
+        let site = ReferenceSite {
+            path: std::path::Path::new("src/a.cpp"),
+            scope: "app::run",
+            kind: &EdgeKind::Calls,
+            receiver,
+            qualifier: None,
+            enclosing: &[],
+            types: &types,
+        };
+        match resolve_reference(&site, candidates, &ReferenceRules::default()) {
+            Resolution::Unresolved => None,
+            Resolution::Ambiguous { .. } => Some(Vec::new()),
+            found @ Resolution::Targets(_) => Some(ids(&found)),
+        }
+    }
+
+    #[test]
+    fn a_call_on_a_typed_value_links_to_a_member_of_its_type() {
+        use NodeKind::Method;
+        let candidates = [
+            item("src/a/store.cpp", Method, "app::index::Store::record"),
+            item("src/a/log.cpp", Method, "app::Log::record"),
+        ];
+        let sizes = [
+            item("src/b/base.h", Method, "app::Base::size"),
+            item("src/b/other.h", Method, "app::Other::size"),
+        ];
+        let overridden = [
+            item("src/a/store.h", Method, "app::index::Store::record"),
+            item("src/b/base.h", Method, "app::Base::record"),
+        ];
+        assert_eq!(
+            called_on_typed(Receiver::Value, &[("Store", true, false)], &overridden).unwrap(),
+            ["src/a/store.h#app::index::Store::record"]
+        );
+        let call =
+            |types: &[(&str, bool, bool)]| called_on_typed(Receiver::Value, types, &candidates);
+        let store = ("index::Store", true, false);
+        assert_eq!(
+            call(&[store]).unwrap(),
+            ["src/a/store.cpp#app::index::Store::record"]
+        );
+        // Inherited: `size` is a library method's name, but a known member.
+        let size = |types: &[(&str, bool, bool)]| called_on_typed(Receiver::Value, types, &sizes);
+        assert_eq!(size(&[store]).unwrap(), ["src/b/base.h#app::Base::size"]);
+        // The outer type is a library's, the inner one has the member.
+        assert_eq!(
+            call(&[("std::unique_ptr", false, false), store]).unwrap(),
+            ["src/a/store.cpp#app::index::Store::record"]
+        );
+        // Written in a namespace the project's type is not in.
+        assert_eq!(call(&[("other::Store", true, false)]), None);
+        // A library type's member makes no edge.
+        assert_eq!(call(&[("std::string", false, false)]), None);
+        // An inferred type may have been a function: the rules for a value
+        // decide.
+        assert_eq!(call(&[("makeStore", false, true)]).unwrap().len(), 2);
+        // The project's type lacks the member: the rules for a value decide.
+        assert_eq!(
+            called_on_typed(Receiver::Value, &[("Log", true, false)], &sizes).unwrap(),
+            [""; 0]
+        );
+    }
+
+    #[test]
+    fn the_binding_of_an_object_is_the_innermost_one_that_encloses_the_call() {
+        let binding = |scope: &str, is_field: bool, name: &str, ty: &str| Binding {
+            scope: scope.to_owned(),
+            is_field,
+            name: name.to_owned(),
+            types: vec![ty.to_owned()],
+            inferred: false,
+        };
+        let here = std::path::Path::new("src/a.cpp");
+        let there = std::path::Path::new("src/a.h");
+        let bindings = [
+            (here, binding("", false, "db", "Global")),
+            (there, binding("app::Store", true, "db", "Field")),
+            (there, binding("app::Base", true, "log", "BaseField")),
+            (here, binding("app::Store::open", false, "db", "Local")),
+            (
+                here,
+                binding("app::Store::other", false, "log", "Elsewhere"),
+            ),
+            (there, binding("", false, "log", "OtherFile")),
+        ];
+        let enclosing = [Qualifier {
+            name: "Store".to_owned(),
+            bases: vec!["Base".to_owned()],
+            ..Qualifier::default()
+        }];
+        let found = |scope: &str, object: &str| {
+            let enclosing: Vec<&Qualifier> = enclosing
+                .iter()
+                .filter(|q| scope.contains(&q.name))
+                .collect();
+            let site = ReferenceSite {
+                path: here,
+                scope,
+                kind: &EdgeKind::Calls,
+                receiver: Receiver::Value,
+                qualifier: None,
+                enclosing: &enclosing,
+                types: &[],
+            };
+            let found = binding_for(bindings.iter().map(|(p, b)| (*p, b)), object, &site);
+            found.map(|b| b.types[0].clone())
+        };
+        assert_eq!(found("app::Store::open", "db").unwrap(), "Local");
+        assert_eq!(found("app::Store::close", "db").unwrap(), "Field");
+        assert_eq!(found("app::Store::open", "self.db").unwrap(), "Field");
+        assert_eq!(found("main", "db").unwrap(), "Global");
+        assert_eq!(found("app::Store::close", "log").unwrap(), "BaseField");
+        assert_eq!(found("main", "log"), None);
     }
 
     #[test]

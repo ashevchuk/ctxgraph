@@ -385,3 +385,138 @@ fn a_qualified_call_reaches_an_inherited_member_in_every_query() {
         "{uses:?}"
     );
 }
+
+/// Indexes `files` with the extractor of `language`.
+fn indexed_project(language: &str, files: &[(&str, &str)]) -> Indexed {
+    let project = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for (path, text) in files {
+        let path = project.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let store =
+        SqliteGraphStore::open(&dir.path().join("g.sqlite"), &StoreOptions::default()).unwrap();
+    let report = Indexer::new(
+        project.path(),
+        &store,
+        vec![Box::new(builtin(language).unwrap().unwrap()) as Box<dyn Extractor>],
+        IndexOptions {
+            max_file_bytes: 1 << 20,
+            max_mean_line_bytes: 500,
+        },
+    )
+    .run(&mut |_| {})
+    .unwrap();
+    assert_eq!(report.errors, Vec::new());
+    Indexed { _dir: dir, store }
+}
+
+#[test]
+fn a_call_on_a_typed_value_links_to_its_types_member_in_every_query() {
+    let graph = indexed_project(
+        "cpp",
+        &[
+            (
+                "src/store.h",
+                "namespace app { class Store { public: void record(); }; }\n",
+            ),
+            (
+                "src/store.cpp",
+                "namespace app { void Store::record() {} }\n",
+            ),
+            (
+                "use/log.h",
+                "class CallbackLog { public: void record(); };\n",
+            ),
+            (
+                "use/holder.h",
+                "class Holder {\n  std::unique_ptr<app::Store> store_;\n  void flush();\n};\n",
+            ),
+            (
+                "use/main.cpp",
+                "\
+void run() { app::Store local; local.record(); }
+void viaParameter(app::Store* given) { given->record(); }
+void Holder::flush() { store_->record(); }
+void library() { std::string text; text.record(); }
+",
+            ),
+        ],
+    );
+    let store = &graph.store;
+    let calls = |node: &str, direction| {
+        let found = store.neighbors(&id(node), direction, &[EdgeKind::Calls]);
+        ids(found.unwrap().into_iter().map(|(_, n)| n.id))
+    };
+    let record = [
+        "src/store.cpp#app::Store::record",
+        "src/store.h#app::Store::record",
+    ];
+    for caller in ["run", "viaParameter", "Holder::flush"] {
+        let caller = format!("use/main.cpp#{caller}");
+        assert_eq!(calls(&caller, Direction::Outgoing), record, "{caller}");
+    }
+    assert_eq!(calls("use/main.cpp#library", Direction::Outgoing), [""; 0]);
+    assert_eq!(
+        calls("use/log.h#CallbackLog::record", Direction::Incoming),
+        [""; 0]
+    );
+    assert_eq!(
+        calls("src/store.cpp#app::Store::record", Direction::Incoming),
+        [
+            "use/main.cpp#Holder::flush",
+            "use/main.cpp#run",
+            "use/main.cpp#viaParameter"
+        ]
+    );
+    let most_referenced = store.overview(10).unwrap().most_referenced;
+    assert!(
+        !most_referenced
+            .iter()
+            .any(|(node, _)| node.id.0.starts_with("use/log.h")),
+        "{most_referenced:?}"
+    );
+}
+
+#[test]
+fn a_call_on_a_field_set_in_a_method_links_to_its_types_member() {
+    let graph = indexed_project(
+        "python",
+        &[
+            (
+                "lib/api.py",
+                "class Client:\n    def upload(self):\n        pass\n",
+            ),
+            (
+                "tests/other.py",
+                "class Recorder:\n    def upload(self):\n        pass\n",
+            ),
+            (
+                "tests/suite.py",
+                "\
+from api import Client
+
+class Suite:
+    def __init__(self):
+        self.client = Client()
+
+    def run(self):
+        self.client.upload()
+
+def check(given: Client):
+    given.upload()
+",
+            ),
+        ],
+    );
+    let calls = |node: &str| {
+        let found = graph
+            .store
+            .neighbors(&id(node), Direction::Outgoing, &[EdgeKind::Calls]);
+        ids(found.unwrap().into_iter().map(|(_, n)| n.id))
+    };
+    let upload = ["lib/api.py#Client.upload"];
+    assert_eq!(calls("tests/suite.py#Suite.run"), upload);
+    assert_eq!(calls("tests/suite.py#check"), upload);
+}

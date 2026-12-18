@@ -150,6 +150,20 @@ ALTER TABLE refs ADD COLUMN receiver TEXT NOT NULL DEFAULT 'none';
     r"
 ALTER TABLE refs ADD COLUMN qualifier TEXT;
 ",
+    // Variables, parameters and fields with the types they were declared
+    // with (design 5.4); files are extracted again, as above.
+    r"
+CREATE TABLE bindings (
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL,
+    is_field INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    types TEXT NOT NULL,
+    inferred INTEGER NOT NULL
+);
+CREATE INDEX bindings_name ON bindings(name);
+CREATE INDEX bindings_file ON bindings(file_id);
+",
 ];
 
 /// Schema version this build writes.

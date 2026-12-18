@@ -50,3 +50,21 @@
       key: (property_identifier) @alias.property
       value: (identifier) @name))
   value: [(identifier) (member_expression)] @alias.object) @local.alias
+
+; Variables and fields with the class constructed for them.
+(variable_declarator
+  name: (identifier) @binding.name
+  value: (new_expression
+    constructor: (_) @binding.value))
+
+(assignment_expression
+  left: (identifier) @binding.name
+  right: (new_expression
+    constructor: (_) @binding.value))
+
+(assignment_expression
+  left: (member_expression
+    object: (this)
+    property: (property_identifier) @binding.field)
+  right: (new_expression
+    constructor: (_) @binding.value))

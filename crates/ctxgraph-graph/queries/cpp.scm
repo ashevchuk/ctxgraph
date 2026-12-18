@@ -47,3 +47,30 @@
       (optional_type_parameter_declaration name: (type_identifier) @name)
       (variadic_type_parameter_declaration (type_identifier) @name)
     ])) @local.type
+
+; Variables, parameters and fields with the types they are declared with,
+; or with the constructor that initializes them.
+(declaration
+  type: (_) @binding.type
+  declarator: (_) @binding.name)
+
+(parameter_declaration
+  type: (_) @binding.type
+  declarator: (_) @binding.name)
+
+(optional_parameter_declaration
+  type: (_) @binding.type
+  declarator: (_) @binding.name)
+
+(field_declaration
+  type: (_) @binding.type
+  declarator: (_) @binding.name)
+
+(declaration
+  type: (placeholder_type_specifier)
+  declarator: (init_declarator
+    declarator: (_) @binding.name
+    value: [
+      (call_expression function: (_) @binding.value)
+      (new_expression type: (_) @binding.value)
+    ]))

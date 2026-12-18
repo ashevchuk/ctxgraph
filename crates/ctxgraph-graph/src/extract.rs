@@ -25,15 +25,15 @@ use std::sync::OnceLock;
 
 use crate::retained::RetainedTrees;
 use ctxgraph_core::graph::{
-    ANY_EXTENSION, Confidence, Edge, EdgeKind, FileGraph, Node, NodeId, NodeKind, Receiver,
-    Reference, Span,
+    ANY_EXTENSION, Binding, Confidence, ENCLOSING_FIELD, Edge, EdgeKind, FileGraph, Node, NodeId,
+    NodeKind, Receiver, Reference, Span,
 };
 use ctxgraph_core::traits::Extractor;
 use ctxgraph_core::{Error, Result};
 use tree_sitter::{Language, Parser, Query, QueryCursor, QueryMatch, StreamingIterator};
 
 /// Bumped whenever the extraction logic changes output for the same query.
-const REVISION: u32 = 4;
+const REVISION: u32 = 5;
 /// How the built-in languages write the object a method runs on.
 const ENCLOSING_OBJECTS: &[&str] = &["self", "this", "cls"];
 /// Objects whose method is the parent's, not the enclosing type's own.
@@ -46,6 +46,75 @@ const ENCLOSING_TYPE: &str = "Self";
 const STANDARD_LIBRARY: &str = "std";
 const LOCAL_TYPE: &str = "local.type";
 const LOCAL_ALIAS: &str = "local.alias";
+/// Captures of a variable, parameter or field and its type: `binding.name`
+/// or `binding.field` (a field set through the enclosing object), with
+/// `binding.type` (written) or `binding.value` (a constructor).
+const BINDING: &str = "binding.";
+const BINDING_NAME: &str = "binding.name";
+const BINDING_FIELD: &str = "binding.field";
+const BINDING_TYPE: &str = "binding.type";
+const BINDING_VALUE: &str = "binding.value";
+/// Type names kept per binding: `a::Map<b::Key, c::Value>` needs three.
+const MAX_BINDING_TYPES: usize = 4;
+/// What a declarator ends in: the declared name.
+const DECLARED_NAMES: &[&str] = &["identifier", "field_identifier", "property_identifier"];
+/// Nodes naming a type, in the type part of a declaration.
+const TYPE_NAMES: &[&str] = &["type_identifier", "identifier"];
+/// Qualified names, taken whole up to their type arguments.
+const QUALIFIED_NAMES: &[&str] = &[
+    "qualified_identifier",
+    "scoped_type_identifier",
+    "scoped_identifier",
+    "nested_type_identifier",
+    "attribute",
+    "member_expression",
+];
+/// Types with type arguments.
+const GENERIC_TYPES: &[&str] = &[
+    "template_type",
+    "template_function",
+    "generic_type",
+    "subscript",
+];
+/// Type arguments.
+const TYPE_ARGUMENTS: &[&str] = &["template_argument_list", "type_arguments", "type_parameter"];
+/// Wrappers whose value is used as the value they hold: smart pointers and
+/// optionals. The members of any other generic type are its own, not those
+/// of its type arguments (`std::vector<Item>::begin`).
+const TRANSPARENT_TYPES: &[&str] = &[
+    "unique_ptr",
+    "shared_ptr",
+    "weak_ptr",
+    "optional",
+    "reference_wrapper",
+    // Constructors of the smart pointers above.
+    "make_unique",
+    "make_shared",
+    "QPointer",
+    "QSharedPointer",
+    "QScopedPointer",
+    "QWeakPointer",
+    "Box",
+    "Rc",
+    "Arc",
+    "Ref",
+    "RefMut",
+    "Cow",
+    "Pin",
+    "Optional",
+    "Union",
+    "Readonly",
+    "Partial",
+    "Required",
+];
+/// Parts of a type that hold no type the value has.
+const NOT_TYPES: &[&str] = &[
+    "field_declaration_list",
+    "enumerator_list",
+    "decltype",
+    "argument_list",
+    "arguments",
+];
 /// Bodies of functions, classes and namespaces in C and C++.
 const BODIES: &[&str] = &[
     "compound_statement",
@@ -176,6 +245,16 @@ struct ScopeCapture {
 }
 
 #[derive(Debug, Clone)]
+struct BindingCapture {
+    name: String,
+    /// Set through the enclosing object (`self.store = Store()`).
+    through_enclosing: bool,
+    types: Vec<String>,
+    inferred: bool,
+    at: usize,
+}
+
+#[derive(Debug, Clone)]
 struct RefCapture {
     kind: EdgeKind,
     name: String,
@@ -242,7 +321,8 @@ impl Extractor for QueryExtractor {
             }
             None => parser.parse(source, None).ok_or_else(no_tree)?,
         };
-        let (definitions, scopes, references) = self.capture(self.query()?, &tree, source);
+        let (definitions, scopes, references, bindings) =
+            self.capture(self.query()?, &tree, source);
         let lines = tree.root_node().end_position().row as u64 + 1;
         self.retained.put(path, source, tree);
         Ok(
@@ -250,6 +330,7 @@ impl Extractor for QueryExtractor {
                 source.len(),
                 lines,
                 references,
+                bindings,
             ),
         )
     }
@@ -261,7 +342,12 @@ impl QueryExtractor {
         query: &Query,
         tree: &tree_sitter::Tree,
         source: &[u8],
-    ) -> (Vec<Captured>, Vec<ScopeCapture>, Vec<RefCapture>) {
+    ) -> (
+        Vec<Captured>,
+        Vec<ScopeCapture>,
+        Vec<RefCapture>,
+        Vec<BindingCapture>,
+    ) {
         let names = query.capture_names();
         let source = Source::new(tree, source);
         let mut definitions: BTreeMap<(usize, usize), Captured> = BTreeMap::new();
@@ -269,10 +355,19 @@ impl QueryExtractor {
         let mut references: Vec<RefCapture> = Vec::new();
         let mut local_types = Vec::new();
         let mut aliases = Vec::new();
+        let mut bindings = Vec::new();
 
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(query, tree.root_node(), source.bytes);
         while let Some(found) = matches.next() {
+            let is_binding = found
+                .captures()
+                .iter()
+                .any(|capture| names[capture.index as usize].starts_with(BINDING));
+            if is_binding {
+                bindings.extend(read_binding(found, names, &source));
+                continue;
+            }
             if let Some(alias) = read_alias(found, names, &source) {
                 aliases.push(alias);
                 continue;
@@ -323,7 +418,21 @@ impl QueryExtractor {
                 expand_alias(reference, &aliases);
             }
         }
-        (definitions.into_values().collect(), scopes, references)
+        // A type parameter says nothing about the type.
+        for binding in &mut bindings {
+            binding.types.retain(|name| {
+                !local_types
+                    .iter()
+                    .any(|t| t.name == *name && contains(t.range, (binding.at, binding.at)))
+            });
+        }
+        bindings.retain(|binding| !binding.types.is_empty());
+        (
+            definitions.into_values().collect(),
+            scopes,
+            references,
+            bindings,
+        )
     }
 
     /// `None` for a match without a role or a name.
@@ -482,10 +591,37 @@ impl QueryExtractor {
             return (receiver, None);
         };
         let receiver = self.member_of(&source.text(object));
-        let object_name = (receiver == Receiver::ValueOrModule)
-            .then(|| name_of_object(object))
-            .flatten();
-        (receiver, object_name.map(|node| source.text(node)))
+        let on_value = matches!(receiver, Receiver::Value | Receiver::ValueOrModule);
+        (
+            receiver,
+            on_value.then(|| self.object_path(object, source)).flatten(),
+        )
+    }
+
+    /// The object of a call as names joined by `.`, the enclosing object
+    /// spelled [`ENCLOSING_FIELD`] without its dot; `None` for anything but
+    /// names and their members.
+    fn object_path<'tree>(
+        &self,
+        object: tree_sitter::Node<'tree>,
+        source: &Source<'tree>,
+    ) -> Option<String> {
+        if self.spec.member_access.contains(&object.kind()) || object.kind() == "attribute" {
+            let inner = object.named_child(0)?;
+            let last = u32::try_from(object.named_child_count().checked_sub(1)?).ok()?;
+            let member = object.named_child(last)?;
+            if inner == member {
+                return None;
+            }
+            let path = self.object_path(inner, source)?;
+            return Some(format!("{path}.{}", source.text(member)));
+        }
+        let text = source.text(object);
+        if ENCLOSING_OBJECTS.contains(&text.as_str()) {
+            return Some(ENCLOSING_FIELD.trim_end_matches('.').to_owned());
+        }
+        let is_name = matches!(object.kind(), "identifier" | "this" | "self");
+        is_name.then_some(text)
     }
 
     fn member_of(&self, object: &str) -> Receiver {
@@ -767,6 +903,130 @@ fn read_alias<'tree>(
         object: source.text(name_of_object(captured("alias.object")?)?),
         range: (scope.start_byte(), scope.end_byte()),
     })
+}
+
+/// A variable, parameter or field and its types, from a match of the
+/// `binding.*` captures; `None` where nothing names a type.
+fn read_binding<'tree>(
+    found: &QueryMatch<'_, 'tree>,
+    capture_names: &[&str],
+    source: &Source<'tree>,
+) -> Option<BindingCapture> {
+    let captured = |wanted: &str| {
+        found
+            .captures()
+            .iter()
+            .find(|capture| capture_names[capture.index as usize] == wanted)
+            .map(|capture| capture.node)
+    };
+    let (name, through_enclosing) = match captured(BINDING_FIELD) {
+        Some(field) => (field, true),
+        None => (declared_name(captured(BINDING_NAME)?, source)?, false),
+    };
+    let (written, inferred) = match captured(BINDING_TYPE) {
+        Some(written) => (written, false),
+        None => (captured(BINDING_VALUE)?, true),
+    };
+    let mut types = Vec::new();
+    type_names(written, source, &mut types);
+    types.retain(|name| name != ENCLOSING_TYPE);
+    types.truncate(MAX_BINDING_TYPES);
+    (!types.is_empty()).then(|| BindingCapture {
+        name: source.text(name),
+        through_enclosing,
+        types,
+        inferred,
+        at: name.start_byte(),
+    })
+}
+
+/// The name a declarator declares: `p` in `*p`, `&p` or `p = 0`. A function
+/// declarator declares no variable, unless it stands in a function body.
+fn declared_name<'tree>(
+    mut node: tree_sitter::Node<'tree>,
+    source: &Source<'tree>,
+) -> Option<tree_sitter::Node<'tree>> {
+    loop {
+        if DECLARED_NAMES.contains(&node.kind()) {
+            return Some(node);
+        }
+        if node.kind() == "function_declarator" && !is_local_declarator(node, source) {
+            return None;
+        }
+        node = node
+            .child_by_field_name("declarator")
+            .or_else(|| node.named_child(0))?;
+    }
+}
+
+/// Appends the type names in `node`, outermost first, without repeats.
+fn type_names<'tree>(
+    node: tree_sitter::Node<'tree>,
+    source: &Source<'tree>,
+    out: &mut Vec<String>,
+) {
+    let kind = node.kind();
+    if NOT_TYPES.contains(&kind) {
+        return;
+    }
+    if TYPE_NAMES.contains(&kind) {
+        push_new(out, source.text(node));
+        return;
+    }
+    if GENERIC_TYPES.contains(&kind) || QUALIFIED_NAMES.contains(&kind) {
+        let text = source.text(node);
+        let head: String = text
+            .split(['<', '['])
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        let arguments = type_arguments(node);
+        let last = head.rsplit([':', '.']).next().unwrap_or_default();
+        if arguments.is_empty() || !TRANSPARENT_TYPES.contains(&last) {
+            push_new(out, head);
+        } else {
+            for argument in arguments {
+                type_names(argument, source, out);
+            }
+        }
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        type_names(child, source, out);
+    }
+}
+
+fn push_new(out: &mut Vec<String>, name: String) {
+    if !name.is_empty() && !out.contains(&name) {
+        out.push(name);
+    }
+}
+
+/// The type arguments of a generic type, possibly qualified
+/// (`std::unique_ptr<Store>`) or written as a subscript (`Optional[Store]`).
+fn type_arguments(node: tree_sitter::Node<'_>) -> Vec<tree_sitter::Node<'_>> {
+    if node.kind() == "subscript" {
+        let mut cursor = node.walk();
+        return node
+            .children_by_field_name("subscript", &mut cursor)
+            .collect();
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if TYPE_ARGUMENTS.contains(&child.kind()) {
+            let mut cursor = child.walk();
+            return child.named_children(&mut cursor).collect();
+        }
+        if GENERIC_TYPES.contains(&child.kind()) || QUALIFIED_NAMES.contains(&child.kind()) {
+            let inner = type_arguments(child);
+            if !inner.is_empty() {
+                return inner;
+            }
+        }
+    }
+    Vec::new()
 }
 
 /// Turns the call of an alias into a call of what the innermost one around
@@ -1192,7 +1452,13 @@ impl<'a> Builder<'a> {
         result
     }
 
-    fn finish(self, source_len: usize, lines: u64, references: Vec<RefCapture>) -> FileGraph {
+    fn finish(
+        self,
+        source_len: usize,
+        lines: u64,
+        references: Vec<RefCapture>,
+        bindings: Vec<BindingCapture>,
+    ) -> FileGraph {
         let mut graph = FileGraph::default();
         graph.nodes.push(self.file_node(source_len, lines));
         for (index, definition) in self.definitions.iter().enumerate() {
@@ -1242,7 +1508,50 @@ impl<'a> Builder<'a> {
                 });
             }
         }
+        graph.bindings = self.bindings(bindings);
         graph
+    }
+
+    /// Places each binding: a local of the innermost function around it, a
+    /// field of the innermost type, or a name at the top level of the file.
+    fn bindings(&self, captured: Vec<BindingCapture>) -> Vec<Binding> {
+        let positions: Vec<usize> = captured.iter().map(|b| b.at).collect();
+        let innermost = self.innermost_at(&positions);
+        let mut bindings = Vec::new();
+        for (binding, innermost) in captured.into_iter().zip(innermost) {
+            let around = innermost.map(|i| (&self.definitions[i], self.qualified[i].as_str()));
+            let is_type = |kind: &NodeKind| matches!(kind, NodeKind::Type | NodeKind::Module);
+            let (scope, is_field) = match around {
+                Some((definition, qualified)) if is_type(&definition.kind) => {
+                    (qualified.to_owned(), true)
+                }
+                // A field set in a method belongs to the method's type.
+                Some((definition, qualified)) if binding.through_enclosing => {
+                    let owner = qualified
+                        .strip_suffix(definition.name.as_str())
+                        .and_then(|outer| outer.strip_suffix(self.separator))
+                        .unwrap_or_default();
+                    if owner.is_empty() {
+                        continue;
+                    }
+                    (owner.to_owned(), true)
+                }
+                Some((_, qualified)) => (qualified.to_owned(), false),
+                None if binding.through_enclosing => continue,
+                None => (String::new(), false),
+            };
+            let binding = Binding {
+                scope,
+                is_field,
+                name: binding.name,
+                types: binding.types,
+                inferred: binding.inferred,
+            };
+            if !bindings.contains(&binding) {
+                bindings.push(binding);
+            }
+        }
+        bindings
     }
 }
 
