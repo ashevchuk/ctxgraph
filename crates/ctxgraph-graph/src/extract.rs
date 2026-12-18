@@ -14,6 +14,9 @@
 //! - `@local.file`: the definitions inside the captured node are seen only
 //!   in their own file and the files including it (C and C++ internal
 //!   linkage).
+//! - `@shadow.name`: a variable or parameter; a call by its name alone later
+//!   in its scope (see [`LanguageSpec::variable_scopes`]) means it and is
+//!   dropped.
 //! - `@name` may be qualified or carry type arguments; the qualifiers of a
 //!   definition become its prefix.
 //! - `@reference.<kind>` with `@name`: a use of a name. Kinds: `call`,
@@ -36,7 +39,7 @@ use ctxgraph_core::{Error, Result};
 use tree_sitter::{Language, Parser, Query, QueryCursor, QueryMatch, StreamingIterator};
 
 /// Bumped whenever the extraction logic changes output for the same query.
-const REVISION: u32 = 9;
+const REVISION: u32 = 10;
 /// How the built-in languages write the object a method runs on.
 const ENCLOSING_OBJECTS: &[&str] = &["self", "this", "cls"];
 /// Objects whose method is the parent's, not the enclosing type's own.
@@ -49,6 +52,7 @@ const ENCLOSING_TYPE: &str = "Self";
 const STANDARD_LIBRARY: &str = "std";
 const LOCAL_TYPE: &str = "local.type";
 const LOCAL_FILE: &str = "local.file";
+const SHADOW_NAME: &str = "shadow.name";
 const LOCAL_ALIAS: &str = "local.alias";
 /// Captures of a variable, parameter or field and its type: `binding.name`
 /// or `binding.field` (a field set through the enclosing object), with
@@ -198,6 +202,9 @@ pub struct LanguageSpec {
     /// What using a name alone says about its target.
     pub bare_receiver: Receiver,
     pub imports: Imports,
+    /// Node kinds that bound the variables declared inside them; a variable
+    /// with none of them around it shadows nothing.
+    pub variable_scopes: &'static [&'static str],
     /// Rewrites what the grammar cannot read, keeping every byte offset.
     pub prepare: Option<Prepare>,
 }
@@ -284,6 +291,14 @@ struct Captures {
     type_of: Vec<TypeOfCapture>,
     /// Byte ranges whose definitions have internal linkage.
     file_local: Vec<(usize, usize)>,
+}
+
+/// A variable or parameter and the range in which its name means it.
+#[derive(Debug, Clone)]
+struct Shadow {
+    name: String,
+    at: usize,
+    scope: (usize, usize),
 }
 
 #[derive(Debug, Clone)]
@@ -405,16 +420,17 @@ impl QueryExtractor {
         let mut bindings = Vec::new();
         let mut type_of = Vec::new();
         let mut file_local = Vec::new();
+        let mut shadows = Vec::new();
 
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(query, tree.root_node(), source.bytes);
         while let Some(found) = matches.next() {
-            if let Some(local) = found
-                .captures()
-                .iter()
-                .find(|capture| names[capture.index as usize] == LOCAL_FILE)
-            {
-                file_local.push((local.node.start_byte(), local.node.end_byte()));
+            if let Some(local) = captured_node(found, names, LOCAL_FILE) {
+                file_local.push((local.start_byte(), local.end_byte()));
+                continue;
+            }
+            if let Some(variable) = captured_node(found, names, SHADOW_NAME) {
+                shadows.extend(self.shadow(variable, &source));
                 continue;
             }
             let is_binding = found
@@ -484,6 +500,7 @@ impl QueryExtractor {
                 expand_alias(reference, &aliases);
             }
         }
+        drop_shadowed(&mut references, &shadows, &definitions);
         drop_type_parameters(&local_types, &mut bindings, &mut type_of);
         Captures {
             definitions: definitions.into_values().collect(),
@@ -493,6 +510,31 @@ impl QueryExtractor {
             type_of,
             file_local,
         }
+    }
+
+    /// `variable` and its scope; `None` outside every scope. The variable
+    /// is seen after its declaration, which holds its initializer
+    /// (`let payload = payload();` calls the function).
+    fn shadow<'tree>(
+        &self,
+        variable: tree_sitter::Node<'tree>,
+        source: &Source<'tree>,
+    ) -> Option<Shadow> {
+        let is_scope =
+            |node: tree_sitter::Node<'_>| self.spec.variable_scopes.contains(&node.kind());
+        let declaration = source.parent(variable).filter(|parent| !is_scope(*parent));
+        let mut node = variable;
+        while let Some(parent) = source.parent(node) {
+            if is_scope(parent) {
+                return Some(Shadow {
+                    name: source.text(variable),
+                    at: declaration.unwrap_or(variable).end_byte(),
+                    scope: (parent.start_byte(), parent.end_byte()),
+                });
+            }
+            node = parent;
+        }
+        None
     }
 
     /// `None` for a match without a role or a name.
@@ -1387,6 +1429,51 @@ impl<'tree> Source<'tree> {
 enum Container {
     Definition(usize),
     Scope(usize),
+}
+
+/// The node of the capture called `wanted` in `found`.
+fn captured_node<'tree>(
+    found: &QueryMatch<'_, 'tree>,
+    names: &[&str],
+    wanted: &str,
+) -> Option<tree_sitter::Node<'tree>> {
+    found
+        .captures()
+        .iter()
+        .find(|capture| names[capture.index as usize] == wanted)
+        .map(|capture| capture.node)
+}
+
+/// Drops the calls by a name alone that mean a variable declared before
+/// them in an enclosing scope, unless a definition of that name lies in the
+/// scope too.
+fn drop_shadowed(
+    references: &mut Vec<RefCapture>,
+    shadows: &[Shadow],
+    definitions: &BTreeMap<(usize, usize), Captured>,
+) {
+    if shadows.is_empty() {
+        return;
+    }
+    let within =
+        |outer: (usize, usize), inner: (usize, usize)| outer.0 <= inner.0 && inner.1 <= outer.1;
+    let means_variable = |call: &RefCapture| {
+        shadows.iter().any(|shadow| {
+            shadow.name == call.name
+                && shadow.at <= call.name_range.0
+                && within(shadow.scope, call.name_range)
+                && !definitions
+                    .values()
+                    .any(|d| d.name == call.name && within(shadow.scope, d.range))
+        })
+    };
+    references.retain(|call| {
+        let by_name = matches!(call.receiver, Receiver::Name | Receiver::NameOrMember);
+        !(call.kind == EdgeKind::Calls
+            && by_name
+            && call.qualifier.is_none()
+            && means_variable(call))
+    });
 }
 
 /// The definitions lying in one of `ranges`.

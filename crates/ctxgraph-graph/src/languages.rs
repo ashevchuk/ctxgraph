@@ -29,6 +29,31 @@ pub const BUILTIN_LANGUAGES: &[&str] = &[
 #[cfg(any(feature = "lang-c", feature = "lang-cpp"))]
 const C_FAMILY_EXPAND: &[&str] = &["function_definition"];
 
+/// Where C and C++ variables are seen: blocks, function and lambda bodies
+/// with their parameters, loops with what they declare.
+#[cfg(any(feature = "lang-c", feature = "lang-cpp"))]
+const C_FAMILY_SCOPES: &[&str] = &[
+    "compound_statement",
+    "function_definition",
+    "lambda_expression",
+    "for_statement",
+    "for_range_loop",
+];
+
+/// Where JavaScript and TypeScript variables are seen (`var` reaches the
+/// whole function; its block is the nearer, smaller choice).
+#[cfg(any(feature = "lang-javascript", feature = "lang-typescript"))]
+const JS_SCOPES: &[&str] = &[
+    "statement_block",
+    "function_declaration",
+    "function_expression",
+    "generator_function_declaration",
+    "arrow_function",
+    "method_definition",
+    "for_statement",
+    "for_in_statement",
+];
+
 #[cfg(feature = "lang-typescript")]
 fn typescript_spec(tsx: bool) -> crate::extract::LanguageSpec {
     let (name, extensions, language): (_, &[_], _) = if tsx {
@@ -52,6 +77,7 @@ fn typescript_spec(tsx: bool) -> crate::extract::LanguageSpec {
         bare_receiver: ctxgraph_core::graph::Receiver::Name,
         imports: crate::extract::Imports::Script,
         prepare: None,
+        variable_scopes: JS_SCOPES,
     }
 }
 
@@ -78,6 +104,7 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 bare_receiver: ctxgraph_core::graph::Receiver::NameOrMember,
                 imports: crate::extract::Imports::Include,
                 prepare: Some(|source| crate::macros::hide(source, false)),
+                variable_scopes: C_FAMILY_SCOPES,
             },
             query(&[tree_sitter_c::TAGS_QUERY, include_str!("../queries/c.scm")]),
         )),
@@ -95,6 +122,7 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 bare_receiver: ctxgraph_core::graph::Receiver::NameOrMember,
                 imports: crate::extract::Imports::Include,
                 prepare: Some(|source| crate::macros::hide(source, true)),
+                variable_scopes: C_FAMILY_SCOPES,
             },
             query(&[
                 tree_sitter_cpp::TAGS_QUERY,
@@ -115,6 +143,7 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 bare_receiver: ctxgraph_core::graph::Receiver::Name,
                 imports: crate::extract::Imports::Dotted,
                 prepare: None,
+                variable_scopes: &["function_definition", "lambda"],
             },
             query(&[
                 tree_sitter_python::TAGS_QUERY,
@@ -144,6 +173,7 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 bare_receiver: ctxgraph_core::graph::Receiver::Name,
                 imports: crate::extract::Imports::Script,
                 prepare: None,
+                variable_scopes: JS_SCOPES,
             },
             query(&[
                 tree_sitter_javascript::TAGS_QUERY,
@@ -164,6 +194,7 @@ pub fn builtin_spec(name: &str) -> Option<(crate::extract::LanguageSpec, String)
                 bare_receiver: ctxgraph_core::graph::Receiver::Name,
                 imports: crate::extract::Imports::Names,
                 prepare: None,
+                variable_scopes: &["block", "function_item", "closure_expression"],
             },
             query(&[
                 tree_sitter_rust::TAGS_QUERY,

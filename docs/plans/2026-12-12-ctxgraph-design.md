@@ -380,7 +380,14 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   visible. A C or C++ definition with internal linkage, declared `static`
   outside a class or inside an anonymous namespace, is visible only in its
   own file and in the files that include it, directly or not
-  (`FileGraph::file_local`, captured as `@local.file`). Among
+  (`FileGraph::file_local`, captured as `@local.file`). A variable or
+  parameter (`@shadow.name`) shadows its name for the rest of its scope, the
+  closest enclosing node of a kind in `LanguageSpec::variable_scopes` (a
+  block in C, C++, JavaScript, TypeScript and Rust, a function in Python):
+  a call by that name alone after the declaration means the variable
+  (`auto run = [&](...) {...}; run(...)`), so the extractor drops it,
+  unless a definition of that name lies in the same scope (`const helper =
+  () => ...`), which the resolver then finds. Among
   several definitions in the deciding scope, a name alone means the one in
   the innermost block that encloses the reference, and a call on the
   enclosing object (`self.parse()`) means that object's own method. A name

@@ -1553,3 +1553,35 @@ extern \"C\" { static void hook() {} }
     let c = "static int count(void) { return 0; }\nint total(void) { return count(); }\n";
     assert_eq!(file_local("c", "a.c", c), ["a.c#count"]);
 }
+
+#[test]
+fn calls_of_variables_and_parameters_are_dropped() {
+    let rust = "\
+fn f(cb: fn()) {
+    cb();
+    let g = || 1;
+    g();
+    helper();
+    let payload = payload();
+    payload();
+}
+";
+    assert_eq!(
+        references_in("rust", "a.rs", rust, &EdgeKind::Calls),
+        ["helper - name", "payload - name"]
+    );
+    let typescript = "\
+function f(cb: () => void, opt?: () => void) {
+  cb();
+  opt();
+  const made = make();
+  made();
+  helper();
+  [1].map((each) => each());
+}
+";
+    assert_eq!(
+        references_in("typescript", "a.ts", typescript, &EdgeKind::Calls),
+        ["make - name", "helper - name", "map - value_or_module"]
+    );
+}

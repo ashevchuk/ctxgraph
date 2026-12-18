@@ -935,3 +935,73 @@ void own() { store.save(); }
         ["cache/cache.h#Cache::save"]
     );
 }
+
+#[test]
+fn a_local_variable_shadows_a_function_of_its_name() {
+    let cpp = indexed_project(
+        "cpp",
+        &[
+            ("lib/run.h", "void run(int n);\nvoid step(int n);\n"),
+            (
+                "app/main.cpp",
+                "\
+#include \"lib/run.h\"
+void early() { run(1); auto run = [](int n) {}; run(2); }
+void later() {
+  if (true) { auto step = [](int n) {}; step(1); }
+  step(2);
+}
+void param(void (*cb)(int), int run) { run(3); }
+",
+            ),
+        ],
+    );
+    assert_eq!(calls_of(&cpp, "app/main.cpp#early"), ["lib/run.h#run"]);
+    assert_eq!(calls_of(&cpp, "app/main.cpp#later"), ["lib/run.h#step"]);
+    assert_eq!(calls_of(&cpp, "app/main.cpp#param"), Vec::<String>::new());
+
+    let python = indexed_project(
+        "python",
+        &[
+            ("lib.py", "def handler():\n    pass\n"),
+            (
+                "app.py",
+                "\
+def apply(handler):
+    handler()
+
+def plain():
+    handler()
+",
+            ),
+        ],
+    );
+    assert_eq!(calls_of(&python, "app.py#apply"), Vec::<String>::new());
+    assert_eq!(calls_of(&python, "app.py#plain"), ["lib.py#handler"]);
+
+    let javascript = indexed_project(
+        "javascript",
+        &[
+            ("lib.js", "function helper() {}\nfunction made() {}\n"),
+            (
+                "app.js",
+                "\
+function own() {
+  const helper = () => 1;
+  helper();
+}
+function local() {
+  const made = make();
+  made();
+}
+",
+            ),
+        ],
+    );
+    assert_eq!(calls_of(&javascript, "app.js#own"), ["app.js#own.helper"]);
+    let made: Vec<String> = calls_of(&javascript, "app.js#local")
+        .into_iter()
+        .filter(|t| t.ends_with("made"))
+        .collect();
+    assert_eq!(made, Vec::<String>::new());
+}

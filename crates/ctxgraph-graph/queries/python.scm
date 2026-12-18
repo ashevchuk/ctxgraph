@@ -52,3 +52,16 @@
 (function_definition
   name: (identifier) @type_of.function
   return_type: (type) @type_of.type)
+
+; Variables and parameters, which shadow functions of their name.
+(parameters
+  [
+    (identifier) @shadow.name
+    (typed_parameter (identifier) @shadow.name)
+    (default_parameter name: (identifier) @shadow.name)
+    (typed_default_parameter name: (identifier) @shadow.name)
+  ])
+
+(lambda_parameters (identifier) @shadow.name)
+
+(assignment left: (identifier) @shadow.name)

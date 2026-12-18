@@ -150,3 +150,12 @@
 (type_alias_declaration
   name: (type_identifier) @type_of.alias
   value: (_) @type_of.type)
+
+; Variables and parameters, which shadow functions of their name.
+(variable_declarator name: (identifier) @shadow.name)
+
+(arrow_function parameter: (identifier) @shadow.name)
+
+(required_parameter pattern: (identifier) @shadow.name)
+
+(optional_parameter pattern: (identifier) @shadow.name)

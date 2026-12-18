@@ -58,3 +58,23 @@
   [(function_definition (storage_class_specifier) @_static)
    (declaration (storage_class_specifier) @_static)] @local.file
   (#eq? @_static "static"))
+
+; Variables and parameters, which shadow functions of their name.
+(declaration
+  declarator: [
+    (identifier) @shadow.name
+    (init_declarator declarator: (identifier) @shadow.name)
+    (init_declarator declarator: (pointer_declarator declarator: (identifier) @shadow.name))
+  ])
+
+(function_definition
+  declarator: (function_declarator
+    parameters: (parameter_list
+      (parameter_declaration
+        declarator: [
+          (identifier) @shadow.name
+          (pointer_declarator declarator: (identifier) @shadow.name)
+          (function_declarator
+            declarator: (parenthesized_declarator
+              (pointer_declarator declarator: (identifier) @shadow.name)))
+        ]))))

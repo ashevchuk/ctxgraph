@@ -113,3 +113,10 @@
   type_parameters: (type_parameters
     (type_parameter
       name: (type_identifier) @name))) @local.type
+
+; Variables and parameters, which shadow functions of their name.
+(let_declaration pattern: (identifier) @shadow.name)
+
+(parameter pattern: (identifier) @shadow.name)
+
+(closure_parameters (identifier) @shadow.name)

@@ -78,3 +78,14 @@
       (call_expression
         function: [(identifier) (member_expression)] @binding.value))
   ])
+
+; Variables and parameters, which shadow functions of their name.
+(variable_declarator name: (identifier) @shadow.name)
+
+(arrow_function parameter: (identifier) @shadow.name)
+
+(formal_parameters
+  [
+    (identifier) @shadow.name
+    (assignment_pattern left: (identifier) @shadow.name)
+  ])

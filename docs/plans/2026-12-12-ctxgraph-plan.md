@@ -34,6 +34,7 @@ Phase 7:
 | Types of call chains, method results and fields; factories chosen by visibility | 5.4 | done |
 | Definitions narrowed to the files a file imports | 5.4 | done |
 | C and C++ internal linkage, globals declared in included files, names in the global namespace | 5.4 | done |
+| Calls of local variables and parameters not linked to functions of their name | 5.4 | done |
 | Latency budgets measured on a disk | 5.11 | the two above open |
 | Hosts Codex and Gemini CLI; languages Java, Perl, shell | none yet | postponed until the existing parts hold up on real projects and sessions |
 
