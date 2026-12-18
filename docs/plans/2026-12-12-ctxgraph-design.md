@@ -458,6 +458,29 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   declares no method of that name, keeps the type. A step whose
   type is unknown leaves the call to the rules for a value. Bindings
   initialized from one another are followed four deep, so a cycle ends.
+- A collection keeps what it holds: a type `Vec<Item>`, `std::vector<Item>`,
+  `list[Item]` or `Item[]` is stored as the collection (`Vec`, `Array` for
+  `Item[]`) and as `[]Item`, which no project type is, so a call on the
+  collection stays a library type's. The variable of a loop over a path
+  (`for item in &self.items`, `for item in items.iter()`, `for item in
+  self.items:`, `for (const item of items)`, `for (auto& item : items)`)
+  is bound to that path with an element step `[]`, which takes `[]` off
+  the types before it; maps and loops over anything else bind nothing.
+- A built-in type (`str`, `usize`, `string`, `number`) is a type name like
+  any other, so a value of one is a library type's; `void` is none, as
+  nothing has it.
+- A module imported under another name (`import security_e2e as e2e`,
+  `from pkg import helpers as h`) is called through its own name:
+  `e2e.check()` is stored as made on `security_e2e`.
+- Bindings and calls on a value keep their line. Of the locals of one
+  function with the name of the object, the last declared at or before the
+  call's line counts, so a lambda's parameter and a later loop variable of
+  the same name keep their own types; a call on a value is stored once per
+  line, not once per function.
+- A JavaScript or TypeScript constructor is no definition (the grammar's
+  tags query leaves it out), so its parameters lie directly in the class;
+  they bind nothing, and only one with an accessibility modifier
+  (`private api: Api`) is a field.
 - Macros without a semicolon (`Q_OBJECT`, `LIB_BEGIN_NAMESPACE`, a
   `LIB_INLINE` or `LIB_DEPRECATED(...)` in front of a declaration) and Qt's
   `slots`, `signals`, `Q_PROPERTY(...)` and the types in `SIGNAL(...)` break

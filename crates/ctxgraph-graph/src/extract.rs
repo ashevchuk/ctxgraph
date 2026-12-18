@@ -14,6 +14,9 @@
 //! - `@local.file`: the definitions inside the captured node are seen only
 //!   in their own file and the files including it (C and C++ internal
 //!   linkage).
+//! - `@module.alias` with `@module.name` (and `@module.from`, the package
+//!   it is imported from): a module imported under another name; a call on
+//!   that name is a call on the module.
 //! - `@shadow.name`: a variable or parameter; a call by its name alone later
 //!   in its scope (see [`LanguageSpec::variable_scopes`]) means it and is
 //!   dropped.
@@ -31,15 +34,15 @@ use std::sync::OnceLock;
 
 use crate::retained::RetainedTrees;
 use ctxgraph_core::graph::{
-    ANY_EXTENSION, Binding, CALL_STEP, Confidence, ENCLOSING_FIELD, Edge, EdgeKind, FileGraph,
-    Node, NodeId, NodeKind, Receiver, Reference, Span, TypeOf, TypeOfKind,
+    ANY_EXTENSION, Binding, CALL_STEP, Confidence, ELEMENT_STEP, ENCLOSING_FIELD, Edge, EdgeKind,
+    FileGraph, Node, NodeId, NodeKind, Receiver, Reference, Span, TypeOf, TypeOfKind,
 };
 use ctxgraph_core::traits::Extractor;
 use ctxgraph_core::{Error, Result};
 use tree_sitter::{Language, Parser, Query, QueryCursor, QueryMatch, StreamingIterator};
 
 /// Bumped whenever the extraction logic changes output for the same query.
-const REVISION: u32 = 10;
+const REVISION: u32 = 12;
 /// How the built-in languages write the object a method runs on.
 const ENCLOSING_OBJECTS: &[&str] = &["self", "this", "cls"];
 /// Objects whose method is the parent's, not the enclosing type's own.
@@ -53,6 +56,9 @@ const STANDARD_LIBRARY: &str = "std";
 const LOCAL_TYPE: &str = "local.type";
 const LOCAL_FILE: &str = "local.file";
 const SHADOW_NAME: &str = "shadow.name";
+const MODULE_ALIAS: &str = "module.alias";
+const MODULE_NAME: &str = "module.name";
+const MODULE_FROM: &str = "module.from";
 const LOCAL_ALIAS: &str = "local.alias";
 /// Captures of a variable, parameter or field and its type: `binding.name`
 /// or `binding.field` (a field set through the enclosing object), with
@@ -62,6 +68,8 @@ const BINDING_NAME: &str = "binding.name";
 const BINDING_FIELD: &str = "binding.field";
 const BINDING_TYPE: &str = "binding.type";
 const BINDING_VALUE: &str = "binding.value";
+/// What a loop's variable (`@binding.name`) takes the elements of.
+const BINDING_ELEMENT: &str = "binding.element";
 /// Captures of what a type alias stands for or a function returns:
 /// `type_of.alias` (the alias's name) or `type_of.function` (the function's
 /// name or declarator), with `type_of.type`.
@@ -76,8 +84,15 @@ const RETURN_WRAPPERS: &[&str] = &["Result", "Option", "Promise"];
 const MAX_BINDING_TYPES: usize = 4;
 /// What a declarator ends in: the declared name.
 const DECLARED_NAMES: &[&str] = &["identifier", "field_identifier", "property_identifier"];
-/// Nodes naming a type, in the type part of a declaration.
-const TYPE_NAMES: &[&str] = &["type_identifier", "identifier"];
+/// Nodes naming a type, in the type part of a declaration. The built-in
+/// types (`str`, `string`) count: a value of one has no method of the
+/// project.
+const TYPE_NAMES: &[&str] = &[
+    "type_identifier",
+    "identifier",
+    "primitive_type",
+    "predefined_type",
+];
 /// Qualified names, taken whole up to their type arguments.
 const QUALIFIED_NAMES: &[&str] = &[
     "qualified_identifier",
@@ -111,6 +126,45 @@ const GENERIC_TYPES: &[&str] = &[
     "generic_type",
     "subscript",
 ];
+/// Declarator nodes around a declared name, at most: `&*name` in C++.
+const MAX_DECLARATOR_DEPTH: usize = 4;
+/// The type of what has no value, which no binding or return type needs.
+const NO_VALUE: &str = "void";
+/// Types written as what they hold with brackets: `Item[]`, `[Item]`.
+const ARRAY_TYPES: &[&str] = &["array_type"];
+/// Generic collections whose first type argument is what they hold.
+const COLLECTIONS: &[&str] = &[
+    "Vec",
+    "VecDeque",
+    "LinkedList",
+    "HashSet",
+    "BTreeSet",
+    "BinaryHeap",
+    "vector",
+    "list",
+    "deque",
+    "set",
+    "unordered_set",
+    "multiset",
+    "array",
+    "span",
+    "QList",
+    "QVector",
+    "QSet",
+    "List",
+    "Set",
+    "FrozenSet",
+    "frozenset",
+    "Sequence",
+    "MutableSequence",
+    "Iterable",
+    "Iterator",
+    "Collection",
+    "Array",
+    "ReadonlyArray",
+];
+/// Calls that iterate over what they are called on: `items.iter()`.
+const ITERATION_CALLS: &[&str] = &["iter", "iter_mut", "into_iter"];
 /// Type arguments.
 const TYPE_ARGUMENTS: &[&str] = &["template_argument_list", "type_arguments", "type_parameter"];
 /// Wrappers whose value is used as the value they hold: smart pointers and
@@ -318,6 +372,9 @@ struct BindingCapture {
     types: Vec<String>,
     inferred: bool,
     at: usize,
+    line: u64,
+    /// Declared as a parameter.
+    parameter: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -421,6 +478,7 @@ impl QueryExtractor {
         let mut type_of = Vec::new();
         let mut file_local = Vec::new();
         let mut shadows = Vec::new();
+        let mut module_aliases = Vec::new();
 
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(query, tree.root_node(), source.bytes);
@@ -439,7 +497,8 @@ impl QueryExtractor {
                 .any(|capture| names[capture.index as usize].starts_with(BINDING));
             if is_binding {
                 let method_call = |callee| self.method_call_path(callee, &source);
-                bindings.extend(read_binding(found, names, &source, &method_call));
+                let element = |collection| self.element_path(collection, &source);
+                bindings.extend(read_binding(found, names, &source, &method_call, &element));
                 continue;
             }
             let is_type_of = found
@@ -448,6 +507,10 @@ impl QueryExtractor {
                 .any(|capture| names[capture.index as usize].starts_with(TYPE_OF));
             if is_type_of {
                 type_of.extend(read_type_of(found, names, &source));
+                continue;
+            }
+            if let Some(local) = captured_node(found, names, MODULE_ALIAS) {
+                module_aliases.extend(read_module_alias(found, names, local, &source));
                 continue;
             }
             if let Some(alias) = read_alias(found, names, &source) {
@@ -496,9 +559,7 @@ impl QueryExtractor {
             !redundant && !local
         });
         for reference in &mut references {
-            if reference.kind == EdgeKind::Calls && reference.receiver == Receiver::Name {
-                expand_alias(reference, &aliases);
-            }
+            expand_aliases(reference, &aliases, &module_aliases);
         }
         drop_shadowed(&mut references, &shadows, &definitions);
         drop_type_parameters(&local_types, &mut bindings, &mut type_of);
@@ -775,6 +836,49 @@ impl QueryExtractor {
         }
     }
 
+    /// The object path of an element of `collection`, which a loop goes
+    /// over: `items.[]` for `&items` or `items.iter()`.
+    fn element_path<'tree>(
+        &self,
+        mut collection: tree_sitter::Node<'tree>,
+        source: &Source<'tree>,
+    ) -> Option<String> {
+        loop {
+            collection = if collection.kind() == "reference_expression" {
+                collection.child_by_field_name("value")?
+            } else if let Some(object) = self.iterated(collection, source) {
+                object
+            } else {
+                break;
+            };
+        }
+        Some(format!(
+            "{}.{ELEMENT_STEP}",
+            self.object_path(collection, source)?
+        ))
+    }
+
+    /// What a call of an [`ITERATION_CALLS`] method is made on.
+    fn iterated<'tree>(
+        &self,
+        call: tree_sitter::Node<'tree>,
+        source: &Source<'tree>,
+    ) -> Option<tree_sitter::Node<'tree>> {
+        if !CALLS.contains(&call.kind()) {
+            return None;
+        }
+        let function = call.child_by_field_name("function")?;
+        if !self.is_member_access(function) {
+            return None;
+        }
+        let last = u32::try_from(function.named_child_count().checked_sub(1)?).ok()?;
+        let method = source.text(function.named_child(last)?);
+        ITERATION_CALLS
+            .contains(&method.as_str())
+            .then(|| function.named_child(0))
+            .flatten()
+    }
+
     fn is_member_access(&self, node: tree_sitter::Node<'_>) -> bool {
         self.spec.member_access.contains(&node.kind()) || node.kind() == "attribute"
     }
@@ -1045,6 +1149,19 @@ fn read_alias<'tree>(
     };
     let declaration = captured(LOCAL_ALIAS)?;
     let local = captured("name")?;
+    Some(Alias {
+        local: source.text(local),
+        property: source.text(captured("alias.property").unwrap_or(local)),
+        object: source.text(name_of_object(captured("alias.object")?)?),
+        range: declared_in(declaration, source),
+    })
+}
+
+/// The function `declaration` is in, or the whole file.
+fn declared_in<'tree>(
+    declaration: tree_sitter::Node<'tree>,
+    source: &Source<'tree>,
+) -> (usize, usize) {
     let mut scope = declaration;
     while let Some(parent) = source.parent(scope) {
         scope = parent;
@@ -1052,22 +1169,69 @@ fn read_alias<'tree>(
             break;
         }
     }
-    Some(Alias {
+    (scope.start_byte(), scope.end_byte())
+}
+
+/// A module imported under another name: `e2e` for `security_e2e`.
+#[derive(Debug, Clone)]
+struct ModuleAlias {
+    local: String,
+    module: String,
+    range: (usize, usize),
+}
+
+fn read_module_alias<'tree>(
+    found: &QueryMatch<'_, 'tree>,
+    names: &[&str],
+    local: tree_sitter::Node<'tree>,
+    source: &Source<'tree>,
+) -> Option<ModuleAlias> {
+    let name = source.text(captured_node(found, names, MODULE_NAME)?);
+    let module = match captured_node(found, names, MODULE_FROM) {
+        Some(package) => format!("{}.{name}", source.text(package)),
+        None => name,
+    };
+    Some(ModuleAlias {
         local: source.text(local),
-        property: source.text(captured("alias.property").unwrap_or(local)),
-        object: source.text(name_of_object(captured("alias.object")?)?),
-        range: (scope.start_byte(), scope.end_byte()),
+        module,
+        range: declared_in(local, source),
     })
+}
+
+/// Turns a call on a module's other name into a call on the module.
+fn expand_module_alias(call: &mut RefCapture, aliases: &[ModuleAlias]) {
+    if call.receiver != Receiver::ValueOrModule {
+        return;
+    }
+    let Some(qualifier) = &call.qualifier else {
+        return;
+    };
+    let (head, rest) = match qualifier.split_once('.') {
+        Some((head, rest)) => (head, Some(rest)),
+        None => (qualifier.as_str(), None),
+    };
+    let alias = aliases
+        .iter()
+        .filter(|alias| alias.local == head && contains(alias.range, call.name_range))
+        .min_by_key(|alias| alias.range.1 - alias.range.0);
+    if let Some(alias) = alias {
+        call.qualifier = Some(match rest {
+            Some(rest) => format!("{}.{rest}", alias.module),
+            None => alias.module.clone(),
+        });
+    }
 }
 
 /// A variable, parameter or field and its types, from a match of the
 /// `binding.*` captures; `None` where nothing names a type.
-/// `method_call` gives the object path of an initializer calling a method.
+/// `method_call` gives the object path of an initializer calling a method,
+/// `element` that of an element of what a loop goes over.
 fn read_binding<'tree>(
     found: &QueryMatch<'_, 'tree>,
     capture_names: &[&str],
     source: &Source<'tree>,
     method_call: &dyn Fn(tree_sitter::Node<'tree>) -> Option<String>,
+    element: &dyn Fn(tree_sitter::Node<'tree>) -> Option<String>,
 ) -> Option<BindingCapture> {
     let captured = |wanted: &str| {
         found
@@ -1080,6 +1244,18 @@ fn read_binding<'tree>(
         Some(field) => (field, true),
         None => (declared_name(captured(BINDING_NAME)?, source)?, false),
     };
+    if let Some(collection) = captured(BINDING_ELEMENT).filter(|_| captured(BINDING_TYPE).is_none())
+    {
+        return Some(BindingCapture {
+            name: source.text(name),
+            through_enclosing,
+            types: vec![element(collection)?],
+            inferred: true,
+            at: name.start_byte(),
+            line: line_of(name),
+            parameter: false,
+        });
+    }
     let (written, inferred) = match captured(BINDING_TYPE) {
         Some(written) => (written, false),
         None => (captured(BINDING_VALUE)?, true),
@@ -1097,7 +1273,42 @@ fn read_binding<'tree>(
         types,
         inferred,
         at: name.start_byte(),
+        line: line_of(name),
+        parameter: is_parameter(name, source),
     })
+}
+
+/// Whether `name` is declared by a parameter: one of the few nodes around
+/// it, between the name and the parameter list, is one.
+fn is_parameter<'tree>(name: tree_sitter::Node<'tree>, source: &Source<'tree>) -> bool {
+    let mut node = name;
+    for _ in 0..MAX_DECLARATOR_DEPTH {
+        let Some(parent) = source.parent(node) else {
+            return false;
+        };
+        if parent.kind().contains("parameter") {
+            return true;
+        }
+        node = parent;
+    }
+    false
+}
+
+/// The scopes and names of locals declared more than once in one function,
+/// whose calls may mean different types on different lines.
+fn declared_more_than_once(bindings: &[Binding]) -> HashSet<(&str, &str)> {
+    let mut seen = HashSet::new();
+    bindings
+        .iter()
+        .filter(|binding| !binding.is_field)
+        .map(|binding| (binding.scope.as_str(), binding.name.as_str()))
+        .filter(|local| !seen.insert(*local))
+        .collect()
+}
+
+/// The line `node` starts on, from 1.
+fn line_of(node: tree_sitter::Node<'_>) -> u64 {
+    node.start_position().row as u64 + 1
 }
 
 /// Leaves out the type parameters in scope, which say nothing about a type,
@@ -1108,9 +1319,10 @@ fn drop_type_parameters(
     type_of: &mut Vec<TypeOfCapture>,
 ) {
     let is_parameter = |name: &String, at: usize| {
+        let held = name.trim_start_matches(ELEMENT_STEP);
         parameters
             .iter()
-            .any(|t| t.name == *name && contains(t.range, (at, at)))
+            .any(|t| t.name == held && contains(t.range, (at, at)))
     };
     for binding in bindings.iter_mut() {
         let at = binding.at;
@@ -1239,7 +1451,19 @@ fn type_names<'tree>(
         return;
     }
     if TYPE_NAMES.contains(&kind) {
-        push_new(out, source.text(node));
+        let name = source.text(node);
+        if name != NO_VALUE {
+            push_new(out, name);
+        }
+        return;
+    }
+    if ARRAY_TYPES.contains(&kind) {
+        if let Some(element) = node
+            .child_by_field_name("element")
+            .or_else(|| node.named_child(0))
+        {
+            push_elements(element, source, transparent, out);
+        }
         return;
     }
     if GENERIC_TYPES.contains(&kind) || QUALIFIED_NAMES.contains(&kind) {
@@ -1261,7 +1485,14 @@ fn type_names<'tree>(
             &[]
         };
         if wrapped.is_empty() {
+            let collection_of = arguments
+                .first()
+                .copied()
+                .filter(|_| COLLECTIONS.contains(&last));
             push_new(out, head);
+            if let Some(element) = collection_of {
+                push_elements(element, source, transparent, out);
+            }
         }
         for &argument in wrapped {
             type_names(argument, source, transparent, out);
@@ -1271,6 +1502,20 @@ fn type_names<'tree>(
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         type_names(child, source, transparent, out);
+    }
+}
+
+/// The types of `element` as what a collection holds: `[]Item`.
+fn push_elements<'tree>(
+    element: tree_sitter::Node<'tree>,
+    source: &Source<'tree>,
+    transparent: &[&str],
+    out: &mut Vec<String>,
+) {
+    let mut held = Vec::new();
+    type_names(element, source, transparent, &mut held);
+    for name in held {
+        push_new(out, format!("{ELEMENT_STEP}{name}"));
     }
 }
 
@@ -1310,6 +1555,15 @@ fn type_arguments(node: tree_sitter::Node<'_>) -> Vec<tree_sitter::Node<'_>> {
         }
     }
     Vec::new()
+}
+
+/// Turns a call through an alias or a module's other name into a call of
+/// what it stands for.
+fn expand_aliases(call: &mut RefCapture, aliases: &[Alias], module_aliases: &[ModuleAlias]) {
+    if call.kind == EdgeKind::Calls && call.receiver == Receiver::Name {
+        expand_alias(call, aliases);
+    }
+    expand_module_alias(call, module_aliases);
 }
 
 /// Turns the call of an alias into a call of what the innermost one around
@@ -1830,16 +2084,31 @@ impl<'a> Builder<'a> {
         let positions: Vec<usize> = references.iter().map(|r| r.range.0).collect();
         let innermost = self.innermost_at(&positions);
         let mut seen = HashSet::new();
+        graph.bindings = self.bindings(bindings);
+        let declared_again = declared_more_than_once(&graph.bindings);
         for (reference, innermost) in references.into_iter().zip(innermost) {
             let Some(from) = self.owner_of(&reference, innermost) else {
                 continue;
             };
+            // The object of a call on a value may be another variable of
+            // the same name further down.
+            let object = reference
+                .qualifier
+                .as_deref()
+                .and_then(|object| object.split('.').next());
+            let scope = innermost.map_or("", |i| self.qualified[i].as_str());
+            let per_line = matches!(
+                reference.receiver,
+                Receiver::Value | Receiver::ValueOrModule
+            ) && object
+                .is_some_and(|object| declared_again.contains(&(scope, object)));
             if seen.insert((
                 from.clone(),
                 reference.name.clone(),
                 reference.kind.to_string(),
                 reference.receiver,
                 reference.qualifier.clone(),
+                per_line.then_some(reference.line),
             )) {
                 graph.references.push(Reference {
                     from,
@@ -1851,7 +2120,6 @@ impl<'a> Builder<'a> {
                 });
             }
         }
-        graph.bindings = self.bindings(bindings);
         graph.type_of = self.type_of(type_of);
         graph
     }
@@ -1892,6 +2160,15 @@ impl<'a> Builder<'a> {
             let around = innermost.map(|i| (&self.definitions[i], self.qualified[i].as_str()));
             let is_type = |kind: &NodeKind| matches!(kind, NodeKind::Type | NodeKind::Module);
             let (scope, is_field) = match around {
+                // A parameter of what is no definition (a JavaScript
+                // constructor) is none of the type's fields.
+                Some((definition, _))
+                    if is_type(&definition.kind)
+                        && binding.parameter
+                        && !binding.through_enclosing =>
+                {
+                    continue;
+                }
                 Some((definition, qualified)) if is_type(&definition.kind) => {
                     (qualified.to_owned(), true)
                 }
@@ -1916,6 +2193,7 @@ impl<'a> Builder<'a> {
                 name: binding.name,
                 types: binding.types,
                 inferred: binding.inferred,
+                line: binding.line,
             };
             if !bindings.contains(&binding) {
                 bindings.push(binding);

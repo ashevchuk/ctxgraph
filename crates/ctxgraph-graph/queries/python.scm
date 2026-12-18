@@ -65,3 +65,20 @@
 (lambda_parameters (identifier) @shadow.name)
 
 (assignment left: (identifier) @shadow.name)
+
+; Modules imported under another name, which calls on that name mean.
+(import_statement
+  name: (aliased_import
+    name: (dotted_name) @module.name
+    alias: (identifier) @module.alias))
+
+(import_from_statement
+  module_name: (dotted_name) @module.from
+  name: (aliased_import
+    name: (dotted_name) @module.name
+    alias: (identifier) @module.alias))
+
+; The variable of a loop, an element of what the loop goes over.
+(for_statement
+  left: (identifier) @binding.name
+  right: (_) @binding.element)

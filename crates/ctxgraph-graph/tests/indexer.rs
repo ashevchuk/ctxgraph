@@ -1302,14 +1302,17 @@ void Holder::flush(const Log& log) {
         bindings_in("cpp", "a.cpp", cpp),
         [
             "store_ field of \"Holder\": app::Store",
+            "count field of \"Holder\": int",
             "log in \"Holder::flush\": Log",
             "global in \"\": Config",
             "all in \"apply\": std::vector",
             "log in \"apply\": Log",
+            "log in \"Holder::flush\": Log",
             "local in \"Holder::flush\": app::Store",
             "db in \"Holder::flush\": Database",
             "made in \"Holder::flush\": Cache (inferred)",
             "copy in \"Holder::flush\": makeCopy (inferred)",
+            "item in \"Holder::flush\": items.[] (inferred)",
         ]
     );
     let python = "\
@@ -1345,7 +1348,7 @@ impl Holder {
         bindings_in("rust", "a.rs", rust),
         [
             "store field of \"Holder\": Store",
-            "items field of \"Holder\": Vec",
+            "items field of \"Holder\": Vec []Item",
             "log in \"Holder::run\": Log",
             "cache in \"Holder::run\": Cache",
             "made in \"Holder::run\": Builder (inferred)",

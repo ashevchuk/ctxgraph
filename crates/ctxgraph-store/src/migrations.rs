@@ -182,6 +182,12 @@ CREATE INDEX type_of_file ON type_of(file_id);
     r"
 ALTER TABLE nodes ADD COLUMN file_local INTEGER NOT NULL DEFAULT 0;
 ",
+    // Lines of declarations, so that of two locals of one name the one
+    // declared last before a reference counts (design 5.4); files are
+    // extracted again, as above.
+    r"
+ALTER TABLE bindings ADD COLUMN line INTEGER NOT NULL DEFAULT 0;
+",
 ];
 
 /// Schema version this build writes.

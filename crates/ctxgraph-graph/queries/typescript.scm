@@ -159,3 +159,9 @@
 (required_parameter pattern: (identifier) @shadow.name)
 
 (optional_parameter pattern: (identifier) @shadow.name)
+
+; The variable of a loop, an element of what the loop goes over.
+(for_in_statement
+  left: (identifier) @binding.name
+  operator: "of"
+  right: (_) @binding.element)

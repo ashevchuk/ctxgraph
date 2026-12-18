@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use ctxgraph_core::graph::{
-    AmbiguousReference, Binding, CALL_STEP, Candidate, Confidence, Direction, ENCLOSING_FIELD,
-    Edge, EdgeKind, FileGraph, FileLink, FileLinks, FileRecord, GraphOverview, GraphStats,
-    ImportedFiles, Node, NodeId, NodeKind, Qualifier, Receiver, ReferenceRules, ReferenceSite,
-    Resolution, Score, Span, Step, TypeOf, TypeOfKind, ValueType, binding_for, expand_types,
-    last_part, resolve_reference, same_tail, steps,
+    AmbiguousReference, Binding, CALL_STEP, Candidate, Confidence, Direction, ELEMENT_STEP,
+    ENCLOSING_FIELD, Edge, EdgeKind, FileGraph, FileLink, FileLinks, FileRecord, GraphOverview,
+    GraphStats, ImportedFiles, Node, NodeId, NodeKind, Qualifier, Receiver, ReferenceRules,
+    ReferenceSite, Resolution, Score, Span, Step, TypeOf, TypeOfKind, ValueType, binding_for,
+    element_types, expand_types, is_object_path, last_part, resolve_reference, same_tail, steps,
 };
 use ctxgraph_core::traits::GraphStore;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -174,11 +174,12 @@ struct StoredReference {
     path: String,
     receiver: Receiver,
     qualifier: Option<String>,
+    line: u64,
 }
 
 impl StoredReference {
-    const COLUMNS: &str = "r.src, r.name, r.kind, rf.path, r.receiver, r.qualifier";
-    const COLUMN_COUNT: usize = 6;
+    const COLUMNS: &str = "r.src, r.name, r.kind, rf.path, r.receiver, r.qualifier, r.line";
+    const COLUMN_COUNT: usize = 7;
 
     /// Reads [`Self::COLUMNS`] starting at column `first`.
     fn from_row(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
@@ -189,6 +190,7 @@ impl StoredReference {
             path: row.get(first + 3)?,
             receiver: Receiver::from_name(&row.get::<_, String>(first + 4)?),
             qualifier: row.get(first + 5)?,
+            line: row.get(first + 6)?,
         })
     }
 
@@ -237,7 +239,8 @@ struct StoredBinding {
 }
 
 impl StoredBinding {
-    const COLUMNS: &str = "bf.path, b.scope, b.is_field, b.name, b.types, b.inferred";
+    const COLUMNS: &str = "bf.path, b.scope, b.is_field, b.name, b.types, b.inferred, b.line";
+    const COLUMN_COUNT: usize = 7;
 
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -252,6 +255,7 @@ impl StoredBinding {
                     .map(str::to_owned)
                     .collect(),
                 inferred: row.get(5)?,
+                line: row.get(6)?,
             },
         })
     }
@@ -436,8 +440,9 @@ struct Resolver<'a, D> {
     type_of: Names<Rc<Vec<StoredTypeOf>>>,
     candidates: Names<Vec<Candidate>>,
     imports: ImportGraph,
-    /// The types of each binding, by file, scope, name and whether a field.
-    expanded: HashMap<(PathBuf, String, String, bool), ValueTypes>,
+    /// The types of each binding, by file, scope, name, whether a field and
+    /// line.
+    expanded: HashMap<(PathBuf, String, String, bool, u64), ValueTypes>,
 }
 
 /// Values by language family, then by name, found without allocating.
@@ -493,6 +498,8 @@ const SAME_TYPE_METHODS: &[&str] = &[
 struct Place<'p> {
     path: &'p Path,
     scope: &'p str,
+    /// From 1; 0 where no line applies.
+    line: u64,
 }
 
 /// The parts of a qualified name: `app`, `Store`, `open` of `app::Store::open`.
@@ -655,6 +662,7 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             };
             let site = ReferenceSite {
                 path: &path,
+                line: 0,
                 scope: "",
                 kind: &import.kind,
                 receiver: Receiver::File,
@@ -694,6 +702,7 @@ impl<'a, D: Definitions> Resolver<'a, D> {
         let place = Place {
             path: Path::new(&reference.path),
             scope: qualified_name_in(&reference.source),
+            line: reference.line,
         };
         let (types, inferred) = match reference.object() {
             Some(object) => self.value_types(place, object, family, 0)?,
@@ -720,6 +729,7 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             .collect();
         let site = ReferenceSite {
             path: Path::new(&reference.path),
+            line: reference.line,
             scope: qualified_name_in(&reference.source),
             kind: &reference.kind,
             receiver: reference.receiver,
@@ -750,7 +760,9 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             if types.is_empty() {
                 break;
             }
-            types = if step.call {
+            types = if !step.call && step.name == ELEMENT_STEP {
+                element_types(&types)
+            } else if step.call {
                 self.method_returns(&types, step.name, family)?
             } else {
                 self.field_types(&types, step.name, family, depth)?
@@ -834,6 +846,7 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             binding.scope.clone(),
             binding.name.clone(),
             binding.is_field,
+            binding.line,
         );
         if let Some(done) = self.expanded.get(&key) {
             return Ok(done.clone());
@@ -843,11 +856,12 @@ impl<'a, D: Definitions> Resolver<'a, D> {
         let place = Place {
             path,
             scope: &binding.scope,
+            line: binding.line,
         };
         let mut types = Vec::new();
         let mut inferred = true;
         for written in &binding.types {
-            let (found, found_inferred) = if written.contains(CALL_STEP) {
+            let (found, found_inferred) = if is_object_path(written) {
                 self.value_types(place, written, family, depth + 1)?
             } else {
                 let visible = if binding.inferred {
@@ -944,6 +958,7 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             .map_or(&[][..], Vec::as_slice);
         let site = ReferenceSite {
             path: place.path,
+            line: place.line,
             scope: place.scope,
             kind: &EdgeKind::Calls,
             receiver,
@@ -1121,6 +1136,7 @@ impl<'a, D: Definitions> Resolver<'a, D> {
         let enclosing: Vec<&Qualifier> = scope_parts(place.scope).filter_map(known).collect();
         let site = ReferenceSite {
             path: place.path,
+            line: place.line,
             scope: place.scope,
             kind: &EdgeKind::Calls,
             receiver: Receiver::Value,
@@ -1532,7 +1548,8 @@ impl SqliteGraphStore {
         let mut stmt = self.conn.prepare(&sql).map_err(storage_error)?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((StoredBinding::from_row(row)?, row.get::<_, String>(6)?))
+                let family = row.get::<_, String>(StoredBinding::COLUMN_COUNT)?;
+                Ok((StoredBinding::from_row(row)?, family))
             })
             .map_err(storage_error)?;
         let mut bindings: HashMap<(String, String), Vec<StoredBinding>> = HashMap::new();
@@ -2124,8 +2141,8 @@ fn insert_graph(
         }
         let mut insert_binding = tx
             .prepare_cached(
-                "INSERT INTO bindings (file_id, scope, is_field, name, types, inferred)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO bindings (file_id, scope, is_field, name, types, inferred, line)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )
             .map_err(storage_error)?;
         let mut insert_type_of = tx
@@ -2154,6 +2171,7 @@ fn insert_graph(
                     binding.name,
                     binding.types.join(&TYPE_SEPARATOR.to_string()),
                     binding.inferred,
+                    binding.line,
                 ])
                 .map_err(storage_error)?;
         }

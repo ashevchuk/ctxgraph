@@ -1005,3 +1005,192 @@ function local() {
         .collect();
     assert_eq!(made, Vec::<String>::new());
 }
+
+#[test]
+fn a_value_of_a_primitive_type_has_no_methods_of_the_project() {
+    let rust = indexed_project(
+        "rust",
+        &[(
+            "src/lib.rs",
+            "\
+struct Rule;
+impl Rule { fn matches(&self) -> bool { true } }
+fn depth(q: &str) -> usize { q.matches(\"::\").count() }
+fn count() -> usize { 0 }
+fn made() { let n = count(); n.matches(); }
+fn own(rule: &Rule) { rule.matches(); }
+",
+        )],
+    );
+    assert_eq!(calls_of(&rust, "src/lib.rs#depth"), Vec::<String>::new());
+    assert_eq!(calls_of(&rust, "src/lib.rs#made"), ["src/lib.rs#count"]);
+    assert_eq!(
+        calls_of(&rust, "src/lib.rs#own"),
+        ["src/lib.rs#Rule::matches"]
+    );
+
+    let typescript = indexed_project(
+        "typescript",
+        &[(
+            "a.ts",
+            "\
+class Text { split(): void {} }
+function cut(s: string) { s.split(); }
+",
+        )],
+    );
+    assert_eq!(calls_of(&typescript, "a.ts#cut"), Vec::<String>::new());
+}
+
+#[test]
+fn a_module_imported_under_another_name_is_found_by_its_own() {
+    let python = indexed_project(
+        "python",
+        &[
+            (
+                "tests/security_e2e.py",
+                "def wait_for_healthz():\n    pass\n",
+            ),
+            (
+                "tests/_stress_common.py",
+                "def wait_for_healthz():\n    pass\n",
+            ),
+            (
+                "tests/pkg/helpers.py",
+                "def wait_for_healthz():\n    pass\n",
+            ),
+            (
+                "tests/demo.py",
+                "\
+import security_e2e as e2e
+from pkg import helpers as h
+
+def plain():
+    e2e.wait_for_healthz()
+
+def nested():
+    h.wait_for_healthz()
+",
+            ),
+        ],
+    );
+    assert_eq!(
+        calls_of(&python, "tests/demo.py#plain"),
+        ["tests/security_e2e.py#wait_for_healthz"]
+    );
+    assert_eq!(
+        calls_of(&python, "tests/demo.py#nested"),
+        ["tests/pkg/helpers.py#wait_for_healthz"]
+    );
+}
+
+#[test]
+fn the_variable_of_a_loop_has_the_type_of_what_the_collection_holds() {
+    let rust = indexed_project(
+        "rust",
+        &[(
+            "src/lib.rs",
+            "\
+struct Item;
+impl Item { fn run(&self) {} }
+struct Other;
+impl Other { fn run(&self) {} }
+struct Bag { items: Vec<Item> }
+impl Bag {
+    fn each(&self) { for item in &self.items { item.run(); } }
+    fn each_iter(&self) { for item in self.items.iter() { item.run(); } }
+}
+fn slice(items: &[Item]) { for item in items { item.run(); } }
+fn library(files: &Vec<std::path::PathBuf>) { for file in files { file.run(); } }
+fn whole(items: Vec<Item>) { items.run(); }
+",
+        )],
+    );
+    for function in ["Bag::each", "Bag::each_iter", "slice"] {
+        assert_eq!(
+            calls_of(&rust, &format!("src/lib.rs#{function}")),
+            ["src/lib.rs#Item::run"],
+            "{function}"
+        );
+    }
+    assert_eq!(calls_of(&rust, "src/lib.rs#library"), Vec::<String>::new());
+    assert_eq!(calls_of(&rust, "src/lib.rs#whole"), Vec::<String>::new());
+
+    let python = indexed_project(
+        "python",
+        &[(
+            "a.py",
+            "\
+class Item:
+    def run(self):
+        pass
+
+class Other:
+    def run(self):
+        pass
+
+def each(items: list[Item]):
+    for item in items:
+        item.run()
+",
+        )],
+    );
+    assert_eq!(calls_of(&python, "a.py#each"), ["a.py#Item.run"]);
+
+    let typescript = indexed_project(
+        "typescript",
+        &[(
+            "a.ts",
+            "\
+class Item { run() {} }
+class Other { run() {} }
+function each(items: Item[]) { for (const item of items) { item.run(); } }
+function whole(items: Item[]) { items.run(); }
+",
+        )],
+    );
+    assert_eq!(calls_of(&typescript, "a.ts#each"), ["a.ts#Item.run"]);
+    assert_eq!(calls_of(&typescript, "a.ts#whole"), Vec::<String>::new());
+
+    let cpp = indexed_project(
+        "cpp",
+        &[(
+            "a.cpp",
+            "\
+#include <vector>
+struct Item { void run() {} };
+struct Other { void run() {} };
+void each(std::vector<Item>& items) { for (auto& item : items) item.run(); }
+",
+        )],
+    );
+    assert_eq!(calls_of(&cpp, "a.cpp#each"), ["a.cpp#Item::run"]);
+}
+
+#[test]
+fn of_two_locals_of_one_name_the_last_declared_before_the_call_counts() {
+    let cpp = indexed_project(
+        "cpp",
+        &[(
+            "a.cpp",
+            "\
+#include <vector>
+struct Device { void open() {} };
+struct Other { void open() {} };
+void scan(std::vector<Other>& others) {
+  auto first = [&](Device device) { device.open(); };
+  for (Other device : others) device.open();
+}
+void later() {
+  Device item;
+  item.open();
+  Other item2;
+}
+",
+        )],
+    );
+    assert_eq!(
+        calls_of(&cpp, "a.cpp#scan"),
+        ["a.cpp#Device::open", "a.cpp#Other::open"]
+    );
+}

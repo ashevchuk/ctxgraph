@@ -120,3 +120,8 @@
 (parameter pattern: (identifier) @shadow.name)
 
 (closure_parameters (identifier) @shadow.name)
+
+; The variable of a loop, an element of what the loop goes over.
+(for_expression
+  pattern: (identifier) @binding.name
+  value: (_) @binding.element)

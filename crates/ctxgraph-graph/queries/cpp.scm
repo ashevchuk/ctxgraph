@@ -148,3 +148,17 @@
           (identifier) @shadow.name
           (reference_declarator (identifier) @shadow.name)
         ]))))
+
+; The variable of a loop: of the type written, or with `auto` an element of
+; what the loop goes over.
+(for_range_loop
+  type: (_) @binding.type
+  declarator: (_) @binding.name)
+
+(for_range_loop
+  type: (placeholder_type_specifier)
+  declarator: [
+    (identifier) @binding.name
+    (reference_declarator (identifier) @binding.name)
+  ]
+  right: (_) @binding.element)

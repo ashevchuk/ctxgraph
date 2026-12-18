@@ -483,6 +483,8 @@ pub struct Binding {
     /// Whether the types come from a constructor in the initializer, which
     /// looks the same as a function call.
     pub inferred: bool,
+    /// Line of the declaration, from 1; 0 where unknown.
+    pub line: u64,
 }
 
 /// Qualifier of a call on a field of the enclosing object
@@ -492,6 +494,26 @@ pub const ENCLOSING_FIELD: &str = "self.";
 /// Ends a step of an object path that calls what it names, its arguments
 /// left out: `repo.find()`.
 pub const CALL_STEP: &str = "()";
+
+/// A step of an object path that takes an element of the collection before
+/// it (`items.[]`), and the prefix of a type that a collection holds
+/// (`[]Item` for `Vec<Item>`).
+pub const ELEMENT_STEP: &str = "[]";
+
+/// Whether a stored type is an object path, worked out step by step, rather
+/// than a type's name.
+pub fn is_object_path(written: &str) -> bool {
+    written.contains(CALL_STEP) || written.split('.').any(|step| step == ELEMENT_STEP)
+}
+
+/// What collections of `types` hold.
+pub fn element_types(types: &[String]) -> Vec<String> {
+    types
+        .iter()
+        .filter_map(|name| name.strip_prefix(ELEMENT_STEP))
+        .map(str::to_owned)
+        .collect()
+}
 
 /// One step of an object path such as `self.repo.find().items`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,22 +556,27 @@ pub fn binding_for<'b>(
         .split(['.', ':'])
         .filter(|p| !p.is_empty())
         .collect();
-    let rank = |path: &std::path::Path, binding: &Binding| -> Option<(u8, usize)> {
+    // Of the locals of one function, the last declared before the site.
+    let declared = |binding: &Binding| {
+        let before = binding.line == 0 || site.line == 0 || binding.line <= site.line;
+        if before { binding.line + 1 } else { 0 }
+    };
+    let rank = |path: &std::path::Path, binding: &Binding| -> Option<(u8, usize, u64)> {
         if binding.name != name {
             return None;
         }
         if binding.is_field {
             let owner = last_part(&binding.scope);
             if encloses(&binding.scope, site.scope) && !binding.scope.is_empty() {
-                Some((4, binding.scope.len()))
+                Some((4, binding.scope.len(), 0))
             } else if parts.contains(&owner) {
-                Some((3, 0))
+                Some((3, 0, 0))
             } else if site
                 .enclosing
                 .iter()
                 .any(|q| q.bases.iter().any(|b| b == owner))
             {
-                Some((2, 0))
+                Some((2, 0, 0))
             } else {
                 None
             }
@@ -558,11 +585,11 @@ pub fn binding_for<'b>(
         } else if path != site.path {
             // A top-level name of a file the referring one imports.
             let imported = site.imported.is_some_and(|files| files.contains(path));
-            (binding.scope.is_empty() && imported).then_some((0, 0))
+            (binding.scope.is_empty() && imported).then_some((0, 0, 0))
         } else if binding.scope.is_empty() {
-            Some((1, 0))
+            Some((1, 0, 0))
         } else {
-            Some((5, binding.scope.len()))
+            Some((5, binding.scope.len(), declared(binding)))
         }
     };
     bindings
@@ -939,6 +966,8 @@ pub trait ImportedFiles: std::fmt::Debug {
 pub struct ReferenceSite<'a> {
     /// The referring file, project-relative with `/` separators, as stored.
     pub path: &'a std::path::Path,
+    /// Line of the reference, from 1; 0 for a lookup on behalf of no line.
+    pub line: u64,
     /// Qualified name of the definition making the reference; empty at the
     /// top level of the file.
     pub scope: &'a str,
@@ -1451,6 +1480,7 @@ mod tests {
         let candidates: Vec<Candidate> = candidates.iter().cloned().map(visible).collect();
         let site = ReferenceSite {
             path,
+            line: 0,
             scope: "",
             kind,
             receiver,
@@ -1514,6 +1544,7 @@ mod tests {
             .collect();
         let site = ReferenceSite {
             path: std::path::Path::new(path),
+            line: 0,
             scope,
             kind: if receiver == Receiver::File {
                 &EdgeKind::Imports
@@ -1570,6 +1601,7 @@ mod tests {
             .collect();
         let site = ReferenceSite {
             path: std::path::Path::new("src/a.cpp"),
+            line: 0,
             scope: "app::run",
             kind: &EdgeKind::Calls,
             receiver,
@@ -1698,6 +1730,7 @@ mod tests {
             name: name.to_owned(),
             types: vec![ty.to_owned()],
             inferred: false,
+            line: 0,
         };
         let here = std::path::Path::new("src/a.cpp");
         let there = std::path::Path::new("src/a.h");
@@ -1724,6 +1757,7 @@ mod tests {
                 .collect();
             let site = ReferenceSite {
                 path: here,
+                line: 0,
                 scope,
                 kind: &EdgeKind::Calls,
                 receiver: Receiver::Value,
