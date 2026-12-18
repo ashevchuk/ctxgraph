@@ -796,6 +796,11 @@ every line of a large answer would otherwise carry it twice.
   not `main.rs`). Name lookups sort file nodes last so a limit never drops
   a definition for a file.
 - Graph answers given while an indexer runs start with its progress.
+- An agent picks graph tools over grep only when the project's
+  instructions tell it to, and then mainly on questions that follow
+  several calls; there they saved 16 to 28% of tokens, while on one-hop
+  questions the turn that loads deferred MCP tools cancels the saving
+  (`docs/benchmarks.md`, 2026-12-18).
 - The MCP server finds its project like the hook: `--project`, then
   `CLAUDE_PROJECT_DIR`, then the working directory.
 - `ctxgraph setup` does not register the MCP server: Claude Code keeps MCP
@@ -1189,6 +1194,11 @@ outputs, not a way to save context across the board.
 
 The sessions ran without ctxgraph, so "harmed" means that at least one
 further call would have been needed, not that the work would have failed.
+
+Test and build logs rarely reach the threshold in practice: agents bound
+them with `tail` or `grep` themselves (all six runs of a failing-tests task
+in `docs/benchmarks.md`, 2026-12-18). What gets trimmed is mostly printed
+file text, which the rules above keep on purpose.
 
 ## 6. The manifest (core requirement)
 

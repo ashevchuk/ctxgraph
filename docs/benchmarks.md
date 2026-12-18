@@ -42,6 +42,45 @@ instead.
 
 ## Results
 
+### Agent tasks with and without ctxgraph, 2026-12-18
+
+Headless Claude Code (Opus 5.5) answered questions about a C++/Python
+project of about 240 source files, each task three times per arm, all
+read-only. The arm without ctxgraph ran once (round 1); rounds 2 and 3 ran
+only the arm with it. Tokens are input tokens per run (cache reads
+included), mean of three, against the arm without ctxgraph.
+
+| Task | Round 1 (7f8a21a) | Round 2 (54bf866) | Round 3 (54bf866) |
+|---|---|---|---|
+| Who calls a function (one hop) | +8% | -23% | +5% |
+| Call chain from a handler to the database (several hops) | -16% | -4%, graph not used | -28% |
+| What one large file defines | +19% | +19% | 0% |
+
+Round 2 printed shorter graph answers (ids only where they cannot be
+derived); round 3 used the same build with a project `CLAUDE.md` that
+sends every question about calls to the graph. All answers of rounds 2
+and 3 held every fact of the reference answer; in round 1 one run with
+ctxgraph missed one caller. Three runs per arm leave a spread of about
+±20% per task, so only the multi-hop result is clearly above noise.
+
+- The graph pays on questions that follow several calls. On a one-hop
+  question its saving is eaten by the turn that loads the deferred MCP
+  tools and by greps the agent runs to check the graph's answer.
+- Whether the agent uses the graph depends on the project's instructions:
+  with the round 2 wording it took the graph for the one-hop question in
+  all runs and for the chain in none; with the round 3 wording, for both.
+- An outline never replaced a whole-file read: the agent greps first and
+  then reads line ranges, which `keep-read-text` passes.
+
+A second task had the agent find and fix a planted bug that failed 22 of
+600 unit tests; the full `ctest --output-on-failure` output was 19 KB. All
+six runs fixed it the same way, with 193k tokens with ctxgraph against
+176k without. Trimming never ran: every agent piped `ctest` through
+`tail` or `grep`, which left 1.4 to 3.1 KB. A planted bug must be
+committed and not the newest commit, since Claude Code shows the agent
+`git status` and the recent commits; as an uncommitted change or a fresh
+commit it is found by `git diff` or `git show` without running the tests.
+
 ### Hooks in memory and on an NVMe disk, 2026-12-17
 
 Same machine, load average 2 to 3, 200 runs each, p95 unless stated. The

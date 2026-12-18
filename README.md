@@ -80,6 +80,11 @@ claude mcp remove ctxgraph     # if the MCP server was added (same --scope)
 ctxgraph daemon stop
 ```
 
+The agent reaches for the graph tools only when the project's `CLAUDE.md`
+says to, for example that questions about who calls what or how a call
+reaches something go to `graph_neighbors` and `graph_path` before grep.
+Without such a note it greps.
+
 Stored outputs and code graphs stay in the data directory until deleted
 (`ctxgraph stats` prints the path); [docs/security.md](docs/security.md)
 lists what is stored where and how to remove it.
