@@ -1194,3 +1194,186 @@ void later() {
         ["a.cpp#Device::open", "a.cpp#Other::open"]
     );
 }
+
+#[test]
+fn a_function_imported_under_another_name_is_called_by_it() {
+    let python = indexed_project(
+        "python",
+        &[
+            ("pkg/tools.py", "def check():\n    pass\n"),
+            ("other.py", "def check():\n    pass\n"),
+            (
+                "app.py",
+                "\
+from pkg.tools import check as verify
+
+def run():
+    verify()
+",
+            ),
+        ],
+    );
+    assert_eq!(calls_of(&python, "app.py#run"), ["pkg/tools.py#check"]);
+}
+
+#[test]
+fn a_constructor_is_a_method_of_its_class() {
+    for (language, path) in [("typescript", "a.ts"), ("javascript", "a.js")] {
+        let project = indexed_project(
+            language,
+            &[(
+                path,
+                "\
+class Cache { load() {} }
+function setup() {}
+class Page {
+  constructor(name) {
+    setup();
+    this.cache = new Cache();
+  }
+  run() { this.cache.load(); }
+}
+",
+            )],
+        );
+        let id = |name: &str| format!("{path}#{name}");
+        assert_eq!(
+            calls_of(&project, &id("Page.constructor")),
+            [id("setup")],
+            "{language}"
+        );
+        assert_eq!(
+            calls_of(&project, &id("Page.run")),
+            [id("Cache.load")],
+            "{language}"
+        );
+    }
+}
+
+#[test]
+fn the_variables_of_a_loop_over_a_map_or_an_enumeration_have_their_types() {
+    let rust = indexed_project(
+        "rust",
+        &[(
+            "src/lib.rs",
+            "\
+use std::collections::HashMap;
+struct Key;
+impl Key { fn run(&self) {} }
+struct Item;
+impl Item { fn run(&self) {} }
+struct Other;
+impl Other { fn run(&self) {} }
+fn pairs(map: &HashMap<Key, Item>) { for (k, v) in map { v.run(); } }
+fn keys(map: &HashMap<Key, Item>) { for (k, v) in map.iter() { k.run(); } }
+fn values(map: &HashMap<Key, Item>) { for v in map.values() { v.run(); } }
+fn counted(items: &[Item]) { for (i, item) in items.iter().enumerate() { item.run(); } }
+",
+        )],
+    );
+    for (function, target) in [
+        ("pairs", "Item::run"),
+        ("keys", "Key::run"),
+        ("values", "Item::run"),
+        ("counted", "Item::run"),
+    ] {
+        assert_eq!(
+            calls_of(&rust, &format!("src/lib.rs#{function}")),
+            [format!("src/lib.rs#{target}")],
+            "rust {function}"
+        );
+    }
+
+    let python = indexed_project(
+        "python",
+        &[(
+            "a.py",
+            "\
+class Item:
+    def run(self):
+        pass
+
+class Other:
+    def run(self):
+        pass
+
+def pairs(table: dict[str, Item]):
+    for name, item in table.items():
+        item.run()
+
+def values(table: dict[str, Item]):
+    for item in table.values():
+        item.run()
+
+def counted(items: list[Item]):
+    for i, item in enumerate(items):
+        item.run()
+",
+        )],
+    );
+    for function in ["pairs", "values", "counted"] {
+        assert_eq!(
+            calls_of(&python, &format!("a.py#{function}")),
+            ["a.py#Item.run"],
+            "python {function}"
+        );
+    }
+
+    let typescript = indexed_project(
+        "typescript",
+        &[(
+            "a.ts",
+            "\
+class Item { run() {} }
+class Other { run() {} }
+function pairs(map: Map<string, Item>) { for (const [k, v] of map) { v.run(); } }
+function values(map: Map<string, Item>) { for (const v of map.values()) { v.run(); } }
+",
+        )],
+    );
+    for function in ["pairs", "values"] {
+        assert_eq!(
+            calls_of(&typescript, &format!("a.ts#{function}")),
+            ["a.ts#Item.run"],
+            "typescript {function}"
+        );
+    }
+
+    let cpp = indexed_project(
+        "cpp",
+        &[(
+            "a.cpp",
+            "\
+#include <map>
+#include <string>
+struct Item { void run() {} };
+struct Other { void run() {} };
+void pairs(std::map<std::string, Item>& table) { for (auto& [name, item] : table) item.run(); }
+",
+        )],
+    );
+    assert_eq!(calls_of(&cpp, "a.cpp#pairs"), ["a.cpp#Item::run"]);
+}
+
+#[test]
+fn a_project_method_named_like_a_library_iteration_keeps_its_return_type() {
+    let rust = indexed_project(
+        "rust",
+        &[(
+            "src/lib.rs",
+            "\
+struct Item;
+impl Item { fn run(&self) {} }
+struct Other;
+impl Other { fn run(&self) {} }
+struct Repo;
+impl Repo { fn values(&self) -> Vec<Other> { Vec::new() } }
+fn each(repo: &Repo) { for value in repo.values() { value.run(); } }
+",
+        )],
+    );
+    assert_eq!(
+        calls_of(&rust, "src/lib.rs#each"),
+        ["src/lib.rs#Other::run", "src/lib.rs#Repo::values"]
+    );
+}

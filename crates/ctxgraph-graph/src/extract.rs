@@ -35,14 +35,15 @@ use std::sync::OnceLock;
 use crate::retained::RetainedTrees;
 use ctxgraph_core::graph::{
     ANY_EXTENSION, Binding, CALL_STEP, Confidence, ELEMENT_STEP, ENCLOSING_FIELD, Edge, EdgeKind,
-    FileGraph, Node, NodeId, NodeKind, Receiver, Reference, Span, TypeOf, TypeOfKind,
+    FileGraph, KEY_STEP, Node, NodeId, NodeKind, Receiver, Reference, Span, TypeOf, TypeOfKind,
+    VALUE_STEP,
 };
 use ctxgraph_core::traits::Extractor;
 use ctxgraph_core::{Error, Result};
 use tree_sitter::{Language, Parser, Query, QueryCursor, QueryMatch, StreamingIterator};
 
 /// Bumped whenever the extraction logic changes output for the same query.
-const REVISION: u32 = 12;
+const REVISION: u32 = 13;
 /// How the built-in languages write the object a method runs on.
 const ENCLOSING_OBJECTS: &[&str] = &["self", "this", "cls"];
 /// Objects whose method is the parent's, not the enclosing type's own.
@@ -70,6 +71,10 @@ const BINDING_TYPE: &str = "binding.type";
 const BINDING_VALUE: &str = "binding.value";
 /// What a loop's variable (`@binding.name`) takes the elements of.
 const BINDING_ELEMENT: &str = "binding.element";
+/// The same for the first variable of a pair (`for (key, _) in map`).
+const BINDING_KEY_OF: &str = "binding.key_of";
+/// The same for the second variable of a pair (`for (_, value) in map`).
+const BINDING_VALUE_OF: &str = "binding.value_of";
 /// Captures of what a type alias stands for or a function returns:
 /// `type_of.alias` (the alias's name) or `type_of.function` (the function's
 /// name or declarator), with `type_of.type`.
@@ -163,8 +168,30 @@ const COLLECTIONS: &[&str] = &[
     "Array",
     "ReadonlyArray",
 ];
-/// Calls that iterate over what they are called on: `items.iter()`.
-const ITERATION_CALLS: &[&str] = &["iter", "iter_mut", "into_iter"];
+/// Generic maps, whose first type argument is the key and second the value.
+const MAPS: &[&str] = &[
+    "HashMap",
+    "BTreeMap",
+    "IndexMap",
+    "map",
+    "unordered_map",
+    "multimap",
+    "QMap",
+    "QHash",
+    "dict",
+    "Dict",
+    "Mapping",
+    "MutableMapping",
+    "DefaultDict",
+    "defaultdict",
+    "OrderedDict",
+    "Map",
+    "ReadonlyMap",
+    "Record",
+];
+/// The function that pairs each element with its index (`enumerate(items)`),
+/// kept as the method [`ctxgraph_core::graph::adapted_types`] knows.
+const ENUMERATE: &str = "enumerate";
 /// Type arguments.
 const TYPE_ARGUMENTS: &[&str] = &["template_argument_list", "type_arguments", "type_parameter"];
 /// Wrappers whose value is used as the value they hold: smart pointers and
@@ -496,9 +523,7 @@ impl QueryExtractor {
                 .iter()
                 .any(|capture| names[capture.index as usize].starts_with(BINDING));
             if is_binding {
-                let method_call = |callee| self.method_call_path(callee, &source);
-                let element = |collection| self.element_path(collection, &source);
-                bindings.extend(read_binding(found, names, &source, &method_call, &element));
+                bindings.extend(self.binding(found, names, &source));
                 continue;
             }
             let is_type_of = found
@@ -511,6 +536,7 @@ impl QueryExtractor {
             }
             if let Some(local) = captured_node(found, names, MODULE_ALIAS) {
                 module_aliases.extend(read_module_alias(found, names, local, &source));
+                aliases.extend(read_imported_alias(found, names, local, &source));
                 continue;
             }
             if let Some(alias) = read_alias(found, names, &source) {
@@ -838,45 +864,39 @@ impl QueryExtractor {
 
     /// The object path of an element of `collection`, which a loop goes
     /// over: `items.[]` for `&items` or `items.iter()`.
+    /// The variable, parameter or field a match of the `binding.*` captures
+    /// declares.
+    fn binding<'tree>(
+        &self,
+        found: &QueryMatch<'_, 'tree>,
+        names: &[&str],
+        source: &Source<'tree>,
+    ) -> Option<BindingCapture> {
+        let method_call = |callee| self.method_call_path(callee, source);
+        let element = |collection, step: &str| self.element_path(collection, step, source);
+        read_binding(found, names, source, &method_call, &element)
+    }
+
+    /// The object path of the part `step` names of an element of
+    /// `collection`, which a loop goes over: `items.[]` for `&items`,
+    /// `map.values().[]`, `items.enumerate().[v]` for `enumerate(items)`.
     fn element_path<'tree>(
         &self,
         mut collection: tree_sitter::Node<'tree>,
+        step: &str,
         source: &Source<'tree>,
     ) -> Option<String> {
-        loop {
-            collection = if collection.kind() == "reference_expression" {
-                collection.child_by_field_name("value")?
-            } else if let Some(object) = self.iterated(collection, source) {
-                object
-            } else {
-                break;
-            };
+        while collection.kind() == "reference_expression" {
+            collection = collection.child_by_field_name("value")?;
         }
-        Some(format!(
-            "{}.{ELEMENT_STEP}",
-            self.object_path(collection, source)?
-        ))
-    }
-
-    /// What a call of an [`ITERATION_CALLS`] method is made on.
-    fn iterated<'tree>(
-        &self,
-        call: tree_sitter::Node<'tree>,
-        source: &Source<'tree>,
-    ) -> Option<tree_sitter::Node<'tree>> {
-        if !CALLS.contains(&call.kind()) {
-            return None;
-        }
-        let function = call.child_by_field_name("function")?;
-        if !self.is_member_access(function) {
-            return None;
-        }
-        let last = u32::try_from(function.named_child_count().checked_sub(1)?).ok()?;
-        let method = source.text(function.named_child(last)?);
-        ITERATION_CALLS
-            .contains(&method.as_str())
-            .then(|| function.named_child(0))
-            .flatten()
+        let path = match enumerated(collection, source) {
+            Some(inner) => format!(
+                "{}.{ENUMERATE}{CALL_STEP}",
+                self.object_path(inner, source)?
+            ),
+            None => self.object_path(collection, source)?,
+        };
+        Some(format!("{path}.{step}"))
     }
 
     fn is_member_access(&self, node: tree_sitter::Node<'_>) -> bool {
@@ -1198,6 +1218,23 @@ fn read_module_alias<'tree>(
     })
 }
 
+/// What `from pkg import name as local` makes `local()` call: `name` in
+/// `pkg`, whether a function or a module.
+fn read_imported_alias<'tree>(
+    found: &QueryMatch<'_, 'tree>,
+    names: &[&str],
+    local: tree_sitter::Node<'tree>,
+    source: &Source<'tree>,
+) -> Option<Alias> {
+    let package = captured_node(found, names, MODULE_FROM)?;
+    Some(Alias {
+        local: source.text(local),
+        property: source.text(captured_node(found, names, MODULE_NAME)?),
+        object: source.text(package),
+        range: declared_in(local, source),
+    })
+}
+
 /// Turns a call on a module's other name into a call on the module.
 fn expand_module_alias(call: &mut RefCapture, aliases: &[ModuleAlias]) {
     if call.receiver != Receiver::ValueOrModule {
@@ -1231,7 +1268,7 @@ fn read_binding<'tree>(
     capture_names: &[&str],
     source: &Source<'tree>,
     method_call: &dyn Fn(tree_sitter::Node<'tree>) -> Option<String>,
-    element: &dyn Fn(tree_sitter::Node<'tree>) -> Option<String>,
+    element: &dyn Fn(tree_sitter::Node<'tree>, &str) -> Option<String>,
 ) -> Option<BindingCapture> {
     let captured = |wanted: &str| {
         found
@@ -1244,12 +1281,19 @@ fn read_binding<'tree>(
         Some(field) => (field, true),
         None => (declared_name(captured(BINDING_NAME)?, source)?, false),
     };
-    if let Some(collection) = captured(BINDING_ELEMENT).filter(|_| captured(BINDING_TYPE).is_none())
-    {
+    let held = [
+        (BINDING_ELEMENT, ELEMENT_STEP),
+        (BINDING_KEY_OF, KEY_STEP),
+        (BINDING_VALUE_OF, VALUE_STEP),
+    ]
+    .into_iter()
+    .find_map(|(capture, step)| Some((captured(capture)?, step)))
+    .filter(|_| captured(BINDING_TYPE).is_none());
+    if let Some((collection, step)) = held {
         return Some(BindingCapture {
             name: source.text(name),
             through_enclosing,
-            types: vec![element(collection)?],
+            types: vec![element(collection, step)?],
             inferred: true,
             at: name.start_byte(),
             line: line_of(name),
@@ -1462,7 +1506,7 @@ fn type_names<'tree>(
             .child_by_field_name("element")
             .or_else(|| node.named_child(0))
         {
-            push_elements(element, source, transparent, out);
+            push_held(element, ELEMENT_STEP, source, transparent, out);
         }
         return;
     }
@@ -1489,9 +1533,14 @@ fn type_names<'tree>(
                 .first()
                 .copied()
                 .filter(|_| COLLECTIONS.contains(&last));
+            let map_of = MAPS.contains(&last).then(|| arguments.get(..2)).flatten();
             push_new(out, head);
             if let Some(element) = collection_of {
-                push_elements(element, source, transparent, out);
+                push_held(element, ELEMENT_STEP, source, transparent, out);
+            }
+            if let Some(&[key, value]) = map_of {
+                push_held(key, KEY_STEP, source, transparent, out);
+                push_held(value, VALUE_STEP, source, transparent, out);
             }
         }
         for &argument in wrapped {
@@ -1505,17 +1554,34 @@ fn type_names<'tree>(
     }
 }
 
-/// The types of `element` as what a collection holds: `[]Item`.
-fn push_elements<'tree>(
-    element: tree_sitter::Node<'tree>,
+/// What `enumerate(items)` enumerates.
+fn enumerated<'tree>(
+    call: tree_sitter::Node<'tree>,
+    source: &Source<'tree>,
+) -> Option<tree_sitter::Node<'tree>> {
+    if !CALLS.contains(&call.kind()) {
+        return None;
+    }
+    let function = call.child_by_field_name("function")?;
+    if source.text(function) != ENUMERATE {
+        return None;
+    }
+    call.child_by_field_name("arguments")?.named_child(0)
+}
+
+/// The types of `held` as the part `step` names of what a collection
+/// holds: `[]Item`, `[v]Item`.
+fn push_held<'tree>(
+    held: tree_sitter::Node<'tree>,
+    step: &str,
     source: &Source<'tree>,
     transparent: &[&str],
     out: &mut Vec<String>,
 ) {
-    let mut held = Vec::new();
-    type_names(element, source, transparent, &mut held);
-    for name in held {
-        push_new(out, format!("{ELEMENT_STEP}{name}"));
+    let mut names = Vec::new();
+    type_names(held, source, transparent, &mut names);
+    for name in names {
+        push_new(out, format!("{step}{name}"));
     }
 }
 

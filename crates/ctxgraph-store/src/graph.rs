@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use ctxgraph_core::graph::{
-    AmbiguousReference, Binding, CALL_STEP, Candidate, Confidence, Direction, ELEMENT_STEP,
-    ENCLOSING_FIELD, Edge, EdgeKind, FileGraph, FileLink, FileLinks, FileRecord, GraphOverview,
-    GraphStats, ImportedFiles, Node, NodeId, NodeKind, Qualifier, Receiver, ReferenceRules,
-    ReferenceSite, Resolution, Score, Span, Step, TypeOf, TypeOfKind, ValueType, binding_for,
-    element_types, expand_types, is_object_path, last_part, resolve_reference, same_tail, steps,
+    AmbiguousReference, Binding, CALL_STEP, Candidate, Confidence, Direction, ENCLOSING_FIELD,
+    Edge, EdgeKind, FileGraph, FileLink, FileLinks, FileRecord, GraphOverview, GraphStats,
+    HELD_STEPS, ImportedFiles, Node, NodeId, NodeKind, Qualifier, Receiver, ReferenceRules,
+    ReferenceSite, Resolution, Score, Span, Step, TypeOf, TypeOfKind, ValueType, adapted_types,
+    binding_for, expand_types, held_types, is_object_path, last_part, resolve_reference, same_tail,
+    steps,
 };
 use ctxgraph_core::traits::GraphStore;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -760,10 +761,15 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             if types.is_empty() {
                 break;
             }
-            types = if !step.call && step.name == ELEMENT_STEP {
-                element_types(&types)
+            types = if !step.call && HELD_STEPS.contains(&step.name) {
+                held_types(&types, step.name)
             } else if step.call {
-                self.method_returns(&types, step.name, family)?
+                let returned = self.method_returns(&types, step.name, family)?;
+                // A library method that iterates, where the project has none.
+                match adapted_types(&types, step.name).filter(|_| returned.is_empty()) {
+                    Some(adapted) => adapted,
+                    None => returned,
+                }
             } else {
                 self.field_types(&types, step.name, family, depth)?
             };

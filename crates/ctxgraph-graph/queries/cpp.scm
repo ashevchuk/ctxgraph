@@ -162,3 +162,21 @@
     (reference_declarator (identifier) @binding.name)
   ]
   right: (_) @binding.element)
+
+(for_range_loop
+  type: (placeholder_type_specifier)
+  declarator: [
+    (structured_binding_declarator . (identifier) @binding.name . (identifier) .)
+    (reference_declarator
+      (structured_binding_declarator . (identifier) @binding.name . (identifier) .))
+  ]
+  right: (_) @binding.key_of)
+
+(for_range_loop
+  type: (placeholder_type_specifier)
+  declarator: [
+    (structured_binding_declarator . (identifier) . (identifier) @binding.name .)
+    (reference_declarator
+      (structured_binding_declarator . (identifier) . (identifier) @binding.name .))
+  ]
+  right: (_) @binding.value_of)

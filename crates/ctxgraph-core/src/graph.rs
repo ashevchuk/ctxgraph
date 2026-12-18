@@ -499,18 +499,49 @@ pub const CALL_STEP: &str = "()";
 /// it (`items.[]`), and the prefix of a type that a collection holds
 /// (`[]Item` for `Vec<Item>`).
 pub const ELEMENT_STEP: &str = "[]";
+/// The same for the keys of a map (`Map<Key, Value>` holds `[k]Key`).
+pub const KEY_STEP: &str = "[k]";
+/// The same for the values of a map (`[v]Value`).
+pub const VALUE_STEP: &str = "[v]";
+/// Steps that take a part of what a collection holds.
+pub const HELD_STEPS: &[&str] = &[ELEMENT_STEP, KEY_STEP, VALUE_STEP];
 
 /// Whether a stored type is an object path, worked out step by step, rather
 /// than a type's name.
 pub fn is_object_path(written: &str) -> bool {
-    written.contains(CALL_STEP) || written.split('.').any(|step| step == ELEMENT_STEP)
+    written.contains(CALL_STEP) || written.split('.').any(|step| HELD_STEPS.contains(&step))
 }
 
-/// What collections of `types` hold.
-pub fn element_types(types: &[String]) -> Vec<String> {
+/// What a library method that iterates (`iter`, `keys`, `values`,
+/// `enumerate` and the like) gives when called on collections of `types`,
+/// as collections again: `values()` on a `Map<K, V>` holds `[]V`,
+/// `enumerate()` on a `Vec<T>` holds pairs with the value `[v]T`. `None`
+/// for any other method, or where `types` are no collections.
+pub fn adapted_types(types: &[String], method: &str) -> Option<Vec<String>> {
+    let (from, to) = match method {
+        "iter" | "iter_mut" | "into_iter" | "items" | "entries" | "drain" => {
+            return types
+                .iter()
+                .any(|name| HELD_STEPS.iter().any(|step| name.starts_with(step)))
+                .then(|| types.to_vec());
+        }
+        "keys" => (KEY_STEP, ELEMENT_STEP),
+        "values" | "values_mut" => (VALUE_STEP, ELEMENT_STEP),
+        "enumerate" => (ELEMENT_STEP, VALUE_STEP),
+        _ => return None,
+    };
+    let adapted: Vec<String> = held_types(types, from)
+        .into_iter()
+        .map(|name| format!("{to}{name}"))
+        .collect();
+    (!adapted.is_empty()).then_some(adapted)
+}
+
+/// What collections of `types` hold of the part `step` names.
+pub fn held_types(types: &[String], step: &str) -> Vec<String> {
     types
         .iter()
-        .filter_map(|name| name.strip_prefix(ELEMENT_STEP))
+        .filter_map(|name| name.strip_prefix(step))
         .map(str::to_owned)
         .collect()
 }

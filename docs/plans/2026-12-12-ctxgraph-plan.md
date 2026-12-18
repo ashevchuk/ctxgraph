@@ -36,6 +36,7 @@ Phase 7:
 | C and C++ internal linkage, globals declared in included files, names in the global namespace | 5.4 | done |
 | Calls of local variables and parameters not linked to functions of their name | 5.4 | done |
 | Built-in types, modules imported under another name, what collections hold, locals by line | 5.4 | done |
+| Names imported under another name, constructors as methods, maps and enumerations in loops | 5.4 | done |
 | Latency budgets measured on a disk | 5.11 | open: on NVMe a 1 MB trim in a hook's own process (70.4 ms, budget 50 ms) and a single-file update through the daemon (21.6 ms, budget 20 ms) |
 | Hosts Codex and Gemini CLI; languages Java, Perl, shell | none yet | postponed until the existing parts hold up on real projects and sessions |
 

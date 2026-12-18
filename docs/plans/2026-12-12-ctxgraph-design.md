@@ -465,22 +465,38 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   (`for item in &self.items`, `for item in items.iter()`, `for item in
   self.items:`, `for (const item of items)`, `for (auto& item : items)`)
   is bound to that path with an element step `[]`, which takes `[]` off
-  the types before it; maps and loops over anything else bind nothing.
+  the types before it. A map (`HashMap<K, V>`, `std::map`, `dict[K, V]`,
+  `Map<K, V>`, `Record<K, V>`) is stored with `[k]K` and `[v]V`, and the
+  variables of a pair (`for (k, v) in map`, `for k, v in d.items()`,
+  `for (const [k, v] of map)`, `for (auto& [k, v] : map)`) are bound with
+  the steps `[k]` and `[v]`. The loop's calls stay in the path
+  (`map.values().[]`); a library method that iterates (`iter`, `items`,
+  `entries`, `keys`, `values`, `enumerate`) keeps, picks or pairs the
+  parts of a collection, but only where the project's own types declare
+  no method of that name, so a project's `values()` keeps its return type.
+  `enumerate(items)` is read as `items.enumerate()`, whose pairs hold the
+  index and `[v]` the element.
 - A built-in type (`str`, `usize`, `string`, `number`) is a type name like
   any other, so a value of one is a library type's; `void` is none, as
   nothing has it.
 - A module imported under another name (`import security_e2e as e2e`,
   `from pkg import helpers as h`) is called through its own name:
-  `e2e.check()` is stored as made on `security_e2e`.
+  `e2e.check()` is stored as made on `security_e2e`, and a name imported
+  under another one (`from pkg.tools import check as verify`) is called as
+  that name in its module: `verify()` is `pkg.tools.check()`.
 - Bindings and calls on a value keep their line. Of the locals of one
   function with the name of the object, the last declared at or before the
   call's line counts, so a lambda's parameter and a later loop variable of
   the same name keep their own types; a call on a value is stored once per
   line, not once per function.
-- A JavaScript or TypeScript constructor is no definition (the grammar's
-  tags query leaves it out), so its parameters lie directly in the class;
-  they bind nothing, and only one with an accessibility modifier
-  (`private api: Api`) is a field.
+- A JavaScript or TypeScript constructor is a method of its class
+  (`Page.constructor`), though the grammar's tags query leaves it out, so
+  its calls and parameters are its own; a parameter with an accessibility
+  modifier (`private api: Api`) is a field of the class. A parameter of
+  anything that is no definition binds nothing.
+- JSDoc type annotations are not read: none of the projects the graph was
+  checked on writes them, and plain JavaScript values get their types
+  only from `new X()`.
 - Macros without a semicolon (`Q_OBJECT`, `LIB_BEGIN_NAMESPACE`, a
   `LIB_INLINE` or `LIB_DEPRECATED(...)` in front of a declaration) and Qt's
   `slots`, `signals`, `Q_PROPERTY(...)` and the types in `SIGNAL(...)` break

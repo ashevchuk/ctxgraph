@@ -82,3 +82,17 @@
 (for_statement
   left: (identifier) @binding.name
   right: (_) @binding.element)
+
+(for_statement
+  left: [
+    (pattern_list . (identifier) @binding.name . (_) .)
+    (tuple_pattern . (identifier) @binding.name . (_) .)
+  ]
+  right: (_) @binding.key_of)
+
+(for_statement
+  left: [
+    (pattern_list . (_) . (identifier) @binding.name .)
+    (tuple_pattern . (_) . (identifier) @binding.name .)
+  ]
+  right: (_) @binding.value_of)

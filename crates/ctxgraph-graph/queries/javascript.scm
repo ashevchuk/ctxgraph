@@ -89,3 +89,9 @@
     (identifier) @shadow.name
     (assignment_pattern left: (identifier) @shadow.name)
   ])
+
+; The grammar's tags query leaves constructors out; their bodies and
+; parameters belong to them, not to the class.
+(method_definition
+  name: (property_identifier) @name
+  (#eq? @name "constructor")) @definition.method

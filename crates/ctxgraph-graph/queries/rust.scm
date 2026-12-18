@@ -125,3 +125,11 @@
 (for_expression
   pattern: (identifier) @binding.name
   value: (_) @binding.element)
+
+(for_expression
+  pattern: (tuple_pattern . (identifier) @binding.name . (_) .)
+  value: (_) @binding.key_of)
+
+(for_expression
+  pattern: (tuple_pattern . (_) . (identifier) @binding.name .)
+  value: (_) @binding.value_of)

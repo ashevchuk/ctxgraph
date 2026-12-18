@@ -165,3 +165,19 @@
   left: (identifier) @binding.name
   operator: "of"
   right: (_) @binding.element)
+
+; The grammar's tags query leaves constructors out; their bodies and
+; parameters belong to them, not to the class.
+(method_definition
+  name: (property_identifier) @name
+  (#eq? @name "constructor")) @definition.method
+
+(for_in_statement
+  left: (array_pattern . (identifier) @binding.name . (_) .)
+  operator: "of"
+  right: (_) @binding.key_of)
+
+(for_in_statement
+  left: (array_pattern . (_) . (identifier) @binding.name .)
+  operator: "of"
+  right: (_) @binding.value_of)

@@ -1371,7 +1371,9 @@ class Page {
         bindings_in("typescript", "a.ts", typescript),
         [
             "view field of \"Page\": View",
+            "api in \"Page.constructor\": Api",
             "api field of \"Page\": Api",
+            "name in \"Page.constructor\": string",
             "cache field of \"Page\": Cache (inferred)",
             "store in \"Page.run\": Store",
             "local in \"Page.run\": Local",
