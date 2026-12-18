@@ -35,7 +35,7 @@ Phase 7:
 | Definitions narrowed to the files a file imports | 5.4 | done |
 | C and C++ internal linkage, globals declared in included files, names in the global namespace | 5.4 | done |
 | Calls of local variables and parameters not linked to functions of their name | 5.4 | done |
-| Latency budgets measured on a disk | 5.11 | the two above open |
+| Latency budgets measured on a disk | 5.11 | open: on NVMe a 1 MB trim in a hook's own process (70.4 ms, budget 50 ms) and a single-file update through the daemon (21.6 ms, budget 20 ms) |
 | Hosts Codex and Gemini CLI; languages Java, Perl, shell | none yet | postponed until the existing parts hold up on real projects and sessions |
 
 The `SessionStart` hook (phase 3, step 3) is installed by `ctxgraph
