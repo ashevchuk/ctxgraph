@@ -380,7 +380,19 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   visible. A C or C++ definition with internal linkage, declared `static`
   outside a class or inside an anonymous namespace, is visible only in its
   own file and in the files that include it, directly or not
-  (`FileGraph::file_local`, captured as `@local.file`). A variable or
+  (`FileGraph::file_local`, captured as `@local.file`). A function or
+  method declared without a body (a C or C++ prototype, a member declared
+  in its class and defined outside it, a TypeScript signature) is a
+  declaration (`FileGraph::declarations`). A reference that resolves to a
+  declaration links to the definitions of the same qualified name and kind
+  instead, wherever they lie in the language family, so a call is one edge
+  to the body, not one to the header and one to the source file. Only
+  definitions the narrowing by included files kept count. A declaration
+  stays the target where it has no such definition (a pure virtual
+  method, a function defined in a library) or more than
+  `graph.max_reference_candidates` (a hook such as `setUp` that every test
+  file defines). Graph commands given a name
+  likewise take a definition over its declarations. A variable or
   parameter (`@shadow.name`) shadows its name for the rest of its scope, the
   closest enclosing node of a kind in `LanguageSpec::variable_scopes` (a
   block in C, C++, JavaScript, TypeScript and Rust, a function in Python):

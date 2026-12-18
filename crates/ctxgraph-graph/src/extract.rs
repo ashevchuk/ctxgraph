@@ -43,7 +43,7 @@ use ctxgraph_core::{Error, Result};
 use tree_sitter::{Language, Parser, Query, QueryCursor, QueryMatch, StreamingIterator};
 
 /// Bumped whenever the extraction logic changes output for the same query.
-const REVISION: u32 = 13;
+const REVISION: u32 = 14;
 /// How the built-in languages write the object a method runs on.
 const ENCLOSING_OBJECTS: &[&str] = &["self", "this", "cls"];
 /// Objects whose method is the parent's, not the enclosing type's own.
@@ -355,6 +355,8 @@ struct Captured {
     start_line: u64,
     end_line: u64,
     prefix: Option<String>,
+    /// Declared without a body.
+    declaration: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -472,6 +474,12 @@ impl Extractor for QueryExtractor {
             None => parser.parse(source, None).ok_or_else(no_tree)?,
         };
         let captured = self.capture(self.query()?, &tree, source);
+        let declarations: Vec<(usize, usize)> = captured
+            .definitions
+            .iter()
+            .filter(|d| d.declaration)
+            .map(|d| d.range)
+            .collect();
         let lines = tree.root_node().end_position().row as u64 + 1;
         self.retained.put(path, source, tree);
         let mut graph = Builder::new(
@@ -487,7 +495,8 @@ impl Extractor for QueryExtractor {
             captured.bindings,
             captured.type_of,
         );
-        graph.file_local = file_local_nodes(&graph.nodes, &captured.file_local);
+        graph.file_local = definitions_within(&graph.nodes, &captured.file_local);
+        graph.declarations = definitions_within(&graph.nodes, &declarations);
         Ok(graph)
     }
 }
@@ -695,6 +704,7 @@ impl QueryExtractor {
             start_line: node.start_position().row as u64 + 1,
             end_line: node.end_position().row as u64 + 1,
             prefix: found.prefix,
+            declaration: is_declaration(found.node, source),
         })
     }
 
@@ -1796,8 +1806,30 @@ fn drop_shadowed(
     });
 }
 
+/// Whether a captured function or method has no body: a C or C++
+/// declarator in a declaration rather than a definition, or a TypeScript
+/// signature.
+fn is_declaration<'tree>(node: tree_sitter::Node<'tree>, source: &Source<'tree>) -> bool {
+    match node.kind() {
+        "function_signature" | "method_signature" | "abstract_method_signature" => true,
+        "function_declarator" => {
+            let mut current = node;
+            while let Some(parent) = source.parent(current) {
+                match parent.kind() {
+                    "pointer_declarator" | "reference_declarator" | "parenthesized_declarator" => {
+                        current = parent;
+                    }
+                    kind => return matches!(kind, "declaration" | "field_declaration"),
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// The definitions lying in one of `ranges`.
-fn file_local_nodes(nodes: &[Node], ranges: &[(usize, usize)]) -> Vec<NodeId> {
+fn definitions_within(nodes: &[Node], ranges: &[(usize, usize)]) -> Vec<NodeId> {
     nodes
         .iter()
         .filter(|node| node.kind != NodeKind::File)

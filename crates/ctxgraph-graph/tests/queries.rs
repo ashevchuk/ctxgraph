@@ -445,10 +445,7 @@ void library() { std::string text; text.record(); }
         let found = store.neighbors(&id(node), direction, &[EdgeKind::Calls]);
         ids(found.unwrap().into_iter().map(|(_, n)| n.id))
     };
-    let record = [
-        "src/store.cpp#app::Store::record",
-        "src/store.h#app::Store::record",
-    ];
+    let record = ["src/store.cpp#app::Store::record"];
     for caller in ["run", "viaParameter", "Holder::flush"] {
         let caller = format!("use/main.cpp#{caller}");
         assert_eq!(calls(&caller, Direction::Outgoing), record, "{caller}");
@@ -810,19 +807,22 @@ class Beta { public: void run(); };
         let found = calls_of(&graph, caller);
         found.into_iter().filter(|t| t.ends_with("make")).collect()
     };
-    let one = ["a/one.cpp#make", "a/one.h#make"];
+    let one = ["a/one.cpp#make"];
     assert_eq!(makes("use/direct.cpp#direct"), one);
     assert_eq!(makes("use/through.cpp#through"), one);
     // No definition in what the file includes: every one still counts,
-    // too many to link.
-    assert_eq!(makes("use/none.cpp#none"), Vec::<String>::new());
+    // and each declaration stands for its definition, so two remain.
+    assert_eq!(
+        makes("use/none.cpp#none"),
+        ["a/one.cpp#make", "b/two.cpp#make"]
+    );
     // A definition in a file of another name stays, unless a file of its
     // own name declares it.
     let builds: Vec<String> = calls_of(&graph, "use/apart.cpp#apart")
         .into_iter()
         .filter(|t| t.ends_with("build"))
         .collect();
-    assert_eq!(builds, ["a/api.h#build", "a/impl.cpp#build"]);
+    assert_eq!(builds, ["a/impl.cpp#build"]);
     let found = calls_of(&graph, "use/direct.cpp#direct");
     let runs: Vec<&String> = found.iter().filter(|t| t.ends_with("run")).collect();
     assert_eq!(runs, ["model/types.h#Alpha::run"], "{found:?}");
@@ -1376,4 +1376,73 @@ fn each(repo: &Repo) { for value in repo.values() { value.run(); } }
         calls_of(&rust, "src/lib.rs#each"),
         ["src/lib.rs#Other::run", "src/lib.rs#Repo::values"]
     );
+}
+
+#[test]
+fn a_call_links_to_the_definition_not_to_its_declaration() {
+    let graph = indexed_project(
+        "cpp",
+        &[
+            (
+                "src/codec.h",
+                "\
+namespace util {
+int encode(const char* text);
+class Codec { public: void reset(); virtual void flush() = 0; };
+}
+",
+            ),
+            (
+                "src/codec.cpp",
+                "\
+#include \"codec.h\"
+namespace util {
+int encode(const char* text) { return 0; }
+void Codec::reset() {}
+}
+",
+            ),
+            (
+                "use/main.cpp",
+                "\
+#include \"../src/codec.h\"
+void run(util::Codec& codec) { util::encode(\"x\"); codec.reset(); codec.flush(); }
+",
+            ),
+        ],
+    );
+    // flush has no body anywhere, so its declaration stays the target.
+    assert_eq!(
+        calls_of(&graph, "use/main.cpp#run"),
+        [
+            "src/codec.cpp#util::Codec::reset",
+            "src/codec.cpp#util::encode",
+            "src/codec.h#util::Codec::flush",
+        ]
+    );
+}
+
+#[test]
+fn a_call_of_an_overloaded_typescript_function_links_to_its_implementation() {
+    let graph = indexed_project(
+        "typescript",
+        &[
+            (
+                "src/parse.ts",
+                "\
+export function parse(text: string): number;
+export function parse(text: number): number;
+export function parse(text: any): number { return 0; }
+",
+            ),
+            (
+                "src/use.ts",
+                "import { parse } from \"./parse\";\nexport function run() { return parse(\"1\"); }\n",
+            ),
+        ],
+    );
+    let calls = calls_of(&graph, "src/use.ts#run");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let target = graph.store.node(&id(&calls[0])).unwrap().unwrap();
+    assert_eq!(target.span.start_line, 3, "{calls:?}");
 }

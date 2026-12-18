@@ -188,6 +188,11 @@ ALTER TABLE nodes ADD COLUMN file_local INTEGER NOT NULL DEFAULT 0;
     r"
 ALTER TABLE bindings ADD COLUMN line INTEGER NOT NULL DEFAULT 0;
 ",
+    // Functions declared without a body, which a reference passes over for
+    // their definitions (design 5.4); files are extracted again, as above.
+    r"
+ALTER TABLE nodes ADD COLUMN declaration INTEGER NOT NULL DEFAULT 0;
+",
 ];
 
 /// Schema version this build writes.

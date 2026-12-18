@@ -1560,6 +1560,54 @@ extern \"C\" { static void hook() {} }
 }
 
 #[test]
+fn functions_without_a_body_are_marked_as_declarations() {
+    let declarations = |language: &str, path: &str, source: &str| -> Vec<String> {
+        let graph = builtin(language)
+            .unwrap()
+            .unwrap()
+            .extract(Path::new(path), source.as_bytes())
+            .unwrap();
+        let mut found: Vec<String> = graph.declarations.into_iter().map(|id| id.0).collect();
+        found.sort();
+        found
+    };
+    let cpp = "\
+namespace app {
+int encode(const char* text);
+int* lookup(int key);
+class Codec {
+public:
+    void reset();
+    virtual void flush() = 0;
+    bool empty() const { return true; }
+};
+void Codec::reset() {}
+}
+";
+    assert_eq!(
+        declarations("cpp", "a.h", cpp),
+        [
+            "a.h#app::Codec::flush",
+            "a.h#app::Codec::reset",
+            "a.h#app::encode",
+            "a.h#app::lookup"
+        ]
+    );
+    let c = "int total(void);\nint total(void) { return 0; }\n";
+    assert_eq!(declarations("c", "a.c", c), ["a.c#total"]);
+    let typescript = "\
+export function parse(text: string): number;
+export function parse(text: any): number { return 0; }
+interface Api { get(key: string): string; }
+abstract class Base { abstract run(): void; stop(): void {} }
+";
+    let found = declarations("typescript", "a.ts", typescript);
+    assert_eq!(found.len(), 3, "{found:?}");
+    assert!(found.contains(&"a.ts#Api.get".to_owned()), "{found:?}");
+    assert!(found.contains(&"a.ts#Base.run".to_owned()), "{found:?}");
+}
+
+#[test]
 fn calls_of_variables_and_parameters_are_dropped() {
     let rust = "\
 fn f(cb: fn()) {

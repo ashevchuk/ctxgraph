@@ -1257,6 +1257,26 @@ impl SqliteGraphStore {
         self
     }
 
+    /// Those of `ids` that name a function or method declared without a
+    /// body.
+    pub fn declarations_among(&self, ids: &[NodeId]) -> ctxgraph_core::Result<HashSet<NodeId>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT declaration FROM nodes WHERE id = ?1")
+            .map_err(storage_error)?;
+        let mut found = HashSet::new();
+        for id in ids {
+            let declared: Option<bool> = stmt
+                .query_row([&id.0], |row| row.get(0))
+                .optional()
+                .map_err(storage_error)?;
+            if declared == Some(true) {
+                found.insert(id.clone());
+            }
+        }
+        Ok(found)
+    }
+
     /// The family key of the file aliased `alias` in a query.
     fn family(&self, alias: &str) -> String {
         self.family_sql.replace("{file}", alias)
@@ -1277,7 +1297,7 @@ impl SqliteGraphStore {
     /// Definitions named `name` in files of language family `family`.
     fn candidates(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<Candidate>> {
         let sql = format!(
-            "SELECT {NODE_COLUMNS}, {LOCAL_TO}, {IN_MODULE}, n.file_local
+            "SELECT {NODE_COLUMNS}, {LOCAL_TO}, {IN_MODULE}, n.file_local, n.declaration
              FROM nodes n JOIN files f ON f.id = n.file_id
              WHERE n.name = ?1 AND {} = ?2
              ORDER BY f.path, n.start_line, n.qualified_name",
@@ -1597,7 +1617,8 @@ impl SqliteGraphStore {
         {
             let mut containers = self.containers()?;
             let sql = format!(
-                "SELECT {NODE_COLUMNS}, {}, n.file_local FROM nodes n JOIN files f ON f.id = n.file_id
+                "SELECT {NODE_COLUMNS}, {}, n.file_local, n.declaration
+                 FROM nodes n JOIN files f ON f.id = n.file_id
                  ORDER BY f.path, n.start_line, n.qualified_name",
                 self.family("f")
             );
@@ -1608,17 +1629,19 @@ impl SqliteGraphStore {
                         node_from_row(row)?,
                         row.get::<_, String>(NODE_COLUMN_COUNT)?,
                         row.get::<_, bool>(NODE_COLUMN_COUNT + 1)?,
+                        row.get::<_, bool>(NODE_COLUMN_COUNT + 2)?,
                     ))
                 })
                 .map_err(storage_error)?;
             for row in rows {
-                let (node, family, file_local) = row.map_err(storage_error)?;
+                let (node, family, file_local, declaration) = row.map_err(storage_error)?;
                 let (local_to, in_module) = containers.remove(&node.id.0).unwrap_or_default();
                 let candidate = Candidate {
                     node,
                     local_to,
                     in_module,
                     file_local,
+                    declaration,
                 };
                 let node = &candidate.node;
                 if node.kind != NodeKind::File {
@@ -2071,11 +2094,12 @@ fn insert_nodes(
         .prepare_cached(
             "INSERT INTO nodes (id, file_id, kind, name, qualified_name,
                                 start_byte, end_byte, start_line, end_line, path,
-                                file_local)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                file_local, declaration)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )
         .map_err(storage_error)?;
     let file_local: HashSet<&NodeId> = graph.file_local.iter().collect();
+    let declarations: HashSet<&NodeId> = graph.declarations.iter().collect();
     for node in &graph.nodes {
         insert_node
             .execute(params![
@@ -2090,6 +2114,7 @@ fn insert_nodes(
                 node.span.end_line,
                 (own_paths && !node.path.as_os_str().is_empty()).then(|| path_text(&node.path)),
                 file_local.contains(&node.id),
+                declarations.contains(&node.id),
             ])
             .map_err(storage_error)?;
     }
@@ -2201,14 +2226,15 @@ fn node_from_row(row: &Row<'_>) -> rusqlite::Result<Node> {
     })
 }
 
-/// Reads [`NODE_COLUMNS`] followed by [`LOCAL_TO`], [`IN_MODULE`] and
-/// `file_local`.
+/// Reads [`NODE_COLUMNS`] followed by [`LOCAL_TO`], [`IN_MODULE`],
+/// `file_local` and `declaration`.
 fn candidate_from_row(row: &Row<'_>) -> rusqlite::Result<Candidate> {
     Ok(Candidate {
         node: node_from_row(row)?,
         local_to: row.get(NODE_COLUMN_COUNT)?,
         in_module: row.get(NODE_COLUMN_COUNT + 1)?,
         file_local: row.get(NODE_COLUMN_COUNT + 2)?,
+        declaration: row.get(NODE_COLUMN_COUNT + 3)?,
     })
 }
 

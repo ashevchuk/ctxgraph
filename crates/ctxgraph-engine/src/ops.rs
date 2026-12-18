@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use ctxgraph_core::graph::{Ambiguity, Direction, EdgeKind, Node, NodeId};
+use ctxgraph_core::graph::{Ambiguity, Direction, EdgeKind, Node, NodeId, NodeKind};
 use ctxgraph_core::journal::JournalInput;
 use ctxgraph_core::output::{LineRange, SearchMode, SearchQuery, SourceId};
 use ctxgraph_core::traits::{GraphStore, OutputStore};
@@ -215,7 +215,8 @@ fn describe(node: &Node) -> String {
 }
 
 /// A node given by id (contains `#`) or by name. A name matching several
-/// nodes is an error listing their ids, since picking one would guess.
+/// nodes is an error listing their ids, since picking one would guess; a
+/// declaration does not count beside a definition of its qualified name.
 fn resolve_node(store: &SqliteGraphStore, given: &str) -> Result<Node> {
     if given.contains('#') {
         return store
@@ -223,6 +224,7 @@ fn resolve_node(store: &SqliteGraphStore, given: &str) -> Result<Node> {
             .ok_or_else(|| not_found(format!("no node with id {given}")));
     }
     let mut found = GraphQueries::new(store).find_definitions(given, MAX_CANDIDATES + 1)?;
+    drop_defined_declarations(store, &mut found)?;
     match found.len() {
         0 => Err(not_found(format!(
             "no node named {given}; is the project indexed (ctxgraph index)?"
@@ -241,6 +243,25 @@ fn resolve_node(store: &SqliteGraphStore, given: &str) -> Result<Node> {
             Err(not_found(message))
         }
     }
+}
+
+/// Removes the declarations among `found` that a definition of the same
+/// qualified name and kind among them stands for.
+fn drop_defined_declarations(store: &SqliteGraphStore, found: &mut Vec<Node>) -> Result<()> {
+    if found.len() < 2 {
+        return Ok(());
+    }
+    let ids: Vec<NodeId> = found.iter().map(|n| n.id.clone()).collect();
+    let declared = store.declarations_among(&ids)?;
+    let defined: Vec<(NodeKind, String)> = found
+        .iter()
+        .filter(|n| !declared.contains(&n.id))
+        .map(|n| (n.kind.clone(), n.qualified_name.clone()))
+        .collect();
+    found.retain(|n| {
+        !declared.contains(&n.id) || !defined.contains(&(n.kind.clone(), n.qualified_name.clone()))
+    });
+    Ok(())
 }
 
 /// Nodes named `name` (or with that qualified name, or that id).

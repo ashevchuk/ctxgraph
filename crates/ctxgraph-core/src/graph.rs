@@ -352,6 +352,9 @@ pub struct FileGraph {
     /// Definitions visible only in this file and the files including it
     /// (C and C++ internal linkage).
     pub file_local: Vec<NodeId>,
+    /// Functions and methods declared without a body: a C or C++
+    /// prototype, a TypeScript signature.
+    pub declarations: Vec<NodeId>,
 }
 
 /// What a type alias stands for, or what a function returns.
@@ -1127,6 +1130,8 @@ pub struct Candidate {
     pub in_module: Option<String>,
     /// Visible only in its own file and the files including it.
     pub file_local: bool,
+    /// Declared without a body; its definitions stand for it.
+    pub declaration: bool,
 }
 
 impl Candidate {
@@ -1359,6 +1364,7 @@ pub fn resolve_reference<'a>(
             let nearest = in_scope.iter().map(|c| c.nearness(site, *scope)).max();
             in_scope.retain(|c| Some(c.nearness(site, *scope)) == nearest);
         }
+        let in_scope = definitions_for_declarations(in_scope, &possible, rules.max_candidates);
         let library_method =
             on_value && !is_known_member && rules.library_methods.contains(&in_scope[0].node.name);
         return if library_method {
@@ -1467,6 +1473,49 @@ fn narrow_to_own_members(candidates: &mut Vec<&Candidate>, site: &ReferenceSite<
 }
 
 /// With `applies`, keeps only the candidates `wanted` accepts, if any.
+/// Each declaration replaced by the definitions of its qualified name and
+/// kind among `reachable` (narrowed as the declaration was, so to the files
+/// that implement what the referring file includes): a call means the body,
+/// not the prototype in a header. A declaration stays where it has none, or
+/// more than `max_candidates` (a hook such as `setUp` that every test file
+/// defines), since linking those would guess.
+fn definitions_for_declarations<'a>(
+    found: Vec<&'a Candidate>,
+    reachable: &[&'a Candidate],
+    max_candidates: usize,
+) -> Vec<&'a Candidate> {
+    if !found.iter().any(|c| c.declaration) {
+        return found;
+    }
+    let mut kept: Vec<&Candidate> = Vec::with_capacity(found.len());
+    for &candidate in &found {
+        if !candidate.declaration {
+            kept.push(candidate);
+            continue;
+        }
+        let definitions: Vec<&Candidate> = reachable
+            .iter()
+            .copied()
+            .filter(|c| {
+                !c.declaration
+                    && c.node.kind == candidate.node.kind
+                    && c.node.qualified_name == candidate.node.qualified_name
+            })
+            .collect();
+        if definitions.is_empty() || meanings(&definitions) > max_candidates {
+            kept.push(candidate);
+            continue;
+        }
+        for definition in definitions {
+            let listed = |c: &&Candidate| c.node.id == definition.node.id;
+            if !found.iter().any(listed) && !kept.iter().any(listed) {
+                kept.push(definition);
+            }
+        }
+    }
+    kept
+}
+
 fn prefer(candidates: &mut Vec<&Candidate>, applies: bool, wanted: impl Fn(&Candidate) -> bool) {
     if applies && candidates.iter().any(|c| wanted(c)) {
         candidates.retain(|c| wanted(c));
@@ -1529,6 +1578,7 @@ mod tests {
             local_to: None,
             in_module: None,
             file_local: false,
+            declaration: false,
         }
     }
 
@@ -2040,6 +2090,41 @@ mod tests {
         let call = |path| called(path, "load", Receiver::NameOrMember, None, &candidates);
         assert_eq!(call("a.cpp"), ["a.cpp#run"]);
         assert_eq!(call("b.cpp"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_declaration_stands_for_the_definitions_of_its_name() {
+        let declared = |path, kind, qualified| Candidate {
+            declaration: true,
+            ..item(path, kind, qualified)
+        };
+        let candidates = [
+            declared("api/codec.h", NodeKind::Function, "util::encode"),
+            item("impl/codec.cpp", NodeKind::Function, "util::encode"),
+            declared("api/codec.h", NodeKind::Function, "util::flush"),
+        ];
+        let call = |name| {
+            let named: Vec<Candidate> = candidates
+                .iter()
+                .filter(|c| c.node.name == name)
+                .cloned()
+                .collect();
+            called("api/use.cpp", "run", Receiver::Name, None, &named)
+        };
+        // The header lies nearer, in the referring file's directory.
+        assert_eq!(call("encode"), ["impl/codec.cpp#util::encode"]);
+        let hooks = [
+            declared("api/unity.h", NodeKind::Function, "setUp"),
+            item("t/a.c", NodeKind::Function, "setUp"),
+            item("t/b.c", NodeKind::Function, "setUp"),
+            item("t/c.c", NodeKind::Function, "setUp"),
+            item("t/d.c", NodeKind::Function, "setUp"),
+        ];
+        assert_eq!(
+            called("api/run.c", "run", Receiver::Name, None, &hooks),
+            ["api/unity.h#setUp"]
+        );
+        assert_eq!(call("flush"), ["api/codec.h#util::flush"]);
     }
 
     #[test]

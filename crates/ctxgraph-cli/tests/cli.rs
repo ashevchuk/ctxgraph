@@ -937,6 +937,41 @@ fn compiler_error_lines_link_to_the_functions_they_point_at() {
 }
 
 #[test]
+fn a_name_given_to_a_graph_command_means_the_definition_over_its_declaration() {
+    let env = Env::new();
+    std::fs::create_dir_all(env.project.join("src")).unwrap();
+    std::fs::write(
+        env.project.join("src/codec.h"),
+        "namespace util {\nint encode(const char* text);\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        env.project.join("src/codec.cpp"),
+        "#include \"codec.h\"\nnamespace util {\nint encode(const char* text) { return 0; }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        env.project.join("src/main.cpp"),
+        "#include \"codec.h\"\nint main() { return util::encode(\"x\"); }\n",
+    )
+    .unwrap();
+    env.run(&["index"]);
+
+    let callers = env.run(&["graph", "neighbors", "encode", "--direction", "in"]);
+    assert!(
+        callers.starts_with("function util::encode  src/codec.cpp:3-3"),
+        "{callers}"
+    );
+    assert!(
+        callers.contains("  <- calls (inferred) function main  src/main.cpp:2-2"),
+        "{callers}"
+    );
+    let calls = env.run(&["graph", "neighbors", "main", "--direction", "out"]);
+    assert!(calls.contains("src/codec.cpp:3-3"), "{calls}");
+    assert!(!calls.contains("src/codec.h"), "{calls}");
+}
+
+#[test]
 fn graph_commands_answer_from_the_index() {
     let env = Env::new();
     write_log_sources(&env.project);
