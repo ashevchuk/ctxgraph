@@ -196,7 +196,27 @@ fn provenance(edge: &ctxgraph_core::graph::Edge) -> String {
     text
 }
 
+/// Kind, qualified name and place of a node, with its id only where the id
+/// is not the file and qualified name joined by `#`, which a caller can
+/// write itself: an overload's, a file's or an enricher's id. A file is
+/// named by its path alone.
 fn describe(node: &Node) -> String {
+    if node.kind == NodeKind::File {
+        return format!("file {}  id: {}", node.qualified_name, node.id.0);
+    }
+    let path = node.path.to_string_lossy().replace('\\', "/");
+    if node.id.0 == format!("{path}#{}", node.qualified_name) {
+        describe_place(node)
+    } else {
+        describe_with_id(node)
+    }
+}
+
+fn describe_with_id(node: &Node) -> String {
+    format!("{}  id: {}", describe_place(node), node.id.0)
+}
+
+fn describe_place(node: &Node) -> String {
     // Lines start at 1; an enricher's node without a place in a file has 0.
     let place = if node.span.start_line == 0 {
         node.path.display().to_string()
@@ -208,10 +228,7 @@ fn describe(node: &Node) -> String {
             node.span.end_line
         )
     };
-    format!(
-        "{} {}  {place}  id: {}",
-        node.kind, node.qualified_name, node.id.0
-    )
+    format!("{} {}  {place}", node.kind, node.qualified_name)
 }
 
 /// A node given by id (contains `#`) or by name. A name matching several
@@ -238,7 +255,7 @@ fn resolve_node(store: &SqliteGraphStore, given: &str) -> Result<Node> {
             };
             let mut message = format!("{count} nodes are named {given}; pass one of these ids:");
             for node in found.iter().take(MAX_CANDIDATES) {
-                let _ = write!(message, "\n  {}", describe(node));
+                let _ = write!(message, "\n  {}", describe_with_id(node));
             }
             Err(not_found(message))
         }

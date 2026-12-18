@@ -978,10 +978,7 @@ fn graph_commands_answer_from_the_index() {
     env.run(&["index"]);
 
     let node = env.run(&["graph", "node", "parse"]);
-    assert_eq!(
-        node.trim(),
-        "function parse  src/parser.rs:1-5  id: src/parser.rs#parse"
-    );
+    assert_eq!(node.trim(), "function parse  src/parser.rs:1-5");
     let callers = env.run(&[
         "graph",
         "neighbors",
@@ -1147,7 +1144,7 @@ fn mcp_server_answers_every_tool() {
         "1:",
         "     1  ",
         "Files edited (1):",
-        "function scale  util.c:2-2  id: util.c#scale",
+        "function scale  util.c:2-2",
         "<- calls (inferred) function main  src/main.rs:3-7",
         "--calls (inferred)-->\nfunction parse",
         "L2-2  function scale\nL3-8  function main\n",

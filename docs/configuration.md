@@ -287,7 +287,7 @@ Limits on every call into a WASM plugin. A call over either limit fails.
 | `ctxgraph search <text> [--source ID] [--session ID] [--mode auto\|words\|substring] [--limit N]` | Searches stored outputs. Prints `source:line  snippet`. |
 | `ctxgraph show <source> [--lines A-B] [--raw]` | Prints lines of a stored output, numbered unless `--raw`; all of them without `--lines`. |
 | `ctxgraph journal <session> [--host NAME]` | The whole journal of a session (see `[journal]`), whichever project directory Claude Code keeps its transcript in. The session id is named at the end of an added journal. |
-| `ctxgraph graph node <name> [--limit N]` | Definitions with that name, qualified name (`Lexer::next`) or node id: kind, file, line range and id. |
+| `ctxgraph graph node <name> [--limit N]` | Definitions with that name, qualified name (`Lexer::next`) or node id: kind, file and line range, and the id where it is not `<file>#<qualified name>`. |
 | `ctxgraph graph neighbors <node> [--direction out\|in\|both] [--kind K]... [--limit N]` | Definitions connected to one: out is what it calls, imports, contains or inherits, in is what does that to it. `--kind` (repeatable) keeps only those edge kinds. References that cannot be linked (too many definitions, `graph.max_reference_candidates`, or a library method's name, `graph.library_methods`) are listed after the neighbors as ambiguous, with their number of definitions. |
 | `ctxgraph graph path <from> <to> [--direction out\|in\|both] [--kind K]... [--max-depth N]` | Shortest chain of edges from one definition to another, at most `--max-depth` (6) edges. |
 | `ctxgraph graph outline <file>` | Definitions in one file with line ranges, indented by nesting. The path is absolute or relative to the project root. |
@@ -313,10 +313,14 @@ comes before the working directory.
 
 Where a graph command takes one definition (`neighbors`, `path`), it takes
 a node id (it contains `#`, such as `src/lib.rs#Lexer::next`) or a name.
-A name must match one definition; when several do, the command fails and
-lists their ids. A file node (`src/main.rs` for `main`) counts only when no
-definition has the name. While an indexer runs, graph answers start with
-a line saying so and how far it is, since the graph is incomplete.
+Answers print a node's id only where it is not its file and qualified name
+joined by `#`: for an overload (`#name@line`), a file (`path#`) or an
+enricher's node. A name must match one definition; when several do, the
+command fails and lists their ids. A declaration without a body (a C++
+prototype in a header) does not count beside a definition of its qualified
+name. A file node (`src/main.rs` for `main`) counts only when no definition
+has the name. While an indexer runs, graph answers start with a line saying
+so and how far it is, since the graph is incomplete.
 
 ### MCP tools
 

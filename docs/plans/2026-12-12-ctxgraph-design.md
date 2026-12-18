@@ -776,6 +776,11 @@ argument).
 
 MCP tools: `output_search`, `output_show`, `graph_node`, `graph_neighbors`,
 `graph_path`, `graph_outline`, `graph_overview`, `stats`.
+
+Graph answers list each node as kind, qualified name and place. Its id is
+printed only where it is not `<file>#<qualified name>` (an overload, a
+file, an enricher's node), since the agent can write that id itself and
+every line of a large answer would otherwise carry it twice.
 *My call:* MCP via the official Rust SDK `rmcp`, over stdio.
 
 - The CLI and the MCP server call the same operations
