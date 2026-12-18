@@ -841,7 +841,9 @@ falls back to the hook doing the work itself (A2).
   reused), and the result is the same graph as a full
   parse (tested; when the re-parsed tree has a syntax error the file is
   parsed again in full, because error recovery depends on the reused
-  nodes). Session-start indexing runs in the daemon instead of a spawned
+  nodes, and a tree with errors is not kept for the next edit, since its
+  recovered nodes, reused, can give a tree without errors that a full
+  parse does not). Session-start indexing runs in the daemon instead of a spawned
   process, under the same index lock, and the daemon does not exit for
   idleness while it runs.
 - **Checkpoints after the answer.** SQLite copies its write-ahead log into

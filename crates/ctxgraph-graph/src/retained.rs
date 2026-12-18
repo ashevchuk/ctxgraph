@@ -65,6 +65,9 @@ impl RetainedTrees {
         Some(tree)
     }
 
+    /// Keeps `tree` for the next edit of `path`, unless it has syntax
+    /// errors: nodes from error recovery, reused, can make a tree without
+    /// errors that a full parse of the same text does not give.
     pub(crate) fn put(&self, path: &Path, source: &[u8], tree: Tree) {
         let capacity = self.capacity.load(Ordering::Relaxed);
         if capacity == 0 {
@@ -75,6 +78,9 @@ impl RetainedTrees {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         entries.retain(|e| e.path != path);
+        if tree.root_node().has_error() {
+            return;
+        }
         entries.push_back(Entry {
             path: path.to_path_buf(),
             source: source.to_vec(),
