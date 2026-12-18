@@ -28,7 +28,7 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-# One feature: classifier, selector, policy or extractor.
+# One feature: classifier, selector, policy, extractor or enricher.
 ctxgraph-plugin-sdk = { path = "<ctxgraph>/crates/ctxgraph-plugin-sdk", features = ["classifier"] }
 ```
 
@@ -295,8 +295,9 @@ reported.
 
 `ctxgraph plugin check` loads each enabled plugin and reports its load
 time and the median time of a typical call: classifying or selecting from
-a 1,000-line output, evaluating one event, extracting a 1,000-line file.
-A plugin loads only when the work of a hook call needs it, and the
-compiled component is cached under `~/.cache/ctxgraph/wasm/`, so only the
-first load after an install or upgrade compiles it. Measured costs of the
+a 1,000-line output, evaluating one event, extracting a 1,000-line file,
+or an enricher's run over the project. A plugin loads only when the work
+of a hook call needs it, and the compiled component is cached under
+`~/.cache/ctxgraph/wasm/`, so only the first load after an install or
+upgrade compiles it. Measured costs of the
 example plugins are in [benchmarks.md](benchmarks.md).

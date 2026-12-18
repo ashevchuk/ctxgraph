@@ -178,10 +178,10 @@ struct PurgeArgs {
     /// Everything stored from one agent session.
     #[arg(long)]
     session: Option<String>,
-    /// Everything stored for the project root.
+    /// Every output stored for the project root.
     #[arg(long)]
     this_project: bool,
-    /// Everything in the project's database.
+    /// Every output in the project's database; the code graph stays.
     #[arg(long)]
     all: bool,
 }

@@ -14,6 +14,12 @@ private key or a token in a log line, that text is in the database.
 Each stored output also records the session id, the project root, the tool
 name, the tool input (for Bash, the command line) and the time.
 
+The code graph lives in the same database. It holds file paths and
+content hashes, and for each definition its kind, name, qualified name and
+line range; the names used at each line; the declared types of variables,
+parameters and fields; and the edges between definitions. It holds no
+source text.
+
 The journal added after a compaction (`[journal]` in the configuration) is
 not stored. It quotes command lines from Claude Code's own transcript, so a
 secret typed into a command can come back into the agent's context.
@@ -55,11 +61,13 @@ file sync clients, dotfile repositories, container images built from it.
 ```sh
 ctxgraph purge --source 42        # one stored output
 ctxgraph purge --session <id>     # one agent session
-ctxgraph purge --this-project     # everything for this project root
-ctxgraph purge --all              # everything in this project's database
+ctxgraph purge --this-project     # every output stored for this project root
+ctxgraph purge --all              # every output in this project's database
 ```
 
-Deleting the database file removes everything for that project. SQLite
+`purge` deletes stored outputs only. Deleting the database file removes
+everything for that project, the code graph included (`ctxgraph index`
+builds it again). SQLite
 may leave freed pages in the file until it is rewritten; to be sure deleted
 text is gone from disk, delete the file (and its `-wal` and `-shm`
 companions).

@@ -83,10 +83,12 @@ Setting `policy` replaces the default rules, which are, in this order:
    file and shows the agent a 2 KB preview (over 30,000 characters for Bash)
    is trimmed with a selection of 16 KB instead.
 4. `trim-large-output`: any other output above the threshold is trimmed,
-   except that of shell commands that print text the agent chose: `cat`, `sed -n`, `head`, `tail`, `nl`, `awk`, `bat`,
-   `less`, `grep`, `egrep`, `rg`, `jq`, `diff`, `git diff`, `show`, `log`,
-   `blame` and `grep`, and `gh pr diff`, anywhere in the command line,
-   including after a pipe.
+   except that of shell commands that print text the agent chose: `cat`,
+   `sed -n`, `head`, `tail`, `nl`, `awk`, `bat`, `less`, `grep`, `egrep`,
+   `rg`, `jq`, `diff`, `git diff`, `git show`, `git log`, `git blame`,
+   `git grep` and `gh pr diff`. Each counts as any command of the line: at
+   its start or after `;`, `&`, `|`, `(`, a line break, `xargs` or
+   `-exec`, also behind `sudo`.
 
 `ctxgraph config show` prints them in full, to copy and change.
 
@@ -180,7 +182,7 @@ and the packaged plugin, starts it in the background.
 | `graph.reference_scopes` | `["file", "directory", "project"]` | Where a reference (a call, import or type use found by name) looks for definitions of its name, nearest first: the referring file, its directory, the whole project, always within the language family. The first scope holding any definition decides; scopes left out are not tried, so `["file"]` links only within files. Only definitions the reference can name count: a call names a function, method or type, inheritance a type. A call on a value whose type is known links to that type's member; on a value of unknown type (`items.append(x)` with `items` untyped) it can still link by name to the project's only `append`, which `graph.library_methods` limits. |
 | `graph.enrichers` | `[]` | Enrichers (plugins of interface `enricher`) run after every index run, in this order. Each replaces its previous contribution, or keeps it when its input has not changed or it fails; the index report says which. Contributions of enrichers no longer listed are removed. |
 | `graph.max_reference_candidates` | `3` | More definitions than this in the deciding scope (overloads in one file count once) leave the reference ambiguous: it makes no edge, and `graph neighbors` lists it with its number of definitions. Without this limit, a call of `new` would link to every `new` in the project. |
-| `graph.library_methods` | `["builtin"]`: 140 names such as `len`, `get`, `push`, `contains` | Method names that usually belong to a library type. Called on a value (`items.len()`), they are not linked to a project's method of that name; `graph neighbors` lists them as ambiguous. Calls on the enclosing object (`self.len()`) and qualified calls (`Items::len()`) are linked as usual. The list replaces the default; `"builtin"` in it stands for the built-in names, so `["builtin", "refresh"]` adds one. |
+| `graph.library_methods` | `["builtin"]`: 143 names such as `len`, `get`, `push`, `contains` | Method names that usually belong to a library type. Called on a value (`items.len()`), they are not linked to a project's method of that name; `graph neighbors` lists them as ambiguous. Calls on the enclosing object (`self.len()`) and qualified calls (`Items::len()`) are linked as usual. The list replaces the default; `"builtin"` in it stands for the built-in names, so `["builtin", "refresh"]` adds one. |
 | `graph.community_detector` | `"louvain"` | Community detector by name. It groups the files that use each other most into the parts shown by `graph overview` and `graph community`. |
 | `graph.mention_resolver` | `"default"` | Mention resolver by name. It finds `path:line[:col]`, `path(line,col)`, `File "path", line N` and names in backticks in hidden signal lines (and the few lines after each) and links them to graph nodes in the manifest. |
 | `graph.max_mention_lines` | `1000` | Most hidden output lines searched for mentions of code (and the three lines after each signal) when trimming, taken from the most severe signals first. A 1 MB log has tens of thousands; searching all of them added over 200 ms to a trim. |

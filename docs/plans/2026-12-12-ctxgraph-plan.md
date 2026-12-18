@@ -8,7 +8,7 @@ change the design. A change of design goes into the design document first.
 Each step lists what it produces and the check that marks it done. A step is
 done only when its check has been run and passed.
 
-## Status (2026-12-17)
+## Status (2026-12-18)
 
 Phases 1 to 6 are done: their checks were run, and CI builds and tests on
 Linux, macOS and Windows. The latency budgets hold with the database in

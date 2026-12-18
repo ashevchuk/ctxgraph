@@ -183,13 +183,15 @@ is stored where, who can read it and how to remove it.
 Phases 1 to 6 of the [implementation plan](docs/plans/2026-12-12-ctxgraph-plan.md)
 are done: output trimming, the code graph, MCP, the daemon, WASM plugins,
 process plugins and graph enrichers. CI builds and tests on Linux, macOS
-and Windows. Of phase 7, the journal after a context compaction and the
-parts of a project are done, and the default trimming rules and the graph
-were corrected from recorded sessions and real projects. Open: on an NVMe
-disk, a 1 MB trim in the hook's own process and an edit through the daemon
-take longer than their budgets ([benchmarks](docs/benchmarks.md)). Codex
-and Gemini CLI as hosts, and Java, Perl and shell as languages, are
-postponed until the existing parts hold up in daily use.
+and Windows. Of phase 7, the journal after a context compaction, the parts
+of a project (`graph community`, `graph overview`) and telling C from C++
+in `.h` files are done; the default trimming rules were corrected from
+recorded sessions, and reference resolution from real projects. Open: on
+an NVMe disk, a 1 MB trim in the hook's own process and an edit through
+the daemon take longer than their budgets
+([benchmarks](docs/benchmarks.md)). Codex and Gemini CLI as hosts, and
+Java, Perl and shell as languages, are postponed until the existing parts
+hold up in daily use.
 
 ## Development
 
