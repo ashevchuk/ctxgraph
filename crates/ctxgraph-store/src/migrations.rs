@@ -164,6 +164,19 @@ CREATE TABLE bindings (
 CREATE INDEX bindings_name ON bindings(name);
 CREATE INDEX bindings_file ON bindings(file_id);
 ",
+    // What type aliases stand for and functions return (design 5.4);
+    // files are extracted again, as above.
+    r"
+CREATE TABLE type_of (
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    qualified_name TEXT NOT NULL,
+    name TEXT NOT NULL,
+    types TEXT NOT NULL
+);
+CREATE INDEX type_of_name ON type_of(name);
+CREATE INDEX type_of_file ON type_of(file_id);
+",
 ];
 
 /// Schema version this build writes.

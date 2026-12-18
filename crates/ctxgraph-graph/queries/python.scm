@@ -47,3 +47,8 @@
   right: (call
     function: [(identifier) (attribute)] @binding.value)
   (#any-of? @_object "self" "cls"))
+
+; What functions return.
+(function_definition
+  name: (identifier) @type_of.function
+  return_type: (type) @type_of.type)

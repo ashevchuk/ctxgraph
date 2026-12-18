@@ -30,6 +30,7 @@ Phase 7:
 | Qualified names and lexical scoping when references resolve | 5.4 | done |
 | Imports of files, JavaScript modules, C++ members by class, macros hidden from the C and C++ parsers | 5.4 | done |
 | Calls on variables, parameters and fields linked by their declared type | 5.4 | done |
+| Type aliases and return types of factories in declared types | 5.4 | done |
 | Latency budgets measured on a disk | 5.11 | the two above open |
 | Hosts Codex and Gemini CLI; languages Java, Perl, shell | none yet | postponed until the existing parts hold up on real projects and sessions |
 

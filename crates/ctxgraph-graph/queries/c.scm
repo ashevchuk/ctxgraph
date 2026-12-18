@@ -29,3 +29,26 @@
 (field_declaration
   type: (_) @binding.type
   declarator: (_) @binding.name)
+
+; What functions return and type aliases stand for.
+(function_definition
+  type: (_) @type_of.type
+  declarator: (_) @type_of.function)
+
+(declaration
+  type: (_) @type_of.type
+  declarator: [
+    (function_declarator)
+    (pointer_declarator)
+  ] @type_of.function)
+
+(field_declaration
+  type: (_) @type_of.type
+  declarator: [
+    (function_declarator)
+    (pointer_declarator)
+  ] @type_of.function)
+
+(type_definition
+  type: (_) @type_of.type
+  declarator: (_) @type_of.alias)

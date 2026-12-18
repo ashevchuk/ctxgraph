@@ -68,3 +68,13 @@
     property: (property_identifier) @binding.field)
   right: (new_expression
     constructor: (_) @binding.value))
+
+(variable_declarator
+  name: (identifier) @binding.name
+  value: [
+    (call_expression
+      function: [(identifier) (member_expression)] @binding.value)
+    (await_expression
+      (call_expression
+        function: [(identifier) (member_expression)] @binding.value))
+  ])

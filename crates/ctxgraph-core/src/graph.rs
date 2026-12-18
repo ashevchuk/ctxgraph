@@ -348,6 +348,122 @@ pub struct FileGraph {
     pub edges: Vec<Edge>,
     pub references: Vec<Reference>,
     pub bindings: Vec<Binding>,
+    pub type_of: Vec<TypeOf>,
+}
+
+/// What a type alias stands for, or what a function returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeOf {
+    pub kind: TypeOfKind,
+    /// Of the alias or function.
+    pub qualified_name: String,
+    pub name: String,
+    /// Type names as written, as in [`Binding::types`].
+    pub types: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeOfKind {
+    Alias,
+    Returns,
+}
+
+impl TypeOfKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Alias => "alias",
+            Self::Returns => "returns",
+        }
+    }
+
+    /// The inverse of [`TypeOfKind::name`]; unknown names mean `Alias`.
+    pub fn from_name(name: &str) -> Self {
+        if name == "returns" {
+            Self::Returns
+        } else {
+            Self::Alias
+        }
+    }
+}
+
+/// How many aliases of aliases are followed.
+const MAX_ALIAS_DEPTH: usize = 4;
+
+/// The types a value has, given the types it was declared with: aliases
+/// are replaced by what they stand for, and an inferred name that is a
+/// function by what the function returns, which makes the types declared.
+/// `type_of` gives the stored aliases and return types of a name.
+pub fn expand_types(
+    written: &[String],
+    inferred: bool,
+    type_of: &mut dyn FnMut(&str) -> Vec<TypeOf>,
+) -> (Vec<String>, bool) {
+    let mut out = Vec::new();
+    let mut returned = false;
+    for name in written {
+        let returns: Vec<String> = if inferred {
+            matching(type_of, name, TypeOfKind::Returns)
+        } else {
+            Vec::new()
+        };
+        if returns.is_empty() {
+            expand_alias(name, type_of, 0, &mut out);
+        } else {
+            returned = true;
+            for name in &returns {
+                expand_alias(name, type_of, 0, &mut out);
+            }
+        }
+    }
+    (out, inferred && !returned)
+}
+
+fn expand_alias(
+    name: &str,
+    type_of: &mut dyn FnMut(&str) -> Vec<TypeOf>,
+    depth: usize,
+    out: &mut Vec<String>,
+) {
+    let stands_for = if depth < MAX_ALIAS_DEPTH {
+        matching(type_of, name, TypeOfKind::Alias)
+    } else {
+        Vec::new()
+    };
+    if stands_for.is_empty() {
+        if !out.iter().any(|known| known == name) {
+            out.push(name.to_owned());
+        }
+        return;
+    }
+    for target in stands_for {
+        // `typedef struct Loop Loop;` names itself.
+        let depth = if target == name {
+            MAX_ALIAS_DEPTH
+        } else {
+            depth + 1
+        };
+        expand_alias(&target, type_of, depth, out);
+    }
+}
+
+/// The types of `kind` stored for what `written` names, as far as its
+/// qualifiers tell the definitions apart.
+fn matching(
+    type_of: &mut dyn FnMut(&str) -> Vec<TypeOf>,
+    written: &str,
+    kind: TypeOfKind,
+) -> Vec<String> {
+    let mut types = Vec::new();
+    for row in type_of(last_part(written)) {
+        if row.kind == kind && same_tail(&row.qualified_name, written) {
+            for name in row.types {
+                if !types.contains(&name) {
+                    types.push(name);
+                }
+            }
+        }
+    }
+    types
 }
 
 /// A variable, parameter or field and the types it was declared with.
@@ -1391,6 +1507,45 @@ mod tests {
         assert_eq!(
             called_on_typed(Receiver::Value, &[("Log", true, false)], &sizes).unwrap(),
             [""; 0]
+        );
+    }
+
+    #[test]
+    fn aliases_and_factories_are_replaced_by_the_types_they_name() {
+        let row = |kind, qualified: &str, types: &[&str]| TypeOf {
+            kind,
+            qualified_name: qualified.to_owned(),
+            name: last_part(qualified).to_owned(),
+            types: types.iter().map(|t| (*t).to_owned()).collect(),
+        };
+        let rows = [
+            row(TypeOfKind::Alias, "app::Ptr", &["Store"]),
+            row(TypeOfKind::Alias, "app::Handle", &["app::Ptr"]),
+            row(TypeOfKind::Alias, "Loop", &["Loop"]),
+            row(TypeOfKind::Returns, "app::makeStore", &["Handle"]),
+            row(TypeOfKind::Returns, "other::makeLog", &["Log"]),
+        ];
+        let expand = |written: &[&str], inferred| {
+            let written: Vec<String> = written.iter().map(|w| (*w).to_owned()).collect();
+            let mut type_of = |name: &str| -> Vec<TypeOf> {
+                rows.iter().filter(|r| r.name == name).cloned().collect()
+            };
+            expand_types(&written, inferred, &mut type_of)
+        };
+        let types = |list: &[&str]| list.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+        assert_eq!(expand(&["Handle"], false), (types(&["Store"]), false));
+        assert_eq!(expand(&["Loop"], false), (types(&["Loop"]), false));
+        // A factory's return type is declared.
+        assert_eq!(expand(&["makeStore"], true), (types(&["Store"]), false));
+        // Written in a namespace the function is not in.
+        assert_eq!(
+            expand(&["app::makeLog"], true),
+            (types(&["app::makeLog"]), true)
+        );
+        // Only an initializer calls a function.
+        assert_eq!(
+            expand(&["makeStore"], false),
+            (types(&["makeStore"]), false)
         );
     }
 

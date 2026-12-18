@@ -119,3 +119,34 @@
   (accessibility_modifier)
   pattern: (identifier) @binding.field
   type: (type_annotation (_) @binding.type))
+
+(variable_declarator
+  name: (identifier) @binding.name
+  value: [
+    (call_expression
+      function: [(identifier) (member_expression)] @binding.value)
+    (await_expression
+      (call_expression
+        function: [(identifier) (member_expression)] @binding.value))
+  ])
+
+; What functions return and type aliases stand for.
+(function_declaration
+  name: (identifier) @type_of.function
+  return_type: (type_annotation (_) @type_of.type))
+
+(function_signature
+  name: (identifier) @type_of.function
+  return_type: (type_annotation (_) @type_of.type))
+
+(method_definition
+  name: (property_identifier) @type_of.function
+  return_type: (type_annotation (_) @type_of.type))
+
+(method_signature
+  name: (property_identifier) @type_of.function
+  return_type: (type_annotation (_) @type_of.type))
+
+(type_alias_declaration
+  name: (type_identifier) @type_of.alias
+  value: (_) @type_of.type)

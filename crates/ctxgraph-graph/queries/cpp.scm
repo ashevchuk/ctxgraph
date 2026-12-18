@@ -71,6 +71,36 @@
   declarator: (init_declarator
     declarator: (_) @binding.name
     value: [
-      (call_expression function: (_) @binding.value)
+      (call_expression
+        function: [(identifier) (qualified_identifier) (template_function)] @binding.value)
       (new_expression type: (_) @binding.value)
     ]))
+
+; What functions return and type aliases stand for.
+(function_definition
+  type: (_) @type_of.type
+  declarator: (_) @type_of.function)
+
+(declaration
+  type: (_) @type_of.type
+  declarator: [
+    (function_declarator)
+    (pointer_declarator)
+    (reference_declarator)
+  ] @type_of.function)
+
+(field_declaration
+  type: (_) @type_of.type
+  declarator: [
+    (function_declarator)
+    (pointer_declarator)
+    (reference_declarator)
+  ] @type_of.function)
+
+(type_definition
+  type: (_) @type_of.type
+  declarator: (_) @type_of.alias)
+
+(alias_declaration
+  name: (type_identifier) @type_of.alias
+  type: (type_descriptor) @type_of.type)

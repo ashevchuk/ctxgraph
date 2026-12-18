@@ -1328,7 +1328,6 @@ class Suite:
             "log in \"Suite.__init__\": Log",
             "client field of \"Suite\": api.Client (inferred)",
             "count field of \"Suite\": Counter",
-            "count field of \"Suite\": Counter (inferred)",
             "found in \"Suite.run\": find (inferred)",
         ]
     );
@@ -1408,6 +1407,87 @@ def run(self):
         [
             "upload self.client value_or_module",
             "join os.path value_or_module",
+        ]
+    );
+}
+
+fn type_of_in(language: &str, path: &str, source: &str) -> Vec<String> {
+    let graph = builtin(language)
+        .unwrap()
+        .unwrap()
+        .extract(Path::new(path), source.as_bytes())
+        .unwrap();
+    graph
+        .type_of
+        .iter()
+        .map(|t| {
+            format!(
+                "{} {} {}",
+                t.kind.name(),
+                t.qualified_name,
+                t.types.join(" ")
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn aliases_and_return_types_are_recorded() {
+    let cpp = "\
+namespace app {
+using Ptr = std::shared_ptr<Store>;
+typedef struct Node *NodeRef;
+Ptr makeStore();
+class Factory {
+  static Store* create(int size);
+  void reset();
+};
+Store& Factory::instance() { static Store s; return s; }
+void run() { Database db(path); }
+}
+";
+    assert_eq!(
+        type_of_in("cpp", "a.cpp", cpp),
+        [
+            "alias app::Ptr Store",
+            "alias NodeRef Node",
+            "returns app::makeStore Ptr",
+            "returns app::Factory::create Store",
+            "returns app::Factory::instance Store",
+        ]
+    );
+    let rust = "\
+type Shared = Arc<Store>;
+fn open(path: &Path) -> Result<Store, Error> { todo!() }
+impl Store { fn new() -> Self { todo!() } }
+fn run() { let store = open(p)?; let other = make(); }
+";
+    assert_eq!(
+        type_of_in("rust", "a.rs", rust),
+        ["alias Shared Store", "returns open Store"]
+    );
+    assert_eq!(
+        bindings_in("rust", "a.rs", rust),
+        [
+            "path in \"open\": Path",
+            "store in \"run\": open (inferred)",
+            "other in \"run\": make (inferred)",
+        ]
+    );
+    let python = "def make() -> Optional[Store]:\n    pass\n";
+    assert_eq!(type_of_in("python", "a.py", python), ["returns make Store"]);
+    let typescript = "\
+type Id = Key;
+async function load(): Promise<Store> { return s; }
+class Page { view(): View { return v; } }
+async function run() { const store = await load(); }
+";
+    assert_eq!(
+        type_of_in("typescript", "a.ts", typescript),
+        [
+            "alias Id Key",
+            "returns load Store",
+            "returns Page.view View",
         ]
     );
 }

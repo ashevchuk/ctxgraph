@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use ctxgraph_core::graph::{
     AmbiguousReference, Binding, Candidate, Confidence, Direction, ENCLOSING_FIELD, Edge, EdgeKind,
     FileGraph, FileLink, FileLinks, FileRecord, GraphOverview, GraphStats, Node, NodeId, NodeKind,
-    Qualifier, Receiver, ReferenceRules, ReferenceSite, Resolution, Score, Span, ValueType,
-    binding_for, resolve_reference,
+    Qualifier, Receiver, ReferenceRules, ReferenceSite, Resolution, Score, Span, TypeOf,
+    TypeOfKind, ValueType, binding_for, expand_types, resolve_reference,
 };
 use ctxgraph_core::traits::GraphStore;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -142,6 +142,22 @@ trait Definitions {
     fn bases_of(&self, id: &NodeId) -> ctxgraph_core::Result<Vec<String>>;
     /// Variables, parameters and fields named `name`.
     fn bindings(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<StoredBinding>>;
+    /// Aliases and functions named `name`, with the types they name.
+    fn type_of(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<TypeOf>>;
+}
+
+/// Reads `kind, qualified_name, name, types` of `type_of`.
+fn type_of_from_row(row: &Row<'_>) -> rusqlite::Result<TypeOf> {
+    Ok(TypeOf {
+        kind: TypeOfKind::from_name(&row.get::<_, String>(0)?),
+        qualified_name: row.get(1)?,
+        name: row.get(2)?,
+        types: row
+            .get::<_, String>(3)?
+            .split(TYPE_SEPARATOR)
+            .map(str::to_owned)
+            .collect(),
+    })
 }
 
 impl Definitions for SqliteGraphStore {
@@ -174,6 +190,20 @@ impl Definitions for SqliteGraphStore {
             .map_err(storage_error)?;
         rows.collect::<Result<_, _>>().map_err(storage_error)
     }
+
+    fn type_of(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<TypeOf>> {
+        let sql = format!(
+            "SELECT t.kind, t.qualified_name, t.name, t.types
+             FROM type_of t JOIN files tf ON tf.id = t.file_id
+             WHERE t.name = ?1 AND {} = ?2",
+            self.family("tf")
+        );
+        let mut stmt = self.conn.prepare_cached(&sql).map_err(storage_error)?;
+        let rows = stmt
+            .query_map(params![name, family], type_of_from_row)
+            .map_err(storage_error)?;
+        rows.collect::<Result<_, _>>().map_err(storage_error)
+    }
 }
 
 /// Every definition of the project, for queries that need them all.
@@ -184,6 +214,8 @@ struct AllDefinitions {
     bases: HashMap<String, Vec<String>>,
     /// By name and language family.
     bindings: HashMap<(String, String), Vec<StoredBinding>>,
+    /// By name and language family.
+    type_of: HashMap<(String, String), Vec<TypeOf>>,
 }
 
 impl Definitions for AllDefinitions {
@@ -208,6 +240,11 @@ impl Definitions for AllDefinitions {
             })
             .collect())
     }
+
+    fn type_of(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<TypeOf>> {
+        let found = self.type_of.get(&(name.to_owned(), family.to_owned()));
+        Ok(found.cloned().unwrap_or_default())
+    }
 }
 
 /// Resolves references, remembering what the project knows of each name.
@@ -218,6 +255,8 @@ struct Resolver<'a, D> {
     known: HashMap<(String, String), Qualifier>,
     /// By name and language family.
     bindings: HashMap<(String, String), NamedBindings>,
+    /// By name and language family.
+    type_of: HashMap<(String, String), Vec<TypeOf>>,
 }
 
 /// The bindings of one name, by where they can be seen from.
@@ -263,6 +302,7 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             rules,
             known: HashMap::new(),
             bindings: HashMap::new(),
+            type_of: HashMap::new(),
         }
     }
 
@@ -286,8 +326,11 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             Some(object) => self.binding(reference, object, family)?,
             None => None,
         };
-        let types = binding.as_ref().map_or(&[][..], |b| &b.types[..]);
-        for written in types {
+        let (types, inferred) = match &binding {
+            Some(binding) => self.expand(binding, family)?,
+            None => (Vec::new(), false),
+        };
+        for written in &types {
             self.learn(type_name(written), family)?;
         }
         let known = |name: &str| self.known.get(&(name.to_owned(), family.to_owned()));
@@ -298,7 +341,7 @@ impl<'a, D: Definitions> Resolver<'a, D> {
                 Some(ValueType {
                     written,
                     known: known(type_name(written))?,
-                    inferred: binding.as_ref().is_some_and(|b| b.inferred),
+                    inferred,
                 })
             })
             .collect();
@@ -312,6 +355,35 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             types: &types,
         };
         Ok(resolve_reference(&site, candidates, self.rules))
+    }
+
+    /// The types of `binding`, its aliases and factories followed.
+    fn expand(
+        &mut self,
+        binding: &Binding,
+        family: &str,
+    ) -> ctxgraph_core::Result<(Vec<String>, bool)> {
+        let mut failed = None;
+        let mut type_of = |name: &str| {
+            let key = (name.to_owned(), family.to_owned());
+            if !self.type_of.contains_key(&key) {
+                match self.definitions.type_of(name, family) {
+                    Ok(found) => {
+                        self.type_of.insert(key.clone(), found);
+                    }
+                    Err(err) => {
+                        failed = Some(err);
+                        return Vec::new();
+                    }
+                }
+            }
+            self.type_of[&key].clone()
+        };
+        let expanded = expand_types(&binding.types, binding.inferred, &mut type_of);
+        match failed {
+            Some(err) => Err(err),
+            None => Ok(expanded),
+        }
     }
 
     /// The variable, parameter or field the object of a call on a value
@@ -641,6 +713,30 @@ impl SqliteGraphStore {
         Ok(out)
     }
 
+    /// Every alias and return type, by name and language family.
+    fn all_type_of(&self) -> ctxgraph_core::Result<HashMap<(String, String), Vec<TypeOf>>> {
+        let sql = format!(
+            "SELECT t.kind, t.qualified_name, t.name, t.types, {}
+             FROM type_of t JOIN files tf ON tf.id = t.file_id",
+            self.family("tf")
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(storage_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((type_of_from_row(row)?, row.get::<_, String>(4)?))
+            })
+            .map_err(storage_error)?;
+        let mut found: HashMap<(String, String), Vec<TypeOf>> = HashMap::new();
+        for row in rows {
+            let (row, family) = row.map_err(storage_error)?;
+            found
+                .entry((row.name.clone(), family))
+                .or_default()
+                .push(row);
+        }
+        Ok(found)
+    }
+
     /// Every binding, by name and language family.
     fn all_bindings(&self) -> ctxgraph_core::Result<HashMap<(String, String), Vec<StoredBinding>>> {
         let sql = format!(
@@ -721,6 +817,7 @@ impl SqliteGraphStore {
             candidates,
             bases: self.bases()?,
             bindings: self.all_bindings()?,
+            type_of: self.all_type_of()?,
         };
         let mut resolver = Resolver::new(&definitions, &self.rules);
         let sql = format!(
@@ -1222,6 +1319,23 @@ fn insert_graph(
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )
             .map_err(storage_error)?;
+        let mut insert_type_of = tx
+            .prepare_cached(
+                "INSERT INTO type_of (file_id, kind, qualified_name, name, types)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(storage_error)?;
+        for row in &graph.type_of {
+            insert_type_of
+                .execute(params![
+                    file_id,
+                    row.kind.name(),
+                    row.qualified_name,
+                    row.name,
+                    row.types.join(&TYPE_SEPARATOR.to_string()),
+                ])
+                .map_err(storage_error)?;
+        }
         for binding in &graph.bindings {
             insert_binding
                 .execute(params![

@@ -71,3 +71,34 @@
   pattern: (identifier) @binding.name
   value: (struct_expression
     name: (_) @binding.value))
+
+(let_declaration
+  pattern: (identifier) @binding.name
+  value: (try_expression
+    (call_expression
+      function: (scoped_identifier
+        path: (_) @binding.value))))
+
+(let_declaration
+  pattern: (identifier) @binding.name
+  value: (call_expression
+    function: (identifier) @binding.value))
+
+(let_declaration
+  pattern: (identifier) @binding.name
+  value: (try_expression
+    (call_expression
+      function: (identifier) @binding.value)))
+
+; What functions return and type aliases stand for.
+(function_item
+  name: (identifier) @type_of.function
+  return_type: (_) @type_of.type)
+
+(function_signature_item
+  name: (identifier) @type_of.function
+  return_type: (_) @type_of.type)
+
+(type_item
+  name: (type_identifier) @type_of.alias
+  type: (_) @type_of.type)

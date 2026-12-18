@@ -520,3 +520,51 @@ def check(given: Client):
     assert_eq!(calls("tests/suite.py#Suite.run"), upload);
     assert_eq!(calls("tests/suite.py#check"), upload);
 }
+
+#[test]
+fn a_value_typed_by_an_alias_or_a_factory_links_to_its_types_member() {
+    let graph = indexed_project(
+        "cpp",
+        &[
+            (
+                "src/store.h",
+                "\
+namespace app {
+class Store { public: void record(); };
+using StorePtr = std::shared_ptr<Store>;
+using Handle = StorePtr;
+StorePtr makeStore();
+}
+",
+            ),
+            (
+                "use/log.h",
+                "class CallbackLog { public: void record(); };\n",
+            ),
+            (
+                "use/main.cpp",
+                "\
+void viaAlias(app::Handle store) { store->record(); }
+void viaFactory() { auto store = app::makeStore(); store->record(); }
+void viaUnknown() { auto store = unknownFactory(); store->record(); }
+",
+            ),
+        ],
+    );
+    let calls = |node: &str| {
+        let found = graph
+            .store
+            .neighbors(&id(node), Direction::Outgoing, &[EdgeKind::Calls]);
+        ids(found.unwrap().into_iter().map(|(_, n)| n.id))
+    };
+    let record = ["src/store.h#app::Store::record"];
+    assert_eq!(calls("use/main.cpp#viaAlias"), record);
+    let factory = calls("use/main.cpp#viaFactory");
+    assert!(factory.contains(&record[0].to_owned()), "{factory:?}");
+    assert!(
+        !factory.iter().any(|t| t.starts_with("use/log.h")),
+        "{factory:?}"
+    );
+    // Without a known return type the rules for a value decide.
+    assert!(calls("use/main.cpp#viaUnknown").contains(&"use/log.h#CallbackLog::record".to_owned()));
+}

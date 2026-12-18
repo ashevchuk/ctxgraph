@@ -26,14 +26,14 @@ use std::sync::OnceLock;
 use crate::retained::RetainedTrees;
 use ctxgraph_core::graph::{
     ANY_EXTENSION, Binding, Confidence, ENCLOSING_FIELD, Edge, EdgeKind, FileGraph, Node, NodeId,
-    NodeKind, Receiver, Reference, Span,
+    NodeKind, Receiver, Reference, Span, TypeOf, TypeOfKind,
 };
 use ctxgraph_core::traits::Extractor;
 use ctxgraph_core::{Error, Result};
 use tree_sitter::{Language, Parser, Query, QueryCursor, QueryMatch, StreamingIterator};
 
 /// Bumped whenever the extraction logic changes output for the same query.
-const REVISION: u32 = 5;
+const REVISION: u32 = 6;
 /// How the built-in languages write the object a method runs on.
 const ENCLOSING_OBJECTS: &[&str] = &["self", "this", "cls"];
 /// Objects whose method is the parent's, not the enclosing type's own.
@@ -54,6 +54,16 @@ const BINDING_NAME: &str = "binding.name";
 const BINDING_FIELD: &str = "binding.field";
 const BINDING_TYPE: &str = "binding.type";
 const BINDING_VALUE: &str = "binding.value";
+/// Captures of what a type alias stands for or a function returns:
+/// `type_of.alias` (the alias's name) or `type_of.function` (the function's
+/// name or declarator), with `type_of.type`.
+const TYPE_OF: &str = "type_of.";
+const TYPE_OF_ALIAS: &str = "type_of.alias";
+const TYPE_OF_FUNCTION: &str = "type_of.function";
+const TYPE_OF_TYPE: &str = "type_of.type";
+/// Wrappers a returned value is taken out of before use: by `?`,
+/// `unwrap` or `await`.
+const RETURN_WRAPPERS: &[&str] = &["Result", "Option", "Promise"];
 /// Type names kept per binding: `a::Map<b::Key, c::Value>` needs three.
 const MAX_BINDING_TYPES: usize = 4;
 /// What a declarator ends in: the declared name.
@@ -244,6 +254,24 @@ struct ScopeCapture {
     range: (usize, usize),
 }
 
+/// Everything the query found in one file.
+struct Captures {
+    definitions: Vec<Captured>,
+    scopes: Vec<ScopeCapture>,
+    references: Vec<RefCapture>,
+    bindings: Vec<BindingCapture>,
+    type_of: Vec<TypeOfCapture>,
+}
+
+#[derive(Debug, Clone)]
+struct TypeOfCapture {
+    kind: TypeOfKind,
+    name: String,
+    /// Where the name starts, which is where its definition's name does.
+    at: usize,
+    types: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 struct BindingCapture {
     name: String,
@@ -321,33 +349,27 @@ impl Extractor for QueryExtractor {
             }
             None => parser.parse(source, None).ok_or_else(no_tree)?,
         };
-        let (definitions, scopes, references, bindings) =
-            self.capture(self.query()?, &tree, source);
+        let captured = self.capture(self.query()?, &tree, source);
         let lines = tree.root_node().end_position().row as u64 + 1;
         self.retained.put(path, source, tree);
-        Ok(
-            Builder::new(path, self.spec.separator, definitions, &scopes).finish(
-                source.len(),
-                lines,
-                references,
-                bindings,
-            ),
+        Ok(Builder::new(
+            path,
+            self.spec.separator,
+            captured.definitions,
+            &captured.scopes,
         )
+        .finish(
+            source.len(),
+            lines,
+            captured.references,
+            captured.bindings,
+            captured.type_of,
+        ))
     }
 }
 
 impl QueryExtractor {
-    fn capture(
-        &self,
-        query: &Query,
-        tree: &tree_sitter::Tree,
-        source: &[u8],
-    ) -> (
-        Vec<Captured>,
-        Vec<ScopeCapture>,
-        Vec<RefCapture>,
-        Vec<BindingCapture>,
-    ) {
+    fn capture(&self, query: &Query, tree: &tree_sitter::Tree, source: &[u8]) -> Captures {
         let names = query.capture_names();
         let source = Source::new(tree, source);
         let mut definitions: BTreeMap<(usize, usize), Captured> = BTreeMap::new();
@@ -356,6 +378,7 @@ impl QueryExtractor {
         let mut local_types = Vec::new();
         let mut aliases = Vec::new();
         let mut bindings = Vec::new();
+        let mut type_of = Vec::new();
 
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(query, tree.root_node(), source.bytes);
@@ -366,6 +389,14 @@ impl QueryExtractor {
                 .any(|capture| names[capture.index as usize].starts_with(BINDING));
             if is_binding {
                 bindings.extend(read_binding(found, names, &source));
+                continue;
+            }
+            let is_type_of = found
+                .captures()
+                .iter()
+                .any(|capture| names[capture.index as usize].starts_with(TYPE_OF));
+            if is_type_of {
+                type_of.extend(read_type_of(found, names, &source));
                 continue;
             }
             if let Some(alias) = read_alias(found, names, &source) {
@@ -418,21 +449,14 @@ impl QueryExtractor {
                 expand_alias(reference, &aliases);
             }
         }
-        // A type parameter says nothing about the type.
-        for binding in &mut bindings {
-            binding.types.retain(|name| {
-                !local_types
-                    .iter()
-                    .any(|t| t.name == *name && contains(t.range, (binding.at, binding.at)))
-            });
-        }
-        bindings.retain(|binding| !binding.types.is_empty());
-        (
-            definitions.into_values().collect(),
+        drop_type_parameters(&local_types, &mut bindings, &mut type_of);
+        Captures {
+            definitions: definitions.into_values().collect(),
             scopes,
             references,
             bindings,
-        )
+            type_of,
+        }
     }
 
     /// `None` for a match without a role or a name.
@@ -928,7 +952,7 @@ fn read_binding<'tree>(
         None => (captured(BINDING_VALUE)?, true),
     };
     let mut types = Vec::new();
-    type_names(written, source, &mut types);
+    type_names(written, source, &[], &mut types);
     types.retain(|name| name != ENCLOSING_TYPE);
     types.truncate(MAX_BINDING_TYPES);
     (!types.is_empty()).then(|| BindingCapture {
@@ -938,6 +962,112 @@ fn read_binding<'tree>(
         inferred,
         at: name.start_byte(),
     })
+}
+
+/// Leaves out the type parameters in scope, which say nothing about a type,
+/// and what is left without a type.
+fn drop_type_parameters(
+    parameters: &[ScopeCapture],
+    bindings: &mut Vec<BindingCapture>,
+    type_of: &mut Vec<TypeOfCapture>,
+) {
+    let is_parameter = |name: &String, at: usize| {
+        parameters
+            .iter()
+            .any(|t| t.name == *name && contains(t.range, (at, at)))
+    };
+    for binding in bindings.iter_mut() {
+        let at = binding.at;
+        binding.types.retain(|name| !is_parameter(name, at));
+    }
+    bindings.retain(|binding| !binding.types.is_empty());
+    // A written type over the initializer of the same declaration.
+    let written: HashSet<usize> = bindings
+        .iter()
+        .filter(|b| !b.inferred)
+        .map(|b| b.at)
+        .collect();
+    bindings.retain(|b| !b.inferred || !written.contains(&b.at));
+    for row in type_of.iter_mut() {
+        let at = row.at;
+        row.types.retain(|name| !is_parameter(name, at));
+    }
+    type_of.retain(|row| !row.types.is_empty());
+}
+
+/// What an alias stands for or a function returns, from a match of the
+/// `type_of.*` captures.
+fn read_type_of<'tree>(
+    found: &QueryMatch<'_, 'tree>,
+    capture_names: &[&str],
+    source: &Source<'tree>,
+) -> Option<TypeOfCapture> {
+    let captured = |wanted: &str| {
+        found
+            .captures()
+            .iter()
+            .find(|capture| capture_names[capture.index as usize] == wanted)
+            .map(|capture| capture.node)
+    };
+    let written = captured(TYPE_OF_TYPE)?;
+    let mut types = Vec::new();
+    let (kind, name) = if let Some(alias) = captured(TYPE_OF_ALIAS) {
+        type_names(written, source, &[], &mut types);
+        (TypeOfKind::Alias, aliased_name(alias)?)
+    } else {
+        type_names(written, source, RETURN_WRAPPERS, &mut types);
+        (
+            TypeOfKind::Returns,
+            function_name(captured(TYPE_OF_FUNCTION)?, source)?,
+        )
+    };
+    types.retain(|name| name != ENCLOSING_TYPE);
+    types.truncate(MAX_BINDING_TYPES);
+    (!types.is_empty()).then(|| TypeOfCapture {
+        kind,
+        name: source.text(name),
+        at: name.start_byte(),
+        types,
+    })
+}
+
+/// The name a `typedef` declarator gives: `Ptr` in `*Ptr`.
+fn aliased_name(mut node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    loop {
+        match node.kind() {
+            "type_identifier" | "identifier" => return Some(node),
+            "function_declarator" => return None,
+            _ => {}
+        }
+        node = node
+            .child_by_field_name("declarator")
+            .or_else(|| node.named_child(0))?;
+    }
+}
+
+/// The name of the function a declarator declares, without its
+/// qualifiers: `make` in `*app::make()`. A function declarator inside a
+/// function body declares a variable.
+fn function_name<'tree>(
+    mut node: tree_sitter::Node<'tree>,
+    source: &Source<'tree>,
+) -> Option<tree_sitter::Node<'tree>> {
+    if DECLARED_NAMES.contains(&node.kind()) {
+        return Some(node);
+    }
+    while node.kind() != "function_declarator" {
+        node = node
+            .child_by_field_name("declarator")
+            .or_else(|| node.named_child(0))?;
+    }
+    if is_local_declarator(node, source) {
+        return None;
+    }
+    let mut name = node.child_by_field_name("declarator")?;
+    while name.kind() == "qualified_identifier" {
+        name = name.child_by_field_name("name")?;
+    }
+    DECLARED_NAMES.contains(&name.kind()).then_some(name)
 }
 
 /// The name a declarator declares: `p` in `*p`, `&p` or `p = 0`. A function
@@ -960,9 +1090,12 @@ fn declared_name<'tree>(
 }
 
 /// Appends the type names in `node`, outermost first, without repeats.
+/// Wrappers in `transparent` count as what they hold, as
+/// [`TRANSPARENT_TYPES`] do.
 fn type_names<'tree>(
     node: tree_sitter::Node<'tree>,
     source: &Source<'tree>,
+    transparent: &[&str],
     out: &mut Vec<String>,
 ) {
     let kind = node.kind();
@@ -983,18 +1116,25 @@ fn type_names<'tree>(
             .collect();
         let arguments = type_arguments(node);
         let last = head.rsplit([':', '.']).next().unwrap_or_default();
-        if arguments.is_empty() || !TRANSPARENT_TYPES.contains(&last) {
-            push_new(out, head);
+        // `Result<Store, Error>` gives a `Store`, `Union[A, B]` either.
+        let wrapped = if transparent.contains(&last) {
+            &arguments[..arguments.len().min(1)]
+        } else if TRANSPARENT_TYPES.contains(&last) {
+            &arguments[..]
         } else {
-            for argument in arguments {
-                type_names(argument, source, out);
-            }
+            &[]
+        };
+        if wrapped.is_empty() {
+            push_new(out, head);
+        }
+        for &argument in wrapped {
+            type_names(argument, source, transparent, out);
         }
         return;
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        type_names(child, source, out);
+        type_names(child, source, transparent, out);
     }
 }
 
@@ -1458,6 +1598,7 @@ impl<'a> Builder<'a> {
         lines: u64,
         references: Vec<RefCapture>,
         bindings: Vec<BindingCapture>,
+        type_of: Vec<TypeOfCapture>,
     ) -> FileGraph {
         let mut graph = FileGraph::default();
         graph.nodes.push(self.file_node(source_len, lines));
@@ -1509,7 +1650,34 @@ impl<'a> Builder<'a> {
             }
         }
         graph.bindings = self.bindings(bindings);
+        graph.type_of = self.type_of(type_of);
         graph
+    }
+
+    /// Names each alias and function by its definition's qualified name.
+    fn type_of(&self, captured: Vec<TypeOfCapture>) -> Vec<TypeOf> {
+        let by_name: HashMap<usize, usize> = self
+            .definitions
+            .iter()
+            .enumerate()
+            .map(|(index, definition)| (definition.name_range.0, index))
+            .collect();
+        let mut rows = Vec::new();
+        for row in captured {
+            let qualified_name = by_name
+                .get(&row.at)
+                .map_or_else(|| row.name.clone(), |&index| self.qualified[index].clone());
+            let row = TypeOf {
+                kind: row.kind,
+                qualified_name,
+                name: row.name,
+                types: row.types,
+            };
+            if !rows.contains(&row) {
+                rows.push(row);
+            }
+        }
+        rows
     }
 
     /// Places each binding: a local of the innermost function around it, a

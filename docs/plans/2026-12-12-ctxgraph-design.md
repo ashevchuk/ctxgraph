@@ -312,7 +312,8 @@ the error log (anti-goal A2). The hook enforces its own deadline.
 - Graph: `files` (path, content hash, language, extractor version), `nodes`
   (id, kind, name, qualified name, file, span), `edges` (src, dst, kind,
   provenance EXTRACTED/INFERRED, origin plugin), `refs` (src node, target
-  name, kind, line), `bindings` (scope, name, declared types). A node's id is `<path>#<qualified name>`; a later
+  name, kind, line), `bindings` (scope, name, declared types), `type_of`
+  (aliases and return types). A node's id is `<path>#<qualified name>`; a later
   definition with the same qualified name in the file adds `@<line>`, and
   further ones starting on that line `.2`, `.3` and so on (minified code,
   macros). The file node is `<path>#`; an anonymous definition (an empty
@@ -404,6 +405,14 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   `x = Store()`, `new Store()`). Such a type is inferred: since a function
   is called the same way, a name that is no type of the project falls back
   to the rules for a value instead of meaning a library type.
+- A type alias (`using Ptr = std::shared_ptr<Store>`, `typedef`, Rust and
+  TypeScript `type`) and a function's declared return type are stored with
+  the types they name (`type_of`). A value declared with an alias has the
+  alias's types, followed through up to four aliases. A value initialized
+  by a call of a project function (`auto store = makeStore()`,
+  `let store = open()?`) has the function's return type, a declared one;
+  Rust's `Result` and `Option` around a return type count as what they
+  hold, since `?` or `unwrap` takes it out.
 - Macros without a semicolon (`Q_OBJECT`, `LIB_BEGIN_NAMESPACE`, a
   `LIB_INLINE` or `LIB_DEPRECATED(...)` in front of a declaration) and Qt's
   `slots`, `signals`, `Q_PROPERTY(...)` and the types in `SIGNAL(...)` break
