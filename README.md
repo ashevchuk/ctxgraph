@@ -1,17 +1,38 @@
 # ctxgraph
 
-ctxgraph keeps a coding agent's context small without hiding anything from
-it. When a tool prints a large output, the agent sees the lines that matter
-(errors, failures, warnings, the head and tail) and a manifest of
-everything that was left out, with the exact command to fetch it; the full
-output stays in a local, searchable store. Alongside, ctxgraph keeps a
-graph of the project's code (definitions, calls, imports, inheritance),
-built with tree-sitter and kept current as the agent edits, so the agent
-can ask where something is defined, what calls it and how two things
-connect instead of reading whole files.
+**A local helper for AI coding agents (Claude Code first) that keeps huge
+command output and whole-file reads from flooding the agent's context,
+without hiding anything from it.**
 
-Claude Code is the first supported host. Everything runs locally; ctxgraph
-itself makes no network connections (a plugin can, only if granted).
+## Why
+
+A coding agent works inside a limited context window. Two things fill it
+fastest:
+
+- **Long tool output.** One `cargo test`, `npm run build` or `make` can
+  print thousands of lines, mostly noise around a few errors. Pasted in
+  whole, it pushes earlier work out of the window. Cut blindly, the agent
+  loses the one line that explains the failure and does not even know it
+  is gone.
+- **Reading code to find its way around.** To learn where a function is
+  defined or who calls it, the agent greps and reads whole files, paying
+  for thousands of lines to use a dozen.
+
+## How it helps
+
+- **Trims long output, and says exactly what it trimmed.** The agent sees
+  the errors, failures, warnings, the head and the tail, followed by a
+  manifest: what kinds of lines were hidden, where, the first example of
+  each, and the command to fetch them. The full output is kept in a local,
+  searchable store, so nothing is lost.
+- **Keeps a graph of the project's code**: definitions, calls, imports and
+  inheritance, built with tree-sitter and updated as the agent edits. The
+  agent asks where something is defined, what calls it or how two things
+  connect, and gets the answer instead of reading files.
+
+It plugs into Claude Code through hooks and an MCP server. Everything runs
+locally; ctxgraph itself makes no network connections (a plugin can, only
+if granted).
 
 ## What it does
 
