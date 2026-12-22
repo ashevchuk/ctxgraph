@@ -65,6 +65,12 @@ impl IndexReport {
     }
 }
 
+/// Tells the files a tool wrote from those written by hand.
+pub trait GeneratedFiles: Send + Sync {
+    /// `relative` is the path as the graph stores it.
+    fn is_generated(&self, relative: &Path, source: &[u8]) -> bool;
+}
+
 /// Indexes the files under one project root into a graph store.
 pub struct Indexer<'a> {
     root: PathBuf,
@@ -72,6 +78,7 @@ pub struct Indexer<'a> {
     extractors: Vec<Box<dyn Extractor>>,
     by_extension: HashMap<String, Vec<usize>>,
     options: IndexOptions,
+    generated: Option<Box<dyn GeneratedFiles>>,
 }
 
 impl std::fmt::Debug for Indexer<'_> {
@@ -115,7 +122,16 @@ impl<'a> Indexer<'a> {
             extractors,
             by_extension,
             options,
+            generated: None,
         }
+    }
+
+    /// Marks the files `generated` says a tool wrote; without it no file is
+    /// generated.
+    #[must_use]
+    pub fn with_generated(mut self, generated: Box<dyn GeneratedFiles>) -> Self {
+        self.generated = Some(generated);
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -209,9 +225,14 @@ impl<'a> Indexer<'a> {
             return unindexable(FileOutcome::NotIndexed);
         };
         let hash = content_hash(&source);
+        let generated = self
+            .generated
+            .as_ref()
+            .is_some_and(|g| g.is_generated(&relative, &source));
         if let Some(recorded) = self.store.file(&relative)?
             && recorded.content_hash == hash
             && recorded.extractor_version == extractor.version()
+            && recorded.generated == generated
         {
             return Ok(FileOutcome::Unchanged);
         }
@@ -222,6 +243,7 @@ impl<'a> Indexer<'a> {
                 content_hash: hash,
                 language: extractor.language().to_owned(),
                 extractor_version: extractor.version().to_owned(),
+                generated,
             },
             &graph,
         )?;

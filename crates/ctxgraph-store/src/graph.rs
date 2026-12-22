@@ -2075,14 +2075,15 @@ impl GraphStore for SqliteGraphStore {
         tx.execute("DELETE FROM files WHERE path = ?1", [&path])
             .map_err(storage_error)?;
         tx.execute(
-            "INSERT INTO files (path, content_hash, language, extractor_version, kind)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO files (path, content_hash, language, extractor_version, kind, generated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 path,
                 file.content_hash,
                 file.language,
                 file.extractor_version,
-                SOURCE_KIND
+                SOURCE_KIND,
+                file.generated
             ],
         )
         .map_err(storage_error)?;
@@ -2100,7 +2101,8 @@ impl GraphStore for SqliteGraphStore {
     fn file(&self, path: &Path) -> ctxgraph_core::Result<Option<FileRecord>> {
         self.conn
             .query_row(
-                "SELECT path, content_hash, language, extractor_version FROM files WHERE path = ?1",
+                "SELECT path, content_hash, language, extractor_version, generated
+                 FROM files WHERE path = ?1",
                 [path_text(path)],
                 |row| {
                     Ok(FileRecord {
@@ -2108,6 +2110,7 @@ impl GraphStore for SqliteGraphStore {
                         content_hash: row.get(1)?,
                         language: row.get(2)?,
                         extractor_version: row.get(3)?,
+                        generated: row.get(4)?,
                     })
                 },
             )
@@ -2143,7 +2146,7 @@ impl GraphStore for SqliteGraphStore {
             &format!(
                 "SELECT {NODE_COLUMNS} FROM nodes n JOIN files f ON f.id = n.file_id
                  WHERE n.name = ?1 OR n.qualified_name = ?1
-                 ORDER BY n.kind = 'file', n.qualified_name, f.path
+                 ORDER BY n.kind = 'file', f.generated, n.qualified_name, f.path
                  LIMIT ?2"
             ),
             params![name, sql_int(limit)],

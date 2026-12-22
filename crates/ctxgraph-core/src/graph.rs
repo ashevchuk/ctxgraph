@@ -802,6 +802,9 @@ pub struct FileRecord {
     /// Version of the extractor that produced the file's nodes; a change
     /// forces re-extraction.
     pub extractor_version: String,
+    /// Written by a tool rather than by hand; its definitions are listed
+    /// after hand-written ones of the same name.
+    pub generated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

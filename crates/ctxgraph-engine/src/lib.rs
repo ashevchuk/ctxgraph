@@ -3,6 +3,7 @@
 pub mod detach;
 pub mod enrich;
 pub mod failopen;
+pub mod generated;
 pub mod glob;
 pub mod hook;
 pub mod journal;

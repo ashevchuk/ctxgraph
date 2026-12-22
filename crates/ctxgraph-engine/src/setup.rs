@@ -23,6 +23,7 @@ use ctxgraph_store::{
 };
 
 use crate::enrich::EnrichOutcome;
+use crate::generated::ConfiguredGeneratedFiles;
 use crate::pipeline::{Engine, GraphLookup};
 use crate::registry::{Registries, options};
 
@@ -396,6 +397,18 @@ impl Setup {
         )
     }
 
+    fn indexer<'a>(
+        &self,
+        store: &'a SqliteGraphStore,
+        extractors: Vec<Box<dyn Extractor>>,
+    ) -> Result<Indexer<'a>> {
+        let generated = ConfiguredGeneratedFiles::new(&self.resolved.config.graph)?;
+        Ok(
+            Indexer::new(&self.project_root, store, extractors, self.index_options())
+                .with_generated(Box::new(generated)),
+        )
+    }
+
     fn index_options(&self) -> IndexOptions {
         let graph = &self.resolved.config.graph;
         IndexOptions {
@@ -486,7 +499,7 @@ impl Setup {
         store: &SqliteGraphStore,
         path: &Path,
     ) -> Result<EditOutcome> {
-        let indexer = Indexer::new(&self.project_root, store, extractors, self.index_options());
+        let indexer = self.indexer(store, extractors)?;
         update_or_queue(&indexer, &self.lock_files(), path)
     }
 
@@ -528,12 +541,7 @@ impl Setup {
             return Ok(IndexRun::AlreadyRunning(progress));
         }
         let store = self.open_graph_store()?;
-        let indexer = Indexer::new(
-            &self.project_root,
-            &store,
-            self.extractors(registries)?,
-            self.index_options(),
-        );
+        let indexer = self.indexer(&store, self.extractors(registries)?)?;
         Ok(match index_project(&indexer, &files)? {
             Some(report) => IndexRun::Finished(
                 report,

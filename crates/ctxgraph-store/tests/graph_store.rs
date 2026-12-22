@@ -39,6 +39,7 @@ fn record(path: &str, hash: &str) -> FileRecord {
         content_hash: hash.to_owned(),
         language: "rust".to_owned(),
         extractor_version: "rust-1".to_owned(),
+        generated: false,
     }
 }
 

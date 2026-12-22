@@ -235,6 +235,9 @@ CREATE TABLE registrations (
 );
 CREATE INDEX registrations_file ON registrations(file_id);
 ",
+    r"
+ALTER TABLE files ADD COLUMN generated INTEGER NOT NULL DEFAULT 0;
+",
 ];
 
 /// Schema version this build writes.
