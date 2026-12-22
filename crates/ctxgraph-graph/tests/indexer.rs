@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use ctxgraph_core::Result;
 use ctxgraph_core::graph::{
     AmbiguousReference, Direction, Edge, EdgeKind, FileGraph, FileLinks, FileRecord, GraphOverview,
-    GraphStats, Node, NodeId, NodeKind, Receiver,
+    GraphStats, Node, NodeId, NodeKind, Receiver, UnlinkedReference,
 };
 use ctxgraph_core::traits::{Extractor, GraphStore};
 use ctxgraph_graph::index::{
@@ -123,6 +123,9 @@ impl GraphStore for CountingStore {
     }
     fn ambiguous_references(&self, id: &NodeId) -> Result<Vec<AmbiguousReference>> {
         self.inner.ambiguous_references(id)
+    }
+    fn unlinked_references(&self, id: &NodeId) -> Result<Vec<UnlinkedReference>> {
+        self.inner.unlinked_references(id)
     }
     fn stats(&self) -> Result<GraphStats> {
         self.inner.stats()

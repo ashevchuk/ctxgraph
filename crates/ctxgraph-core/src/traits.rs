@@ -8,7 +8,7 @@ use crate::config::PluginSpec;
 use crate::event::{Action, Decision, HookEvent, HookKind};
 use crate::graph::{
     AmbiguousReference, Direction, Edge, EdgeKind, Enrichment, FileGraph, FileLinks, FileRecord,
-    GraphOverview, GraphStats, Mention, Node, NodeId,
+    GraphOverview, GraphStats, Mention, Node, NodeId, UnlinkedReference,
 };
 use crate::journal::{JournalInput, SessionLog};
 use crate::output::{
@@ -107,6 +107,11 @@ pub trait GraphStore: Send {
     /// References made by `id` that have too many candidate definitions to
     /// become edges.
     fn ambiguous_references(&self, id: &NodeId) -> Result<Vec<AmbiguousReference>>;
+
+    /// References made by `id` that link to nothing, with the reason. Costs
+    /// more than [`Self::ambiguous_references`]: it works out the type of
+    /// what each call is made on.
+    fn unlinked_references(&self, id: &NodeId) -> Result<Vec<UnlinkedReference>>;
 
     fn stats(&self) -> Result<GraphStats>;
 

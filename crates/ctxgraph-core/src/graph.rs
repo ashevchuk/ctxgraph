@@ -989,6 +989,41 @@ pub struct AmbiguousReference {
     pub reason: Ambiguity,
 }
 
+/// A reference made by a definition that links to nothing, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlinkedReference {
+    pub name: String,
+    pub kind: EdgeKind,
+    pub line: u64,
+    pub why: Unlinked,
+}
+
+/// Why a reference links to nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unlinked {
+    /// Made through a field of the project type `owner`, which holds what
+    /// is called: a function pointer or a stored callback.
+    ThroughField { owner: String },
+    /// Made on a value of the project type named, which has no member of
+    /// that name the graph knows.
+    NoMember(String),
+    /// Definitions of the name exist, but nothing shows which one is meant.
+    Ambiguous {
+        candidates: usize,
+        reason: Ambiguity,
+    },
+    /// Definitions of the name exist, none of them one the reference can
+    /// mean: of another kind, out of its sight or outside its qualifier.
+    OutOfReach,
+    /// Made on a value of the type named, which the project does not define.
+    LibraryType(String),
+    /// Qualified with the name given (a namespace, module or type) that no
+    /// definition of the name lies in: as a rule a library's.
+    OutsideQualifier(String),
+    /// Nothing in the project has the name: a library's or a macro's.
+    NoDefinition,
+}
+
 /// A set of files one file imports, directly or not.
 pub trait ImportedFiles: std::fmt::Debug {
     /// Whether the file at the stored `path` is in the set.

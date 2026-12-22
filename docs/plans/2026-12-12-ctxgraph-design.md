@@ -1229,16 +1229,30 @@ of guessed or left out. The shapes come from spannercg (MIT;
     call ambiguous, as for any other reference.
   Not covered at first: tables built by macros, and callbacks registered by
   passing a function to another function (`set_handler(obj, on_click)`),
-  the common shape in embedded C libraries; both are noted in a call's
-  boundary (below) instead.
+  the common shape in embedded C libraries. A broken path (below) lists
+  the call through the field, not where the function was registered: the
+  graph does not store a function named as a value.
 - **Where a path breaks.** When `graph path` finds no path, it says where
-  the search ended instead of only "No path": the calls in the nodes it
-  reached that link to nothing, nearest to the start first, up to the
-  answer's limit. Each carries its place and why it is unlinked: a call on
-  a value whose type is unknown, a call through a field (a function pointer
-  or a stored callback), an ambiguous name with its candidate count and
-  reason (as `neighbors` gives it), or a name with no definition in the
-  project (a library or a macro). The extractor additionally stores, as a
+  the search ended instead of only "No path": the calls in the
+  definitions it reached that link to nothing. Each carries its place and
+  why it is unlinked (`GraphStore::unlinked_references`), most telling
+  first: a call through a field of a project type (a function pointer or a
+  stored callback); a call on a value of a project type that has no such
+  member the graph knows; a name with more definitions than
+  `graph.max_reference_candidates`. Within one reason, nearer definitions
+  come first. Counted, not listed, since nearly all of them are calls of
+  libraries or macros: calls on values of library types (a project type
+  with a base the project does not define counts as one, as its member
+  may be the base's; a type is matched with its written qualifiers, so
+  `sigrok::HardwareDevice` is not `pv::devices::HardwareDevice`), calls
+  qualified with a name no definition lies in, names library types have as
+  methods called on values of unknown type, names the project defines only
+  where the call cannot mean them (another kind, out of sight), and names
+  the project does not define. The nearest
+  200 definitions reached are examined and up to 20 calls listed, so a
+  search that loaded thousands of nodes does not resolve them all again.
+  Only a search that follows outgoing calls (the default) gets the list.
+  The extractor additionally stores, as a
   reference without a name, a call it cannot name at all: a computed member
   (`handlers[key]()`, `obj[name]()`), Python `getattr(...)(...)`, a call of
   an element of a collection; with a string literal as the key, the key is

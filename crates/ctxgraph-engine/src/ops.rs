@@ -5,14 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use ctxgraph_core::graph::{Ambiguity, Direction, EdgeKind, Node, NodeId, NodeKind};
+use ctxgraph_core::graph::{
+    Ambiguity, Direction, EdgeKind, Node, NodeId, NodeKind, Unlinked, UnlinkedReference,
+};
 use ctxgraph_core::journal::JournalInput;
 use ctxgraph_core::output::{LineRange, SearchMode, SearchQuery, SourceId};
 use ctxgraph_core::traits::{GraphStore, OutputStore};
 use ctxgraph_core::{Error, Result};
 use ctxgraph_graph::community::{Part, parts};
 use ctxgraph_graph::index::{EditOutcome, relative_path};
-use ctxgraph_graph::query::{GraphQueries, PathOptions};
+use ctxgraph_graph::query::{GraphQueries, PathOptions, PathSearch};
 use ctxgraph_store::SqliteGraphStore;
 
 use crate::setup::Setup;
@@ -28,6 +30,12 @@ const MAX_PART_USES: usize = 3;
 /// Most times an answer is worked out again after re-indexing the files it
 /// named; a later answer can name further changed files.
 const MAX_REFRESH_ROUNDS: usize = 3;
+/// Definitions a path search that found nothing reached whose calls are
+/// examined, nearest first; resolving them all again would cost as much as
+/// the search.
+const MAX_BREAK_NODES: usize = 200;
+/// Most unlinked calls listed for a path search that found nothing.
+const MAX_BREAKS_LISTED: usize = 20;
 
 fn not_found(message: String) -> Error {
     Error::Other(message.into())
@@ -240,14 +248,25 @@ fn fresh_answer(
         if !applied {
             break;
         }
-        answer = work(&store)?;
+        // An answer that fails now, such as a name whose file lost it, still
+        // says what was re-indexed, or the failure reads as a missing index.
+        answer = work(&store)
+            .map_err(|err| not_found(format!("{}{err}", freshness_notes(&reindexed, &stale))))?;
     }
     let mut out = indexing_note(setup)?;
+    out.push_str(&freshness_notes(&reindexed, &stale));
+    out.push_str(&answer.text);
+    Ok(out)
+}
+
+/// The lines naming the files an answer re-indexed first or found stale.
+fn freshness_notes(reindexed: &[PathBuf], stale: &StaleFiles) -> String {
+    let mut out = String::new();
     if !reindexed.is_empty() {
         let _ = writeln!(
             out,
             "Re-indexed first, changed since indexing: {}",
-            path_list(&reindexed)
+            path_list(reindexed)
         );
     }
     if !stale.queued.is_empty() {
@@ -264,8 +283,7 @@ fn fresh_answer(
             file.display()
         );
     }
-    out.push_str(&answer.text);
-    Ok(out)
+    out
 }
 
 fn path_list(paths: &[PathBuf]) -> String {
@@ -439,12 +457,7 @@ pub fn graph_neighbors(
             let max = setup.resolved.config.graph.max_reference_candidates;
             for reference in store.ambiguous_references(&center.id)? {
                 if kinds.is_empty() || kinds.contains(&reference.kind) {
-                    let reason = match reference.reason {
-                        Ambiguity::TooManyDefinitions => format!("more than {max}"),
-                        Ambiguity::LibraryMethod => {
-                            "called on a value, and library types have such a method too".to_owned()
-                        }
-                    };
+                    let reason = ambiguity_reason(reference.reason, max);
                     let _ = writeln!(
                         answer.text,
                         "  -> {} {}: ambiguous, {} definitions of that name ({reason}); not linked",
@@ -462,8 +475,8 @@ pub fn graph_path(setup: &Setup, from: &str, to: &str, options: &PathOptions) ->
         let start = resolve_node(store, from)?;
         let goal = resolve_node(store, to)?;
         let mut answer = Answer::default();
-        match GraphQueries::new(store).path(&start.id, &goal.id, options)? {
-            None => {
+        match GraphQueries::new(store).path_search(&start.id, &goal.id, options)? {
+            PathSearch::NotFound { reached, stopped } => {
                 // Neither end's lines are printed, but a stale file can be
                 // why the path is missing.
                 answer.files.insert(start.path.clone());
@@ -473,8 +486,21 @@ pub fn graph_path(setup: &Setup, from: &str, to: &str, options: &PathOptions) ->
                     "No path from {} to {} within {} steps.",
                     start.qualified_name, goal.qualified_name, options.max_depth
                 );
+                if stopped {
+                    let _ = writeln!(
+                        answer.text,
+                        "The search stopped after loading {} nodes.",
+                        options.max_nodes
+                    );
+                }
+                let follows_calls = options.direction != Direction::Incoming
+                    && (options.kinds.is_empty() || options.kinds.contains(&EdgeKind::Calls));
+                if follows_calls {
+                    let max = setup.resolved.config.graph.max_reference_candidates;
+                    write_breaks(&mut answer, store, &reached, max)?;
+                }
             }
-            Some(steps) => {
+            PathSearch::Found(steps) => {
                 for step in steps {
                     if let Some(edge) = &step.via {
                         let _ =
@@ -487,6 +513,133 @@ pub fn graph_path(setup: &Setup, from: &str, to: &str, options: &PathOptions) ->
         }
         Ok(answer)
     })
+}
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn ambiguity_reason(reason: Ambiguity, max_candidates: usize) -> String {
+    match reason {
+        Ambiguity::TooManyDefinitions => format!("more than {max_candidates}"),
+        Ambiguity::LibraryMethod => {
+            "called on a value, and library types have such a method too".to_owned()
+        }
+    }
+}
+
+/// Where a path search that found nothing may have broken off: the calls
+/// in the definitions it reached that link to nothing, the most telling
+/// reasons first. Calls of library code are only counted.
+fn write_breaks(
+    answer: &mut Answer,
+    store: &SqliteGraphStore,
+    reached: &[Node],
+    max_candidates: usize,
+) -> Result<()> {
+    let examined = &reached[..reached.len().min(MAX_BREAK_NODES)];
+    let mut breaks: Vec<(u8, usize, &Node, UnlinkedReference, String)> = Vec::new();
+    let mut counted = [0usize; 3];
+    for (nearness, node) in examined.iter().enumerate() {
+        for reference in store.unlinked_references(&node.id)? {
+            if reference.kind != EdgeKind::Calls {
+                continue;
+            }
+            match break_reason(&reference.why, max_candidates) {
+                Listed::Rank(rank, why) => breaks.push((rank, nearness, node, reference, why)),
+                Listed::Counted(bucket) => counted[bucket as usize] += 1,
+            }
+        }
+    }
+    breaks.sort_by_key(|(rank, nearness, _, reference, _)| (*rank, *nearness, reference.line));
+    let scope = match (examined.len(), reached.len()) {
+        (1, 1) => "the one definition the search reached".to_owned(),
+        (examined, reached) if examined < reached => {
+            format!("the nearest {examined} of the {reached} definitions the search reached")
+        }
+        (examined, _) => format!("the {examined} definitions the search reached"),
+    };
+    if breaks.is_empty() && counted.iter().all(|&n| n == 0) {
+        let _ = writeln!(answer.text, "Every call in {scope} is linked.");
+        return Ok(());
+    }
+    let _ = writeln!(answer.text, "Calls that link to nothing in {scope}:");
+    for (_, _, node, reference, why) in breaks.iter().take(MAX_BREAKS_LISTED) {
+        answer.files.insert(node.path.clone());
+        let _ = writeln!(
+            answer.text,
+            "  {}:{}  {} in {}: {why}",
+            node.path.display(),
+            reference.line,
+            reference.name,
+            node.qualified_name
+        );
+    }
+    if breaks.len() > MAX_BREAKS_LISTED {
+        let _ = writeln!(answer.text, "  … {} more", breaks.len() - MAX_BREAKS_LISTED);
+    }
+    if counted.iter().any(|&n| n > 0) {
+        let [of_libraries, out_of_reach, undefined] = counted.map(|n| count(n, "call", "calls"));
+        let _ = writeln!(
+            answer.text,
+            "  Not listed, as they look like calls of libraries or macros: {of_libraries} on \
+             values of library types or by library names, {out_of_reach} of names the project \
+             defines only where they cannot be meant, {undefined} of names the project does \
+             not define."
+        );
+    }
+    Ok(())
+}
+
+/// Whether an unlinked call is listed where a path breaks, or only counted.
+enum Listed {
+    /// Listed with its rank (the most telling first) and reason.
+    Rank(u8, String),
+    Counted(LibraryLike),
+}
+
+/// Unlinked calls that look like calls of libraries or macros.
+#[derive(Clone, Copy)]
+enum LibraryLike {
+    /// On a value of a library type, qualified with a library's name, or
+    /// by a name library types have as a method.
+    Library = 0,
+    /// Of a name the project defines only where the call cannot mean it.
+    OutOfReach = 1,
+    /// Of a name the project does not define.
+    Undefined = 2,
+}
+
+fn break_reason(why: &Unlinked, max_candidates: usize) -> Listed {
+    match why {
+        Unlinked::ThroughField { owner } => Listed::Rank(
+            0,
+            format!("through a field of {owner} (a function pointer or a stored callback)"),
+        ),
+        Unlinked::NoMember(owner) => Listed::Rank(
+            1,
+            format!("{owner} has no member of that name the graph knows"),
+        ),
+        Unlinked::Ambiguous {
+            candidates,
+            reason: reason @ Ambiguity::TooManyDefinitions,
+        } => Listed::Rank(
+            2,
+            format!(
+                "ambiguous, {} of that name ({})",
+                count(*candidates, "definition", "definitions"),
+                ambiguity_reason(*reason, max_candidates)
+            ),
+        ),
+        Unlinked::LibraryType(_)
+        | Unlinked::OutsideQualifier(_)
+        | Unlinked::Ambiguous {
+            reason: Ambiguity::LibraryMethod,
+            ..
+        } => Listed::Counted(LibraryLike::Library),
+        Unlinked::OutOfReach => Listed::Counted(LibraryLike::OutOfReach),
+        Unlinked::NoDefinition => Listed::Counted(LibraryLike::Undefined),
+    }
 }
 
 /// Definitions of one file (absolute or relative to the project root).

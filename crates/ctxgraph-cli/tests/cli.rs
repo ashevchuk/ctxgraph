@@ -577,8 +577,13 @@ fn session_start_does_not_index_when_disabled() {
 /// session `s-1` of the environment's project, with the files it names.
 fn claude_config_with_transcript(env: &Env) -> PathBuf {
     std::fs::create_dir_all(env.project.join("src")).unwrap();
+    // A file the project already has keeps its content: graph answers
+    // re-index files changed since indexing.
     for file in ["src/parser.rs", "src/lexer.rs"] {
-        std::fs::write(env.project.join(file), "").unwrap();
+        let path = env.project.join(file);
+        if !path.exists() {
+            std::fs::write(path, "").unwrap();
+        }
     }
     let config = env.home.with_file_name("claude-config");
     let sessions = config.join("projects/any-name");
@@ -1123,6 +1128,193 @@ fn graph_answers_re_index_files_changed_behind_the_index_first() {
         "Re-indexed first, changed since indexing: src/parser.rs\nNo node named parse.\n"
     );
     assert_eq!(env.error_log(), Vec::<String>::new());
+}
+
+fn write_project_file(env: &Env, relative: &str, content: &str) {
+    let file = env.project.join(relative);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, content).unwrap();
+}
+
+#[test]
+fn a_path_not_found_lists_calls_through_fields_and_unknown_members() {
+    let env = Env::new();
+    write_project_file(
+        &env,
+        "cmd.c",
+        "typedef int (*handler_fn)(int);\n\
+         struct cmd { int (*run)(int); handler_fn hook; };\n\
+         static int cmd_add(int x) { return x + 1; }\n\
+         static struct cmd cmds[] = { { cmd_add, 0 } };\n\
+         int dispatch(struct cmd *c, int v) { return c->run(v) + c->hook(v); }\n\
+         int run_all(struct cmd *c) { printf(\"x\"); return dispatch(c, 1); }\n",
+    );
+    env.run(&["index"]);
+    let path = env.run(&["graph", "path", "run_all", "cmd_add"]);
+    assert_eq!(
+        path,
+        "No path from run_all to cmd_add within 6 steps.\n\
+         Calls that link to nothing in the 3 definitions the search reached:\n  \
+         cmd.c:5  hook in dispatch: through a field of cmd (a function pointer or a stored callback)\n  \
+         cmd.c:5  run in dispatch: cmd has no member of that name the graph knows\n  \
+         Not listed, as they look like calls of libraries or macros: 0 calls on values of \
+         library types or by library names, 0 calls of names the project defines only where \
+         they cannot be meant, 1 call of names the project does not define.\n"
+    );
+    // Callers have no calls of their own to blame.
+    let callers = env.run(&["graph", "path", "run_all", "cmd_add", "--direction", "in"]);
+    assert_eq!(callers, "No path from run_all to cmd_add within 6 steps.\n");
+}
+
+#[test]
+fn a_path_not_found_lists_ambiguous_calls_and_counts_library_calls() {
+    let env = Env::new();
+    for i in 1..=4 {
+        write_project_file(&env, &format!("d{i}/r.py"), "def run():\n    pass\n");
+    }
+    write_project_file(
+        &env,
+        "app/main.py",
+        "import os\n\n\nclass Store:\n    def save(self):\n        pass\n\n\n\
+         def join(a):\n    return a\n\n\ndef load():\n    pass\n\n\n\
+         def helper(items: list, s: Store):\n    items.append(1)\n    s.missing()\n    \
+         os.path.join(\"a\")\n    run()\n    print(\"x\")\n    s.save()\n",
+    );
+    env.run(&["index"]);
+    assert_eq!(
+        env.run(&["graph", "path", "helper", "load"]),
+        "No path from helper to load within 6 steps.\n\
+         Calls that link to nothing in the 2 definitions the search reached:\n  \
+         app/main.py:19  missing in helper: Store has no member of that name the graph knows\n  \
+         app/main.py:21  run in helper: ambiguous, 4 definitions of that name (more than 3)\n  \
+         Not listed, as they look like calls of libraries or macros: 2 calls on values of \
+         library types or by library names, 0 calls of names the project defines only where \
+         they cannot be meant, 1 call of names the project does not define.\n"
+    );
+    assert_eq!(
+        env.run(&["graph", "path", "load", "helper"]),
+        "No path from load to helper within 6 steps.\n\
+         Every call in the one definition the search reached is linked.\n"
+    );
+}
+
+#[test]
+fn a_path_not_found_takes_members_of_library_bases_and_library_types_for_library_calls() {
+    let env = Env::new();
+    write_project_file(
+        &env,
+        "app.cpp",
+        "#include <memory>\n\
+         class Application : public QApplication {\npublic:\n  void run();\n};\n\
+         namespace pv {\nclass HardwareDevice {\npublic:\n  void open();\n};\n}\n\
+         int goal() { return 0; }\n\
+         int start(Application *a, std::shared_ptr<sigrok::HardwareDevice> d, \
+         pv::HardwareDevice *h) {\n  a->exec();\n  d->driver();\n  h->driver();\n  return 0;\n}\n",
+    );
+    env.run(&["index"]);
+    let path = env.run(&["graph", "path", "start", "goal"]);
+    assert!(
+        path.contains("  app.cpp:16  driver in start: HardwareDevice has no member of that name the graph knows\n"),
+        "{path}"
+    );
+    assert!(!path.contains("exec in start"), "{path}");
+    assert!(!path.contains("app.cpp:15"), "{path}");
+    assert!(
+        path.contains(": 2 calls on values of library types"),
+        "{path}"
+    );
+}
+
+#[test]
+fn a_path_not_found_counts_calls_out_of_reach_and_library_qualified_ones() {
+    let env = Env::new();
+    write_project_file(
+        &env,
+        "src/main.rs",
+        "use std::fs;\n\nfn read(path: &str) -> String {\n    path.to_owned()\n}\n\n\
+         fn goal() {}\n\nfn start() {\n    let raw = fs::read(\"b\");\n}\n",
+    );
+    write_project_file(
+        &env,
+        "a.c",
+        "static int helper(int x) { return x; }\nint other(void) { return helper(1); }\n",
+    );
+    write_project_file(
+        &env,
+        "b.c",
+        "int target(void) { return 0; }\nint caller(void) { return helper(2); }\n",
+    );
+    env.run(&["index"]);
+    assert_eq!(
+        env.run(&["graph", "path", "start", "goal"]),
+        "No path from start to goal within 6 steps.\n\
+         Calls that link to nothing in the one definition the search reached:\n  \
+         Not listed, as they look like calls of libraries or macros: 1 call on values of \
+         library types or by library names, 0 calls of names the project defines only where \
+         they cannot be meant, 0 calls of names the project does not define.\n"
+    );
+    assert_eq!(
+        env.run(&["graph", "path", "caller", "target"]),
+        "No path from caller to target within 6 steps.\n\
+         Calls that link to nothing in the one definition the search reached:\n  \
+         Not listed, as they look like calls of libraries or macros: 0 calls on values of \
+         library types or by library names, 1 call of names the project defines only where \
+         they cannot be meant, 0 calls of names the project does not define.\n"
+    );
+}
+
+#[test]
+fn a_path_not_found_examines_the_nearest_definitions_and_lists_a_few_calls() {
+    let env = Env::new();
+    let mut source = String::from("class Store:\n    pass\n\n\ndef goal():\n    pass\n\n\n");
+    source.push_str("def start():\n");
+    for i in 0..250 {
+        writeln!(source, "    f{i}()").unwrap();
+    }
+    source.push('\n');
+    for i in 0..250 {
+        writeln!(source, "def f{i}(s: Store):\n    s.missing()\n").unwrap();
+    }
+    write_project_file(&env, "app.py", &source);
+    env.run(&["index"]);
+    let path = env.run(&["graph", "path", "start", "goal"]);
+    assert!(
+        path.contains(
+            "Calls that link to nothing in the nearest 200 of the 251 definitions the search reached:\n"
+        ),
+        "{path}"
+    );
+    let listed = path
+        .lines()
+        .filter(|l| l.ends_with("Store has no member of that name the graph knows"))
+        .count();
+    assert_eq!(listed, 20, "{path}");
+    // Besides the start, which calls only linked functions, the 199
+    // functions examined make one each.
+    assert!(path.ends_with("  … 179 more\n"), "{path}");
+}
+
+#[test]
+fn a_graph_answer_that_fails_after_re_indexing_says_what_it_re_indexed() {
+    let env = Env::new();
+    write_log_sources(&env.project);
+    env.run(&["index"]);
+    std::fs::write(env.project.join("src/parser.rs"), "").unwrap();
+    let failed = env
+        .cmd()
+        .args(["graph", "neighbors", "parse"])
+        .assert()
+        .failure()
+        .get_output()
+        .stderr
+        .clone();
+    let failed = String::from_utf8(failed).unwrap();
+    assert!(
+        failed.contains(
+            "Re-indexed first, changed since indexing: src/parser.rs\nno node named parse"
+        ),
+        "{failed}"
+    );
 }
 
 #[test]

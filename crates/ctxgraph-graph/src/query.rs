@@ -39,6 +39,19 @@ pub struct PathOptions {
     pub max_nodes: usize,
 }
 
+/// What a path search found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathSearch {
+    Found(Vec<PathStep>),
+    /// No path: the nodes the search reached, nearest first, and whether it
+    /// stopped at [`PathOptions::max_nodes`] instead of running out of
+    /// edges or depth.
+    NotFound {
+        reached: Vec<Node>,
+        stopped: bool,
+    },
+}
+
 impl Default for PathOptions {
     fn default() -> Self {
         Self {
@@ -136,13 +149,30 @@ impl<'a> GraphQueries<'a> {
         to: &NodeId,
         options: &PathOptions,
     ) -> Result<Option<Vec<PathStep>>> {
+        Ok(match self.path_search(from, to, options)? {
+            PathSearch::Found(steps) => Some(steps),
+            PathSearch::NotFound { .. } => None,
+        })
+    }
+
+    /// [`Self::path`], telling where a search that found nothing went.
+    pub fn path_search(
+        &self,
+        from: &NodeId,
+        to: &NodeId,
+        options: &PathOptions,
+    ) -> Result<PathSearch> {
         let Some(start) = self.store.node(from)? else {
-            return Ok(None);
+            return Ok(PathSearch::NotFound {
+                reached: Vec::new(),
+                stopped: false,
+            });
         };
         let mut graph: DiGraph<Node, Edge> = DiGraph::new();
         let mut index: HashMap<NodeId, NodeIndex> = HashMap::new();
         let start_index = graph.add_node(start);
         index.insert(from.clone(), start_index);
+        let mut order = vec![start_index];
 
         let mut frontier = VecDeque::from([(start_index, 0usize)]);
         let mut goal = (from == to).then_some(start_index);
@@ -159,6 +189,7 @@ impl<'a> GraphQueries<'a> {
                 let next = *index.entry(neighbor_id.clone()).or_insert_with(|| {
                     let added = graph.add_node(neighbor);
                     frontier.push_back((added, depth + 1));
+                    order.push(added);
                     added
                 });
                 graph.add_edge(current, next, edge);
@@ -167,13 +198,27 @@ impl<'a> GraphQueries<'a> {
                 }
             }
         }
+        let not_found = |graph: DiGraph<Node, Edge>| {
+            let stopped = index.len() >= options.max_nodes;
+            let mut nodes: Vec<Option<Node>> = graph
+                .into_nodes_edges()
+                .0
+                .into_iter()
+                .map(|n| Some(n.weight))
+                .collect();
+            let reached = order
+                .iter()
+                .filter_map(|n| nodes[n.index()].take())
+                .collect();
+            PathSearch::NotFound { reached, stopped }
+        };
         let Some(goal) = goal else {
-            return Ok(None);
+            return Ok(not_found(graph));
         };
         let Some((_, route)) =
             petgraph::algo::astar(&graph, start_index, |n| n == goal, |_| 1u32, |_| 0)
         else {
-            return Ok(None);
+            return Ok(not_found(graph));
         };
         let steps = route
             .iter()
@@ -186,7 +231,7 @@ impl<'a> GraphQueries<'a> {
                     .map(|e| graph[e].clone()),
             })
             .collect();
-        Ok(Some(steps))
+        Ok(PathSearch::Found(steps))
     }
 
     pub fn overview(&self, limit: usize) -> Result<GraphOverview> {

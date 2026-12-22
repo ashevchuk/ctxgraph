@@ -10,9 +10,9 @@ use ctxgraph_core::graph::{
     AmbiguousReference, Binding, CALL_STEP, Candidate, Confidence, Direction, ENCLOSING_FIELD,
     Edge, EdgeKind, FileGraph, FileLink, FileLinks, FileRecord, GraphOverview, GraphStats,
     HELD_STEPS, ImportedFiles, Node, NodeId, NodeKind, Qualifier, Receiver, ReferenceRules,
-    ReferenceSite, Resolution, Score, Span, Step, TypeOf, TypeOfKind, ValueType, adapted_types,
-    binding_for, expand_types, held_types, is_object_path, last_part, resolve_reference, same_tail,
-    steps,
+    ReferenceSite, Resolution, Score, Span, Step, TypeOf, TypeOfKind, Unlinked, UnlinkedReference,
+    ValueType, adapted_types, binding_for, expand_types, held_types, is_object_path, last_part,
+    resolve_reference, same_tail, steps,
 };
 use ctxgraph_core::traits::GraphStore;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -742,6 +742,83 @@ impl<'a, D: Definitions> Resolver<'a, D> {
         Ok(resolve_reference(&site, candidates, self.rules))
     }
 
+    /// Why `reference`, which [`Self::resolve`] left unresolved, links to
+    /// nothing; `has_candidates` tells whether its name has definitions.
+    fn why_unresolved(
+        &mut self,
+        reference: &StoredReference,
+        family: &str,
+        has_candidates: bool,
+    ) -> ctxgraph_core::Result<Unlinked> {
+        let types = match reference.object() {
+            Some(object) => {
+                let place = Place {
+                    path: Path::new(&reference.path),
+                    scope: qualified_name_in(&reference.source),
+                    line: reference.line,
+                };
+                self.value_types(place, object, family, 0)?.0
+            }
+            None => Vec::new(),
+        };
+        for written in &types {
+            let fields =
+                self.field_types(std::slice::from_ref(written), &reference.name, family, 0)?;
+            if !fields.is_empty() {
+                return Ok(Unlinked::ThroughField {
+                    owner: type_name(written).to_owned(),
+                });
+            }
+        }
+        let Some(first) = types.first() else {
+            return Ok(match reference.qualifier() {
+                _ if !has_candidates => Unlinked::NoDefinition,
+                Some(qualifier) => Unlinked::OutsideQualifier(qualifier.to_owned()),
+                None => Unlinked::OutOfReach,
+            });
+        };
+        let mut project_type = None;
+        for written in &types {
+            if self.is_project_type(written, family)? {
+                project_type = Some(type_name(written));
+                break;
+            }
+        }
+        let Some(name) = project_type else {
+            return Ok(Unlinked::LibraryType(type_name(first).to_owned()));
+        };
+        // A member the graph does not know may come from a library base
+        // (`QApplication::exec`).
+        let bases = self
+            .known
+            .get(name, family)
+            .map_or_default(|known| known.bases.clone());
+        for base in &bases {
+            if !self.is_project_type(base, family)? {
+                return Ok(Unlinked::LibraryType(type_name(base).to_owned()));
+            }
+        }
+        Ok(if has_candidates {
+            Unlinked::OutOfReach
+        } else {
+            Unlinked::NoMember(name.to_owned())
+        })
+    }
+
+    /// Whether the project defines the type written so, as far as its
+    /// qualifiers tell (`sigrok::HardwareDevice` is not
+    /// `pv::devices::HardwareDevice`).
+    fn is_project_type(&mut self, written: &str, family: &str) -> ctxgraph_core::Result<bool> {
+        let name = type_name(written);
+        self.learn(name, family)?;
+        Ok(self.known.get(name, family).is_some_and(|known| {
+            known
+                .definitions
+                .iter()
+                .any(|d| same_tail(&d.qualified_name, written))
+        }))
+    }
+
     /// The types of what an object path stands for at `place`; none where
     /// a step's type is unknown.
     fn value_types(
@@ -1312,10 +1389,8 @@ impl SqliteGraphStore {
 
     /// Edges from the references `id` makes, and the references too
     /// ambiguous to become edges.
-    fn outgoing_references(
-        &self,
-        id: &NodeId,
-    ) -> ctxgraph_core::Result<(Vec<Neighbor>, Vec<AmbiguousReference>)> {
+    /// The references `id` makes, each with its language family.
+    fn references_of(&self, id: &NodeId) -> ctxgraph_core::Result<Vec<(StoredReference, String)>> {
         let sql = format!(
             "SELECT DISTINCT {}, {}
              FROM refs r JOIN files rf ON rf.id = r.file_id
@@ -1324,18 +1399,23 @@ impl SqliteGraphStore {
             StoredReference::COLUMNS,
             self.family("rf")
         );
-        let references: Vec<(StoredReference, String)> = {
-            let mut stmt = self.conn.prepare_cached(&sql).map_err(storage_error)?;
-            let rows = stmt
-                .query_map([&id.0], |row| {
-                    Ok((
-                        StoredReference::from_row(row, 0)?,
-                        row.get(StoredReference::COLUMN_COUNT)?,
-                    ))
-                })
-                .map_err(storage_error)?;
-            rows.collect::<Result<_, _>>().map_err(storage_error)?
-        };
+        let mut stmt = self.conn.prepare_cached(&sql).map_err(storage_error)?;
+        let rows = stmt
+            .query_map([&id.0], |row| {
+                Ok((
+                    StoredReference::from_row(row, 0)?,
+                    row.get(StoredReference::COLUMN_COUNT)?,
+                ))
+            })
+            .map_err(storage_error)?;
+        rows.collect::<Result<_, _>>().map_err(storage_error)
+    }
+
+    fn outgoing_references(
+        &self,
+        id: &NodeId,
+    ) -> ctxgraph_core::Result<(Vec<Neighbor>, Vec<AmbiguousReference>)> {
+        let references = self.references_of(id)?;
         let mut candidates: HashMap<(String, String), Vec<Candidate>> = HashMap::new();
         let mut resolver = Resolver::new(self, &self.rules);
         let mut edges = Vec::new();
@@ -1851,6 +1931,44 @@ impl GraphStore for SqliteGraphStore {
 
     fn ambiguous_references(&self, id: &NodeId) -> ctxgraph_core::Result<Vec<AmbiguousReference>> {
         Ok(self.outgoing_references(id)?.1)
+    }
+
+    fn unlinked_references(&self, id: &NodeId) -> ctxgraph_core::Result<Vec<UnlinkedReference>> {
+        let mut resolver = Resolver::new(self, &self.rules);
+        let mut candidates: HashMap<(String, String), Vec<Candidate>> = HashMap::new();
+        let mut found = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (reference, family) in self.references_of(id)? {
+            let key = (reference.name.clone(), family);
+            if !candidates.contains_key(&key) {
+                let named = self.candidates(&key.0, &key.1)?;
+                candidates.insert(key.clone(), named);
+            }
+            let named = &candidates[&key];
+            let why = match resolver.resolve(&reference, &key.1, named)? {
+                Resolution::Targets(_) => continue,
+                Resolution::Ambiguous { candidates, reason } => {
+                    Unlinked::Ambiguous { candidates, reason }
+                }
+                Resolution::Unresolved => {
+                    resolver.why_unresolved(&reference, &key.1, !named.is_empty())?
+                }
+            };
+            if seen.insert((
+                reference.name.clone(),
+                reference.kind.to_string(),
+                reference.line,
+            )) {
+                found.push(UnlinkedReference {
+                    name: reference.name,
+                    kind: reference.kind,
+                    line: reference.line,
+                    why,
+                });
+            }
+        }
+        found.sort_by_key(|r| r.line);
+        Ok(found)
     }
 
     fn overview(&self, limit: usize) -> ctxgraph_core::Result<GraphOverview> {
