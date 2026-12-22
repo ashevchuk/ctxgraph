@@ -413,3 +413,46 @@ fn file_links_damp_definitions_used_by_many_files() {
     // `helper` has two users, `twice` two definitions.
     assert_eq!(links, [(0, 2, 1207.0), (0, 3, 500.0), (1, 2, 707.0)]);
 }
+
+#[test]
+fn overloads_referenced_as_often_keep_one_order_by_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    let overload = |line: u64| {
+        let mut node = node("src/lib.rs", "Doc::as", NodeKind::Method, (line, line + 1));
+        node.id = id(&format!("src/lib.rs#Doc::as@{line}"));
+        node
+    };
+    let caller = node("src/lib.rs", "use_doc", NodeKind::Function, (20, 30));
+    let call = |to: &str| Edge {
+        from: caller.id.clone(),
+        to: id(to),
+        kind: EdgeKind::Calls,
+        confidence: Confidence::Extracted,
+        score: None,
+        origin: None,
+    };
+    let graph = FileGraph {
+        nodes: vec![overload(3), overload(9), overload(15), caller.clone()],
+        edges: vec![
+            call("src/lib.rs#Doc::as@3"),
+            call("src/lib.rs#Doc::as@9"),
+            call("src/lib.rs#Doc::as@15"),
+        ],
+        ..FileGraph::default()
+    };
+    store
+        .replace_file(&record("src/lib.rs", "h1"), &graph)
+        .unwrap();
+
+    for _ in 0..20 {
+        let lines: Vec<u64> = store
+            .overview(10)
+            .unwrap()
+            .most_referenced
+            .into_iter()
+            .map(|(node, _)| node.span.start_line)
+            .collect();
+        assert_eq!(lines, [3, 9, 15]);
+    }
+}

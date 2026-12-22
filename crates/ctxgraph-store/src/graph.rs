@@ -2503,6 +2503,8 @@ impl GraphStore for SqliteGraphStore {
             b.1.cmp(&a.1)
                 .then_with(|| a.0.qualified_name.cmp(&b.0.qualified_name))
                 .then_with(|| a.0.path.cmp(&b.0.path))
+                .then_with(|| a.0.span.start_line.cmp(&b.0.span.start_line))
+                .then_with(|| a.0.id.cmp(&b.0.id))
         });
         ranked.truncate(limit);
         let most_referenced = ranked;
