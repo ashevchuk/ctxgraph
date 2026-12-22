@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ctxgraph_core::graph::{
     EdgeKind, FieldSlot, Node, Receiver, RegisteredIn, RegisteredValue, Resolution, Slot,
@@ -19,6 +20,9 @@ use super::{
 pub(super) const FUNCTION_POINTER: &str = "function-pointer";
 /// Fields stored from other fields are followed this deep (`a->f = b->g`).
 const MAX_FIELD_STEPS: usize = 2;
+/// Callbacks passed on from parameter to parameter are followed this deep
+/// (a wrapper handing its callback to the function that stores it).
+const MAX_PARAMETER_STEPS: usize = 2;
 
 /// A row of `registrations` and the file it is in.
 #[derive(Clone)]
@@ -32,8 +36,8 @@ pub(super) struct StoredRegistration {
 
 impl StoredRegistration {
     pub(super) const COLUMNS: &str = "rf.path, g.src, g.line, g.struct_type, g.object, g.field, \
-         g.idx, g.value_name, g.value_qualifier, g.value_object, g.value_field";
-    pub(super) const COLUMN_COUNT: usize = 11;
+         g.idx, g.value_name, g.value_qualifier, g.value_object, g.value_field, g.value_param";
+    pub(super) const COLUMN_COUNT: usize = 12;
 
     /// Reads [`Self::COLUMNS`]; `None` for a row of no known shape.
     pub(super) fn from_row(row: &Row<'_>) -> rusqlite::Result<Option<Self>> {
@@ -53,16 +57,14 @@ impl StoredRegistration {
             (None, Some(object), Some(field), _) => RegisteredIn::Assignment { object, field },
             _ => return Ok(None),
         };
-        let value_name: Option<String> = row.get(7)?;
         let value_object: Option<String> = row.get(9)?;
         let value_field: Option<String> = row.get(10)?;
-        let value = match (value_name, value_object, value_field) {
-            (Some(name), None, None) => RegisteredValue::Function {
-                name,
-                qualifier: row.get(8)?,
+        let value = match (value_object, value_field) {
+            (Some(object), Some(field)) => RegisteredValue::Field { object, field },
+            _ => match value_from_row(row, 7, 11)? {
+                Some(value) => value,
+                None => return Ok(None),
             },
-            (None, Some(object), Some(field)) => RegisteredValue::Field { object, field },
-            _ => return Ok(None),
         };
         Ok(Some(Self {
             path: row.get(0)?,
@@ -92,14 +94,11 @@ impl StoredRegistration {
                 (None, Some(object.clone()), Some(field.clone()), None)
             }
         };
-        let (value_name, value_qualifier, value_object, value_field) = match value {
-            RegisteredValue::Function { name, qualifier } => {
-                (Some(name.clone()), qualifier.clone(), None, None)
-            }
-            RegisteredValue::Field { object, field } => {
-                (None, None, Some(object.clone()), Some(field.clone()))
-            }
+        let (value_object, value_field) = match value {
+            RegisteredValue::Field { object, field } => (Some(object.clone()), Some(field.clone())),
+            _ => (None, None),
         };
+        let (value_name, value_qualifier, value_param) = value_columns(value);
         RegistrationColumns {
             struct_type,
             object,
@@ -109,6 +108,7 @@ impl StoredRegistration {
             value_qualifier,
             value_object,
             value_field,
+            value_param,
         }
     }
 
@@ -132,6 +132,76 @@ pub(super) struct RegistrationColumns {
     pub(super) value_qualifier: Option<String>,
     pub(super) value_object: Option<String>,
     pub(super) value_field: Option<String>,
+    pub(super) value_param: Option<u32>,
+}
+
+/// The `value_name, value_qualifier, value_param` columns of a function or
+/// parameter value.
+pub(super) fn value_columns(
+    value: &RegisteredValue,
+) -> (Option<String>, Option<String>, Option<u32>) {
+    match value {
+        RegisteredValue::Function { name, qualifier } => {
+            (Some(name.clone()), qualifier.clone(), None)
+        }
+        RegisteredValue::Parameter { index } => (None, None, Some(*index)),
+        RegisteredValue::Field { .. } => (None, None, None),
+    }
+}
+
+/// Reads `value_name, value_qualifier` from column `first` and
+/// `value_param` from column `parameter`; `None` for neither a function nor
+/// a parameter.
+fn value_from_row(
+    row: &Row<'_>,
+    first: usize,
+    parameter: usize,
+) -> rusqlite::Result<Option<RegisteredValue>> {
+    let name: Option<String> = row.get(first)?;
+    let parameter: Option<u32> = row.get(parameter)?;
+    Ok(match (name, parameter) {
+        (Some(name), None) => Some(RegisteredValue::Function {
+            name,
+            qualifier: row.get(first + 1)?,
+        }),
+        (None, Some(index)) => Some(RegisteredValue::Parameter { index }),
+        _ => None,
+    })
+}
+
+/// A row of `call_arguments`: the call, as a reference at its place, and
+/// the function or parameter it passes.
+#[derive(Clone)]
+pub(super) struct StoredCallArgument {
+    pub(super) call: StoredReference,
+    pub(super) index: u32,
+    pub(super) value: RegisteredValue,
+}
+
+impl StoredCallArgument {
+    pub(super) const COLUMNS: &str = "rf.path, a.src, a.line, a.callee, a.receiver, a.qualifier, \
+         a.idx, a.value_name, a.value_qualifier, a.value_param";
+    pub(super) const COLUMN_COUNT: usize = 10;
+
+    /// Reads [`Self::COLUMNS`]; `None` for a row of no known shape.
+    pub(super) fn from_row(row: &Row<'_>) -> rusqlite::Result<Option<Self>> {
+        let Some(value) = value_from_row(row, 7, 9)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            call: StoredReference {
+                path: row.get(0)?,
+                source: row.get(1)?,
+                line: row.get(2)?,
+                name: row.get(3)?,
+                kind: EdgeKind::Calls,
+                receiver: Receiver::from_name(&row.get::<_, String>(4)?),
+                qualifier: row.get(5)?,
+            },
+            index: row.get(6)?,
+            value,
+        }))
+    }
 }
 
 /// The registrations of a language family, by the field they fill.
@@ -139,6 +209,15 @@ pub(super) struct RegistrationColumns {
 pub(super) struct FieldCalls {
     rows: Vec<StoredRegistration>,
     by_field: HashMap<String, Vec<usize>>,
+}
+
+impl std::fmt::Debug for FieldCalls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FieldCalls")
+            .field("registrations", &self.rows.len())
+            .field("fields", &self.by_field.len())
+            .finish()
+    }
 }
 
 impl FieldCalls {
@@ -190,7 +269,7 @@ impl FieldCalls {
             .filter(|(_, rows)| {
                 rows.iter().any(|&index| match &self.rows[index].value {
                     RegisteredValue::Function { name, .. } => name == function,
-                    RegisteredValue::Field { .. } => true,
+                    RegisteredValue::Field { .. } | RegisteredValue::Parameter { .. } => true,
                 })
             })
             .map(|(field, _)| field.clone())
@@ -208,8 +287,8 @@ impl FieldCalls {
 /// What a call through a field links to.
 pub(super) enum ThroughField {
     Targets(Vec<Node>),
-    /// More functions than a reference may link to.
-    Ambiguous(usize),
+    /// More functions than a reference may link to, all of them.
+    Ambiguous(Vec<Node>),
 }
 
 fn same_struct(a: &str, b: &str) -> bool {
@@ -217,13 +296,22 @@ fn same_struct(a: &str, b: &str) -> bool {
 }
 
 impl<D: Definitions> Resolver<'_, D> {
-    pub(super) fn field_calls(&mut self, family: &str) -> ctxgraph_core::Result<Rc<FieldCalls>> {
+    pub(super) fn field_calls(&mut self, family: &str) -> ctxgraph_core::Result<Arc<FieldCalls>> {
         if let Some(calls) = self.field_calls.get(family) {
-            return Ok(Rc::clone(calls));
+            return Ok(Arc::clone(calls));
         }
-        let calls = Rc::new(FieldCalls::new(self.definitions, family)?);
+        // Built from every registration of the family, so shared by the
+        // resolvers of one store: a path search makes one per node.
+        let calls = if let Some(calls) = self.definitions.shared_field_calls(family)? {
+            calls
+        } else {
+            let calls = Arc::new(FieldCalls::new(self.definitions, family)?);
+            self.definitions
+                .share_field_calls(family, Arc::clone(&calls))?;
+            calls
+        };
         self.field_calls
-            .insert(family.to_owned(), Rc::clone(&calls));
+            .insert(family.to_owned(), Arc::clone(&calls));
         Ok(calls)
     }
 
@@ -274,7 +362,7 @@ impl<D: Definitions> Resolver<'_, D> {
         self.field_targets(&calls, &owners, &reference.name, family, 0, &mut targets)?;
         Ok(match targets.len() {
             0 => None,
-            n if n > self.rules.max_candidates => Some(ThroughField::Ambiguous(n)),
+            n if n > self.rules.max_candidates => Some(ThroughField::Ambiguous(targets)),
             _ => Some(ThroughField::Targets(targets)),
         })
     }
@@ -347,9 +435,76 @@ impl<D: Definitions> Resolver<'_, D> {
                     self.field_targets(calls, &types, field, family, depth + 1, out)?;
                 }
                 RegisteredValue::Field { .. } => {}
+                RegisteredValue::Parameter { index } => {
+                    let source = row.source.clone();
+                    for node in self.parameter_targets(&source, *index, family, 0)?.iter() {
+                        if !out.iter().any(|known| known.id == node.id) {
+                            out.push(node.clone());
+                        }
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    /// The functions the calls of `function` (a node id) pass as its
+    /// parameter at `index`, followed through callers passing a parameter
+    /// of their own on.
+    fn parameter_targets(
+        &mut self,
+        function: &str,
+        index: u32,
+        family: &str,
+        depth: usize,
+    ) -> ctxgraph_core::Result<Rc<Vec<Node>>> {
+        let key = (function.to_owned(), index, family.to_owned());
+        if let Some(done) = self.parameter_targets.get(&key) {
+            return Ok(Rc::clone(done));
+        }
+        // A callback passed back to where it came from adds nothing.
+        self.parameter_targets
+            .insert(key.clone(), Rc::new(Vec::new()));
+        let name = type_name(qualified_name_in(function)).to_owned();
+        let mut out: Vec<Node> = Vec::new();
+        for argument in self.definitions.call_arguments(&name, index, family)? {
+            let candidates = self.definitions.candidates_named(&name, family)?;
+            let calls_function = match self.resolve(&argument.call, family, &candidates)? {
+                Resolution::Targets(targets) => targets.iter().any(|t| t.id.0 == function),
+                Resolution::Unresolved | Resolution::Ambiguous { .. } => false,
+            };
+            if !calls_function {
+                continue;
+            }
+            let found = match &argument.value {
+                RegisteredValue::Function { name, qualifier } => {
+                    let place = &argument.call;
+                    self.function_at(
+                        &place.path,
+                        &place.source,
+                        place.line,
+                        name,
+                        qualifier.as_deref(),
+                        family,
+                    )?
+                }
+                RegisteredValue::Parameter { index } if depth < MAX_PARAMETER_STEPS => {
+                    let caller = argument.call.source.clone();
+                    self.parameter_targets(&caller, *index, family, depth + 1)?
+                        .as_ref()
+                        .clone()
+                }
+                RegisteredValue::Parameter { .. } | RegisteredValue::Field { .. } => Vec::new(),
+            };
+            for node in found {
+                if !out.iter().any(|known| known.id == node.id) {
+                    out.push(node);
+                }
+            }
+        }
+        let out = Rc::new(out);
+        self.parameter_targets.insert(key, Rc::clone(&out));
+        Ok(out)
     }
 
     /// The functions a registered name means where it was registered, as a
@@ -361,18 +516,32 @@ impl<D: Definitions> Resolver<'_, D> {
         qualifier: Option<&str>,
         family: &str,
     ) -> ctxgraph_core::Result<Vec<Node>> {
+        self.function_at(&row.path, &row.source, row.line, name, qualifier, family)
+    }
+
+    /// The functions `name` means at a place, as a `uses` reference
+    /// written there would link to.
+    fn function_at(
+        &mut self,
+        path: &str,
+        source: &str,
+        line: u64,
+        name: &str,
+        qualifier: Option<&str>,
+        family: &str,
+    ) -> ctxgraph_core::Result<Vec<Node>> {
         let reference = StoredReference {
-            source: row.source.clone(),
+            source: source.to_owned(),
             name: name.to_owned(),
             kind: EdgeKind::Uses,
-            path: row.path.clone(),
+            path: path.to_owned(),
             receiver: if qualifier.is_some() {
                 Receiver::None
             } else {
                 Receiver::NameOrMember
             },
             qualifier: qualifier.map(str::to_owned),
-            line: row.line,
+            line,
         };
         let candidates = self.definitions.candidates_named(name, family)?;
         Ok(match self.resolve(&reference, family, &candidates)? {

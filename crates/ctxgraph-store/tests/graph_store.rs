@@ -93,6 +93,7 @@ fn lib_graph() -> FileGraph {
         dynamic_calls: Vec::new(),
         field_slots: Vec::new(),
         registrations: Vec::new(),
+        call_arguments: Vec::new(),
     }
 }
 

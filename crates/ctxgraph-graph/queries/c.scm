@@ -149,3 +149,8 @@
     argument: (_) @register.object
     field: (field_identifier) @register.field)
   right: (_) @register.value)
+
+; Arguments of calls, which may pass a callback on to a function that
+; stores it in a field.
+(call_expression
+  arguments: (argument_list) @arguments)

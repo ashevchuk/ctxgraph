@@ -22,6 +22,8 @@ const REGISTER_TYPE: &str = "register.type";
 const REGISTER_OBJECT: &str = "register.object";
 const REGISTER_FIELD: &str = "register.field";
 const REGISTER_VALUE: &str = "register.value";
+/// The argument list of a call whose arguments may name functions.
+pub(super) const ARGUMENTS: &str = "arguments";
 
 /// Declarators that wrap the name of a field.
 const WRAPPING_DECLARATORS: &[&str] = &[
@@ -226,15 +228,53 @@ fn read_assignment<'tree>(
     })
 }
 
-/// The function a value names: `f`, `&f`, `&View::worker`.
+/// An argument of the call starting at `call`.
+pub(super) struct ArgumentCapture {
+    pub(super) call: usize,
+    pub(super) index: u32,
+    pub(super) value: RegisteredValue,
+}
+
+/// The arguments of the call whose argument list is captured as
+/// `@arguments` that may name a function.
+pub(super) fn read_arguments<'tree>(
+    found: &QueryMatch<'_, 'tree>,
+    names: &[&str],
+    source: &Source<'tree>,
+) -> Vec<ArgumentCapture> {
+    let Some(list) = captured_node(found, names, ARGUMENTS) else {
+        return Vec::new();
+    };
+    let Some(call) = source.parent(list) else {
+        return Vec::new();
+    };
+    let mut cursor = list.walk();
+    list.named_children(&mut cursor)
+        .filter(|argument| argument.kind() != "comment")
+        .enumerate()
+        .filter_map(|(index, argument)| {
+            Some(ArgumentCapture {
+                call: call.start_byte(),
+                index: u32::try_from(index).ok()?,
+                value: function_value(argument, source)?,
+            })
+        })
+        .collect()
+}
+
+/// The function a value names (`f`, `&f`, `&View::worker`), or the
+/// parameter of the enclosing function it names.
 fn function_value<'tree>(
     value: tree_sitter::Node<'tree>,
     source: &Source<'tree>,
 ) -> Option<RegisteredValue> {
     match value.kind() {
-        "identifier" => Some(RegisteredValue::Function {
-            name: source.text(value),
-            qualifier: None,
+        "identifier" => Some(match parameter_index(value, source) {
+            Some(index) => RegisteredValue::Parameter { index },
+            None => RegisteredValue::Function {
+                name: source.text(value),
+                qualifier: None,
+            },
         }),
         "qualified_identifier" => {
             let (qualifiers, name) = unqualified(value, source)?;
@@ -250,6 +290,54 @@ fn function_value<'tree>(
             function_value(value.child_by_field_name("argument")?, source).filter(|_| is_address)
         }
         _ => None,
+    }
+}
+
+/// The position of the parameter `name` names among those of the function
+/// definition it is written in.
+fn parameter_index<'tree>(name: tree_sitter::Node<'tree>, source: &Source<'tree>) -> Option<u32> {
+    let mut node = name;
+    let function = loop {
+        node = source.parent(node)?;
+        if node.kind() == "function_definition" {
+            break node;
+        }
+    };
+    let mut declarator = function.child_by_field_name("declarator")?;
+    while declarator.kind() != "function_declarator" {
+        declarator = declarator.child_by_field_name("declarator")?;
+    }
+    let parameters = declarator.child_by_field_name("parameters")?;
+    let written = source.text(name);
+    let mut cursor = parameters.walk();
+    let position = parameters
+        .named_children(&mut cursor)
+        .filter(|parameter| parameter.kind() != "comment")
+        .position(|parameter| {
+            parameter
+                .child_by_field_name("declarator")
+                .and_then(|declarator| declared_name(declarator, source))
+                .is_some_and(|declared| declared == written)
+        })?;
+    u32::try_from(position).ok()
+}
+
+/// The name a parameter's declarator declares (`cb` of `void (*cb)(int)`).
+fn declared_name<'tree>(
+    declarator: tree_sitter::Node<'tree>,
+    source: &Source<'tree>,
+) -> Option<String> {
+    let mut node = declarator;
+    loop {
+        match node.kind() {
+            "identifier" => return Some(source.text(node)),
+            "parenthesized_declarator" => node = node.named_child(0)?,
+            _ => {
+                node = node
+                    .child_by_field_name("declarator")
+                    .or_else(|| node.named_child(0))?;
+            }
+        }
     }
 }
 

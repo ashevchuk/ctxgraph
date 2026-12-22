@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use ctxgraph_core::graph::{
     Ambiguity, AmbiguousReference, Binding, CALL_STEP, Candidate, Confidence, Direction,
@@ -17,7 +18,10 @@ use ctxgraph_core::graph::{
     held_types, is_object_path, last_part, resolve_reference, same_tail, steps,
 };
 use ctxgraph_core::traits::GraphStore;
-use field_calls::{FUNCTION_POINTER, FieldCalls, StoredRegistration, ThroughField};
+use field_calls::{
+    FUNCTION_POINTER, FieldCalls, StoredCallArgument, StoredRegistration, ThroughField,
+    value_columns,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::open::{StoreOptions, open_database};
@@ -299,6 +303,24 @@ trait Definitions {
     fn slots_of(&self, owner: &str, family: &str) -> ctxgraph_core::Result<Vec<FieldSlot>>;
     /// The fields named `name`, of any struct.
     fn slots_named(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<FieldSlot>>;
+    /// The arguments at `index` of calls of a function named `callee`.
+    fn call_arguments(
+        &self,
+        callee: &str,
+        index: u32,
+        family: &str,
+    ) -> ctxgraph_core::Result<Vec<StoredCallArgument>>;
+    /// The registrations of `family` by field, as another resolver of the
+    /// same definitions built them, if still current.
+    fn shared_field_calls(&self, family: &str) -> ctxgraph_core::Result<Option<Arc<FieldCalls>>> {
+        let _ = family;
+        Ok(None)
+    }
+    /// Keeps `calls` for the other resolvers of the same definitions.
+    fn share_field_calls(&self, family: &str, calls: Arc<FieldCalls>) -> ctxgraph_core::Result<()> {
+        let _ = (family, calls);
+        Ok(())
+    }
 }
 
 /// A row of `type_of` and the file it is in.
@@ -421,6 +443,44 @@ impl Definitions for SqliteGraphStore {
     fn slots_named(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<FieldSlot>> {
         self.slots_where("s.name = ?1", name, family)
     }
+
+    fn call_arguments(
+        &self,
+        callee: &str,
+        index: u32,
+        family: &str,
+    ) -> ctxgraph_core::Result<Vec<StoredCallArgument>> {
+        Ok(self
+            .stored_call_arguments(Some((callee, index, family)))?
+            .into_iter()
+            .map(|(argument, _)| argument)
+            .collect())
+    }
+
+    fn shared_field_calls(&self, family: &str) -> ctxgraph_core::Result<Option<Arc<FieldCalls>>> {
+        let version = self.data_version()?;
+        let shared = self.field_calls.lock().map_err(|_| poisoned())?;
+        Ok(shared
+            .as_ref()
+            .filter(|(at, _)| *at == version)
+            .and_then(|(_, by_family)| by_family.get(family).cloned()))
+    }
+
+    fn share_field_calls(&self, family: &str, calls: Arc<FieldCalls>) -> ctxgraph_core::Result<()> {
+        let version = self.data_version()?;
+        let mut shared = self.field_calls.lock().map_err(|_| poisoned())?;
+        match shared.as_mut() {
+            Some((at, by_family)) if *at == version => {
+                by_family.insert(family.to_owned(), calls);
+            }
+            _ => *shared = Some((version, HashMap::from([(family.to_owned(), calls)]))),
+        }
+        Ok(())
+    }
+}
+
+fn poisoned() -> ctxgraph_core::Error {
+    ctxgraph_core::Error::Other("a graph store lock was poisoned".into())
 }
 
 /// Every definition of the project, for queries that need them all.
@@ -439,6 +499,9 @@ struct AllDefinitions {
     registrations: HashMap<String, Vec<StoredRegistration>>,
     /// By language family.
     slots: HashMap<String, Vec<FieldSlot>>,
+    /// By language family, callee and position; only of functions that
+    /// store a parameter in a field.
+    call_arguments: HashMap<(String, String, u32), Vec<StoredCallArgument>>,
 }
 
 impl Definitions for AllDefinitions {
@@ -491,6 +554,16 @@ impl Definitions for AllDefinitions {
         let slots = self.slots.get(family).into_iter().flatten();
         Ok(slots.filter(|slot| slot.name == name).cloned().collect())
     }
+
+    fn call_arguments(
+        &self,
+        callee: &str,
+        index: u32,
+        family: &str,
+    ) -> ctxgraph_core::Result<Vec<StoredCallArgument>> {
+        let key = (family.to_owned(), callee.to_owned(), index);
+        Ok(self.call_arguments.get(&key).cloned().unwrap_or_default())
+    }
 }
 
 /// Resolves references, remembering what the project knows of each name.
@@ -507,7 +580,10 @@ struct Resolver<'a, D> {
     /// line.
     expanded: HashMap<(PathBuf, String, String, bool, u64), ValueTypes>,
     /// By language family, loaded when a call through a field is resolved.
-    field_calls: HashMap<String, Rc<FieldCalls>>,
+    field_calls: HashMap<String, Arc<FieldCalls>>,
+    /// The functions passed as a parameter, by function id, position and
+    /// language family.
+    parameter_targets: HashMap<(String, u32, String), Rc<Vec<Node>>>,
 }
 
 /// Values by language family, then by name, found without allocating.
@@ -660,6 +736,7 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             imports: ImportGraph::default(),
             expanded: HashMap::new(),
             field_calls: HashMap::new(),
+            parameter_targets: HashMap::new(),
         }
     }
 
@@ -1367,7 +1444,13 @@ pub struct SqliteGraphStore {
     /// SQL template mapping `{file}.language` to its family key.
     family_sql: String,
     rules: ReferenceRules,
+    /// Registrations by field and family, with the data version they were
+    /// read at; this store's own writes clear them.
+    field_calls: Mutex<Option<SharedFieldCalls>>,
 }
+
+/// The data version registrations were read at, and them by family.
+type SharedFieldCalls = (i64, HashMap<String, Arc<FieldCalls>>);
 
 impl SqliteGraphStore {
     /// Every language is its own family until [`Self::with_language_families`].
@@ -1376,7 +1459,22 @@ impl SqliteGraphStore {
             conn: open_database(path, options)?,
             family_sql: "{file}.language".to_owned(),
             rules: ReferenceRules::default(),
+            field_calls: Mutex::new(None),
         })
+    }
+
+    /// Changes when another connection commits to the database.
+    fn data_version(&self) -> ctxgraph_core::Result<i64> {
+        self.conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(storage_error)
+    }
+
+    /// Forgets what was read before this store's own write.
+    fn written(&self) {
+        if let Ok(mut shared) = self.field_calls.lock() {
+            *shared = None;
+        }
     }
 
     /// How references resolve to definitions (design D13).
@@ -1543,13 +1641,13 @@ impl SqliteGraphStore {
                             }
                         }
                     }
-                    Some(ThroughField::Ambiguous(candidates))
+                    Some(ThroughField::Ambiguous(stored))
                         if seen.insert((key.0.clone(), kind.to_string())) =>
                     {
                         ambiguous.push(AmbiguousReference {
                             name: key.0.clone(),
                             kind: kind.clone(),
-                            candidates,
+                            candidates: stored.len(),
                             reason: Ambiguity::TooManyStored,
                         });
                     }
@@ -1808,6 +1906,47 @@ impl SqliteGraphStore {
         Ok(found)
     }
 
+    /// Arguments of calls of functions that store a parameter in a field,
+    /// with their language family; only those of one callee, position and
+    /// family when `of` names them.
+    fn stored_call_arguments(
+        &self,
+        of: Option<(&str, u32, &str)>,
+    ) -> ctxgraph_core::Result<Vec<(StoredCallArgument, String)>> {
+        let family_sql = self.family("rf");
+        let filter = if of.is_some() {
+            format!("a.callee = ?1 AND a.idx = ?2 AND {family_sql} = ?3")
+        } else {
+            "a.callee IN (SELECT n.name FROM registrations g JOIN nodes n ON n.id = g.src
+                          WHERE g.value_param IS NOT NULL)"
+                .to_owned()
+        };
+        let sql = format!(
+            "SELECT {}, {family_sql} FROM call_arguments a JOIN files rf ON rf.id = a.file_id
+             WHERE {filter}",
+            StoredCallArgument::COLUMNS
+        );
+        let mut stmt = self.conn.prepare_cached(&sql).map_err(storage_error)?;
+        let read = |row: &Row<'_>| {
+            Ok((
+                StoredCallArgument::from_row(row)?,
+                row.get::<_, String>(StoredCallArgument::COLUMN_COUNT)?,
+            ))
+        };
+        let rows = match of {
+            Some((callee, index, family)) => stmt.query_map(params![callee, index, family], read),
+            None => stmt.query_map([], read),
+        }
+        .map_err(storage_error)?;
+        let mut found = Vec::new();
+        for row in rows {
+            if let (Some(argument), family) = row.map_err(storage_error)? {
+                found.push((argument, family));
+            }
+        }
+        Ok(found)
+    }
+
     /// Every registration, by language family.
     fn all_registrations(&self) -> ctxgraph_core::Result<HashMap<String, Vec<StoredRegistration>>> {
         let mut found: HashMap<String, Vec<StoredRegistration>> = HashMap::new();
@@ -1976,6 +2115,15 @@ impl SqliteGraphStore {
             type_of: self.all_type_of()?,
             imports: self.all_imports()?,
             registrations: self.all_registrations()?,
+            call_arguments: {
+                let mut by_callee: HashMap<(String, String, u32), Vec<StoredCallArgument>> =
+                    HashMap::new();
+                for (argument, family) in self.stored_call_arguments(None)? {
+                    let key = (family, argument.call.name.clone(), argument.index);
+                    by_callee.entry(key).or_default().push(argument);
+                }
+                by_callee
+            },
             slots: self.all_slots()?,
         };
         let mut resolver = Resolver::new(&definitions, &self.rules);
@@ -2070,6 +2218,7 @@ fn inferred_edge(from: &NodeId, to: &NodeId, kind: EdgeKind) -> Edge {
 
 impl GraphStore for SqliteGraphStore {
     fn replace_file(&self, file: &FileRecord, graph: &FileGraph) -> ctxgraph_core::Result<()> {
+        self.written();
         let tx = self.conn.unchecked_transaction().map_err(storage_error)?;
         let path = path_text(&file.path);
         tx.execute("DELETE FROM files WHERE path = ?1", [&path])
@@ -2092,6 +2241,7 @@ impl GraphStore for SqliteGraphStore {
     }
 
     fn remove_file(&self, path: &Path) -> ctxgraph_core::Result<()> {
+        self.written();
         self.conn
             .execute("DELETE FROM files WHERE path = ?1", [path_text(path)])
             .map(|_| ())
@@ -2192,6 +2342,69 @@ impl GraphStore for SqliteGraphStore {
         Ok(self.outgoing_references(id)?.1)
     }
 
+    fn fanout_neighbors(
+        &self,
+        id: &NodeId,
+        max: usize,
+    ) -> ctxgraph_core::Result<Vec<(Edge, Node)>> {
+        // A path search asks this of every node it reaches; most call no
+        // field at all, which one indexed query tells before any resolving.
+        let fields: HashSet<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT DISTINCT r.name FROM refs r
+                 WHERE r.src = ?1 AND r.kind = 'calls'
+                   AND (EXISTS (SELECT 1 FROM registrations g WHERE g.field = r.name)
+                        OR EXISTS (SELECT 1 FROM field_slots s WHERE s.name = r.name))",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([&id.0], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .map_err(storage_error)?;
+        if fields.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut resolver = Resolver::new(self, &self.rules);
+        let mut found = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (reference, family) in self.references_of(id)? {
+            if reference.kind != EdgeKind::Calls || !fields.contains(&reference.name) {
+                continue;
+            }
+            let named = self.candidates(&reference.name, &family)?;
+            if !matches!(
+                resolver.resolve(&reference, &family, &named)?,
+                Resolution::Unresolved
+            ) {
+                continue;
+            }
+            let Some(ThroughField::Ambiguous(stored)) =
+                resolver.through_field(&reference, &family)?
+            else {
+                continue;
+            };
+            if stored.len() > max {
+                continue;
+            }
+            let origin = format!(
+                "{FUNCTION_POINTER}, one of {} functions stored in {}",
+                stored.len(),
+                reference.name
+            );
+            for target in stored {
+                if target.id != *id && seen.insert(target.id.0.clone()) {
+                    let edge = Edge {
+                        origin: Some(origin.clone()),
+                        ..inferred_edge(id, &target.id, EdgeKind::Calls)
+                    };
+                    found.push((edge, target));
+                }
+            }
+        }
+        Ok(found)
+    }
+
     fn unlinked_references(&self, id: &NodeId) -> ctxgraph_core::Result<Vec<UnlinkedReference>> {
         let mut resolver = Resolver::new(self, &self.rules);
         let mut candidates: HashMap<(String, String), Vec<Candidate>> = HashMap::new();
@@ -2211,8 +2424,8 @@ impl GraphStore for SqliteGraphStore {
                 }
                 Resolution::Unresolved => match resolver.through_field(&reference, &key.1)? {
                     Some(ThroughField::Targets(_)) => continue,
-                    Some(ThroughField::Ambiguous(candidates)) => Unlinked::Ambiguous {
-                        candidates,
+                    Some(ThroughField::Ambiguous(stored)) => Unlinked::Ambiguous {
+                        candidates: stored.len(),
                         reason: Ambiguity::TooManyStored,
                     },
                     None => resolver.why_unresolved(&reference, &key.1, !named.is_empty())?,
@@ -2441,6 +2654,7 @@ impl GraphStore for SqliteGraphStore {
         state: &str,
         graph: &FileGraph,
     ) -> ctxgraph_core::Result<()> {
+        self.written();
         let tx = self.conn.unchecked_transaction().map_err(storage_error)?;
         let path = enrichment_path(enricher);
         tx.execute("DELETE FROM files WHERE path = ?1", [&path])
@@ -2456,6 +2670,7 @@ impl GraphStore for SqliteGraphStore {
     }
 
     fn remove_enrichment(&self, enricher: &str) -> ctxgraph_core::Result<()> {
+        self.written();
         self.conn
             .execute(
                 "DELETE FROM files WHERE path = ?1 AND kind = ?2",
@@ -2492,8 +2707,9 @@ fn insert_fields(
     let mut insert_registration = tx
         .prepare_cached(
             "INSERT INTO registrations (file_id, src, line, struct_type, object, field, idx,
-                                        value_name, value_qualifier, value_object, value_field)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                        value_name, value_qualifier, value_object, value_field,
+                                        value_param)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )
         .map_err(storage_error)?;
     for registration in &graph.registrations {
@@ -2511,6 +2727,31 @@ fn insert_fields(
                 columns.value_qualifier,
                 columns.value_object,
                 columns.value_field,
+                columns.value_param,
+            ])
+            .map_err(storage_error)?;
+    }
+    let mut insert_argument = tx
+        .prepare_cached(
+            "INSERT INTO call_arguments (file_id, src, line, callee, receiver, qualifier, idx,
+                                         value_name, value_qualifier, value_param)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )
+        .map_err(storage_error)?;
+    for argument in &graph.call_arguments {
+        let (value_name, value_qualifier, value_param) = value_columns(&argument.value);
+        insert_argument
+            .execute(params![
+                file_id,
+                argument.call.from.0,
+                argument.call.line,
+                argument.call.name,
+                argument.call.receiver.name(),
+                argument.call.qualifier,
+                argument.index,
+                value_name,
+                value_qualifier,
+                value_param,
             ])
             .map_err(storage_error)?;
     }

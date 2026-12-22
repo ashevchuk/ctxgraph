@@ -42,9 +42,9 @@ use std::sync::OnceLock;
 
 use crate::retained::RetainedTrees;
 use ctxgraph_core::graph::{
-    ANY_EXTENSION, Binding, CALL_STEP, Confidence, DynamicCall, DynamicForm, ELEMENT_STEP,
-    ENCLOSING_FIELD, Edge, EdgeKind, FileGraph, KEY_STEP, Node, NodeId, NodeKind, Receiver,
-    Reference, Span, TypeOf, TypeOfKind, VALUE_STEP,
+    ANY_EXTENSION, Binding, CALL_STEP, CallArgument, Confidence, DynamicCall, DynamicForm,
+    ELEMENT_STEP, ENCLOSING_FIELD, Edge, EdgeKind, FileGraph, KEY_STEP, Node, NodeId, NodeKind,
+    Receiver, Reference, RegisteredValue, Span, TypeOf, TypeOfKind, VALUE_STEP,
 };
 use ctxgraph_core::traits::Extractor;
 use ctxgraph_core::{Error, Result};
@@ -401,6 +401,7 @@ struct Facts {
     type_of: Vec<TypeOfCapture>,
     slots: Vec<ctxgraph_core::graph::FieldSlot>,
     registrations: Vec<fields::RegistrationCapture>,
+    arguments: Vec<fields::ArgumentCapture>,
 }
 
 /// A variable or parameter and the range in which its name means it.
@@ -448,6 +449,8 @@ struct RefCapture {
     /// The parser left an error beside the name (C++ `x.operator<<(v)` read
     /// as a call of `x`), so the name may not be what is called.
     misparsed: bool,
+    /// Arguments of a call that may name functions, by position.
+    arguments: Vec<(u32, RegisteredValue)>,
 }
 
 impl Extractor for QueryExtractor {
@@ -607,6 +610,20 @@ impl QueryExtractor {
         for reference in &mut references {
             expand_aliases(reference, &aliases, &module_aliases);
         }
+        let mut arguments: HashMap<usize, Vec<(u32, RegisteredValue)>> = HashMap::new();
+        for argument in facts.arguments {
+            arguments
+                .entry(argument.call)
+                .or_default()
+                .push((argument.index, argument.value));
+        }
+        for reference in &mut references {
+            if reference.kind == EdgeKind::Calls
+                && let Some(found) = arguments.remove(&reference.range.0)
+            {
+                reference.arguments = found;
+            }
+        }
         drop_shadowed(&mut references, &facts.shadows, &definitions);
         drop_type_parameters(&local_types, &mut facts.bindings, &mut facts.type_of);
         Captures {
@@ -646,6 +663,10 @@ impl QueryExtractor {
         } else if has_capture(found, names, fields::REGISTER) {
             let registrations = fields::read_registrations(self, found, names, source);
             facts.registrations.extend(registrations);
+        } else if has_capture(found, names, fields::ARGUMENTS) {
+            facts
+                .arguments
+                .extend(fields::read_arguments(found, names, source));
         } else {
             return false;
         }
@@ -791,6 +812,7 @@ impl QueryExtractor {
             line: found.node.start_position().row as u64 + 1,
             dynamic: None,
             misparsed: has_error_child(found.node),
+            arguments: Vec::new(),
         })
     }
 
@@ -1854,6 +1876,7 @@ fn read_dynamic_call<'tree>(
         line: call.start_position().row as u64 + 1,
         dynamic: Some((form, key)),
         misparsed: false,
+        arguments: Vec::new(),
     })
 }
 
@@ -2343,6 +2366,20 @@ impl<'a> Builder<'a> {
                 .as_deref()
                 .and_then(|object| object.split('.').next());
             let scope = innermost.map_or("", |i| self.qualified[i].as_str());
+            for (index, value) in reference.arguments.iter().cloned() {
+                graph.call_arguments.push(CallArgument {
+                    call: Reference {
+                        from: from.clone(),
+                        name: reference.name.clone(),
+                        kind: reference.kind.clone(),
+                        receiver: reference.receiver,
+                        qualifier: reference.qualifier.clone(),
+                        line: reference.line,
+                    },
+                    index,
+                    value,
+                });
+            }
             let per_line = matches!(
                 reference.receiver,
                 Receiver::Value | Receiver::ValueOrModule

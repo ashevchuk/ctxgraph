@@ -494,6 +494,10 @@ pub fn graph_neighbors(
 }
 
 pub fn graph_path(setup: &Setup, from: &str, to: &str, options: &PathOptions) -> Result<String> {
+    let options = &PathOptions {
+        max_fanout: setup.resolved.config.graph.max_path_fanout,
+        ..options.clone()
+    };
     fresh_answer(setup, |store| {
         let start = resolve_node(store, from)?;
         let goal = resolve_node(store, to)?;

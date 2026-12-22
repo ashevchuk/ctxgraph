@@ -113,6 +113,15 @@ pub trait GraphStore: Send {
     /// what each call is made on.
     fn unlinked_references(&self, id: &NodeId) -> Result<Vec<UnlinkedReference>>;
 
+    /// Calls made by `id` through a field that holds more functions than a
+    /// reference may link to, as edges to every function stored when they
+    /// are at most `max`; path searches pass through them (design 5.16).
+    /// A store without fields has none.
+    fn fanout_neighbors(&self, id: &NodeId, max: usize) -> Result<Vec<(Edge, Node)>> {
+        let _ = (id, max);
+        Ok(Vec::new())
+    }
+
     fn stats(&self) -> Result<GraphStats>;
 
     /// A summary with at most `limit` entries per list.

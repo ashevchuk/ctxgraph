@@ -238,6 +238,24 @@ CREATE INDEX registrations_file ON registrations(file_id);
     r"
 ALTER TABLE files ADD COLUMN generated INTEGER NOT NULL DEFAULT 0;
 ",
+    r"
+ALTER TABLE registrations ADD COLUMN value_param INTEGER;
+CREATE TABLE call_arguments (
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    src TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    callee TEXT NOT NULL,
+    receiver TEXT NOT NULL,
+    qualifier TEXT,
+    idx INTEGER NOT NULL,
+    value_name TEXT,
+    value_qualifier TEXT,
+    value_param INTEGER
+);
+CREATE INDEX call_arguments_callee ON call_arguments(callee, idx);
+CREATE INDEX call_arguments_file ON call_arguments(file_id);
+CREATE INDEX registrations_field ON registrations(field);
+",
 ];
 
 /// Schema version this build writes.

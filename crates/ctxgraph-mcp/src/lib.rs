@@ -324,7 +324,8 @@ value (uses), imports, contains or inherits (out) and what does that to it (in).
 
     #[tool(
         description = "Shortest chain of edges from one definition to another, e.g. how a \
-handler reaches a database call."
+handler reaches a database call. It passes a C or C++ call through a field holding many \
+callbacks and marks that step as one of them."
     )]
     async fn graph_path(
         &self,

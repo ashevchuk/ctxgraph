@@ -370,6 +370,8 @@ pub struct FileGraph {
     pub field_slots: Vec<FieldSlot>,
     /// Functions and fields stored in fields (C and C++ function pointers).
     pub registrations: Vec<Registration>,
+    /// Arguments of calls that may name functions (C and C++).
+    pub call_arguments: Vec<CallArgument>,
 }
 
 /// A field of a struct or class body, by its place among the fields.
@@ -422,6 +424,22 @@ pub enum RegisteredValue {
     },
     /// What a field of another object path holds (`a->f = b->g`).
     Field { object: String, field: String },
+    /// A parameter of the function it is written in, by position: what its
+    /// callers pass there (`timer->timer_cb = timer_xcb`).
+    Parameter { index: u32 },
+}
+
+/// A value passed to a call that may name a function: a name, `&name` or a
+/// qualified name. Kept for C and C++, whose callbacks reach fields through
+/// parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallArgument {
+    /// The call, as its reference was written at this place.
+    pub call: Reference,
+    /// Position among the call's arguments, from 0.
+    pub index: u32,
+    /// A function by name, or a parameter of the calling function.
+    pub value: RegisteredValue,
 }
 
 /// A call whose callee no name tells: of a variable, of a computed member
@@ -1062,6 +1080,10 @@ pub const DEFAULT_REFERENCE_SCOPES: [ReferenceScope; 3] = [
     ReferenceScope::Project,
 ];
 pub const DEFAULT_MAX_REFERENCE_CANDIDATES: usize = 3;
+
+/// Most functions a call through a field may hold for a path search to
+/// pass through it (design 5.16).
+pub const DEFAULT_MAX_PATH_FANOUT: usize = 50;
 /// The name of a JavaScript or TypeScript constructor's method node.
 const JS_CONSTRUCTOR: &str = "constructor";
 

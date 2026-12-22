@@ -1266,7 +1266,7 @@ of guessed or left out. The shapes come from spannercg (MIT;
   registered by passing it to another function (`set_handler(obj,
   on_click)`, the common shape in embedded C libraries) is a `uses` edge
   (below), not a call.
-- **Callbacks stored through a parameter (planned, not built).** A
+- **Callbacks stored through a parameter.** A
   library function often stores the callback it was given:
   `lv_timer_create(cb, ...)` does `timer->timer_cb = timer_xcb`, where
   `timer_xcb` is its parameter, so the functions in that field are the
@@ -1295,10 +1295,18 @@ of guessed or left out. The shapes come from spannercg (MIT;
   with the exact count (`30 functions stored in that field`). `graph path`
   alone may pass through such a call, up to `graph.max_path_fanout`
   (default 50) stored functions, and marks the step as one of several
-  (`calls (one of 30 functions stored in timer_cb)`), so a path through a
-  dispatcher is found and read as one possibility among many. Above that
-  limit the path search does not pass, and the break report lists the
-  call as today.
+  (`calls (inferred by function-pointer, one of 29 functions stored in
+  timer_cb)`), so a path through a dispatcher is found and read as one
+  possibility among many. Above that limit the path search does not pass,
+  and the break report lists the call as today. The search asks
+  `GraphStore::fanout_neighbors` of each node it reaches while following
+  calls outward; one indexed query first tells whether the node calls a
+  name some field carries, and the registrations by field are built once
+  per store and shared by its resolvers until the database changes. A
+  search that passes a dispatcher reaches far more definitions, so it
+  takes longer: genset-ctl's `lv_timer_handler` to
+  `lvgl_port_flush_callback` takes about 3 s in a release build against
+  about 0.1 s without passing.
 
   Not covered at first: callbacks kept in Python or JavaScript attributes
   (`self.cb = cb`), arguments built by expressions (`cond ? f : g`, casts

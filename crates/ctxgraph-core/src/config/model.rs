@@ -8,8 +8,8 @@ use toml::Table;
 
 use crate::event::{Action, Budget, OutlineFallback};
 use crate::graph::{
-    BUILTIN_LIBRARY_METHODS, DEFAULT_MAX_REFERENCE_CANDIDATES, DEFAULT_REFERENCE_SCOPES,
-    ReferenceRules, ReferenceScope, library_methods,
+    BUILTIN_LIBRARY_METHODS, DEFAULT_MAX_PATH_FANOUT, DEFAULT_MAX_REFERENCE_CANDIDATES,
+    DEFAULT_REFERENCE_SCOPES, ReferenceRules, ReferenceScope, library_methods,
 };
 use crate::signal::Severity;
 
@@ -485,6 +485,9 @@ pub struct GraphConfig {
     /// More definitions than this in the deciding scope leave a reference
     /// ambiguous, without edges.
     pub max_reference_candidates: usize,
+    /// Most functions a call through a field may hold for `graph path` to
+    /// pass through it; other answers keep `max_reference_candidates`.
+    pub max_path_fanout: usize,
     /// Method names that usually belong to a library type; called on a value
     /// of unknown type they are not linked to the project's definitions.
     /// `builtin` stands for the built-in list, which is spelled out only
@@ -549,6 +552,7 @@ impl Default for GraphConfig {
             max_mention_lines: DEFAULT_MAX_MENTION_LINES,
             reference_scopes: DEFAULT_REFERENCE_SCOPES.to_vec(),
             max_reference_candidates: DEFAULT_MAX_REFERENCE_CANDIDATES,
+            max_path_fanout: DEFAULT_MAX_PATH_FANOUT,
             library_methods: BTreeSet::from([BUILTIN_LIBRARY_METHODS.to_owned()]),
             community_detector: "louvain".to_owned(),
             enrichers: Vec::new(),

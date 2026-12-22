@@ -1072,6 +1072,108 @@ fn an_outline_leaves_out_prototypes_defined_in_the_same_file() {
     );
 }
 
+/// `timer.c` stores the callback `timer_create` is given; `timer_exec`
+/// calls it. `callbacks` functions are each passed by a call of
+/// `timer_create`, directly or through wrappers.
+fn write_timer_project(env: &Env, callbacks: &[&str]) {
+    write_project_file(
+        env,
+        "timer.c",
+        "struct timer { void (*cb)(int); };\n\
+         void timer_create(void (*xcb)(int)) { struct timer *t = alloc(); t->cb = xcb; }\n\
+         void timer_exec(struct timer *t) { t->cb(1); }\n\
+         void every(void (*f)(int)) { timer_create(f); }\n\
+         void twice(void (*g)(int)) { every(g); }\n\
+         void thrice(void (*h)(int)) { twice(h); }\n",
+    );
+    let mut app = String::new();
+    for name in callbacks {
+        let _ = writeln!(app, "void {name}(int x) {{}}");
+    }
+    app.push_str("void start(void) {\n");
+    for name in callbacks {
+        let _ = writeln!(app, "    timer_create({name});");
+    }
+    app.push_str("}\n");
+    write_project_file(env, "app.c", &app);
+}
+
+#[test]
+fn a_callback_stored_through_a_parameter_links_from_the_call_of_its_field() {
+    let env = Env::new();
+    write_timer_project(&env, &["on_tick"]);
+    write_project_file(
+        &env,
+        "more.c",
+        "void on_wrapped(int x) {}\nvoid on_deep(int x) {}\nvoid on_deeper(int x) {}\n\
+         void wire(void) { every(&on_wrapped); twice(on_deep); thrice(on_deeper); }\n",
+    );
+    env.run(&["index"]);
+    let exec = env.run(&[
+        "graph",
+        "neighbors",
+        "timer_exec",
+        "--direction",
+        "out",
+        "--kind",
+        "calls",
+    ]);
+    assert_eq!(
+        exec,
+        "function timer_exec  timer.c:3-3\n  \
+         -> calls (inferred by function-pointer) function on_tick  app.c:1-1\n  \
+         -> calls (inferred by function-pointer) function on_wrapped  more.c:1-1\n  \
+         -> calls (inferred by function-pointer) function on_deep  more.c:2-2\n"
+    );
+    // thrice passes its callback on three steps from where it is stored.
+    let deeper = env.run(&["graph", "neighbors", "on_deeper", "--direction", "in"]);
+    assert!(!deeper.contains("timer_exec"), "{deeper}");
+    let tick = env.run(&["graph", "neighbors", "on_tick", "--direction", "in"]);
+    assert!(
+        tick.contains("<- calls (inferred by function-pointer) function timer_exec  timer.c:3-3"),
+        "{tick}"
+    );
+}
+
+#[test]
+fn only_a_path_passes_a_call_through_a_field_holding_many_callbacks() {
+    let env = Env::new();
+    write_timer_project(&env, &["cb_a", "cb_b", "cb_c", "cb_d"]);
+    write_project_file(
+        &env,
+        "loop.c",
+        "void run(struct timer *t) { timer_exec(t); }\n",
+    );
+    env.run(&["index"]);
+    let exec = env.run(&["graph", "neighbors", "timer_exec", "--direction", "out"]);
+    assert!(
+        exec.contains("-> calls cb: ambiguous, 4 functions stored in that field (more than 3)"),
+        "{exec}"
+    );
+    assert_eq!(
+        env.run(&["graph", "path", "run", "cb_c"]),
+        "function run  loop.c:1-1\n  \
+         --calls (inferred)-->\n\
+         function timer_exec  timer.c:3-3\n  \
+         --calls (inferred by function-pointer, one of 4 functions stored in cb)-->\n\
+         function cb_c  app.c:3-3\n"
+    );
+
+    std::fs::write(
+        env.project.join(".ctxgraph.toml"),
+        "[graph]\nmax_path_fanout = 3\n",
+    )
+    .unwrap();
+    let refused = env.run(&["graph", "path", "run", "cb_c"]);
+    assert!(refused.starts_with("No path from run to cb_c"), "{refused}");
+    assert!(
+        refused.contains(
+            "cb in timer_exec: ambiguous, 4 functions stored in that field (more than 3)"
+        ),
+        "{refused}"
+    );
+}
+
 #[test]
 fn a_path_cut_at_the_step_limit_says_a_longer_one_may_exist() {
     let env = Env::new();

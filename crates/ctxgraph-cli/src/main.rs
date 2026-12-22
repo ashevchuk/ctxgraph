@@ -244,7 +244,9 @@ enum GraphCommand {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
-    /// Shortest chain of edges from one definition to another.
+    /// Shortest chain of edges from one definition to another. It passes a
+    /// C or C++ call through a field holding many callbacks and marks that
+    /// step as one of them.
     Path {
         from: String,
         to: String,

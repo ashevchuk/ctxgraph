@@ -151,6 +151,9 @@ impl GraphStore for CountingStore {
     fn remove_enrichment(&self, enricher: &str) -> Result<()> {
         self.inner.remove_enrichment(enricher)
     }
+    fn fanout_neighbors(&self, id: &NodeId, max: usize) -> Result<Vec<(Edge, Node)>> {
+        self.inner.fanout_neighbors(id, max)
+    }
 }
 
 /// Wraps a built-in extractor to slow it down or change its version.
@@ -1832,11 +1835,89 @@ fn fields_of(language: &str, path: &str, source: &str) -> (Vec<String>, Vec<Stri
                     qualifier: None,
                 } => name.clone(),
                 RegisteredValue::Field { object, field } => format!("({object}).{field}"),
+                RegisteredValue::Parameter { index } => format!("parameter {index}"),
             };
             format!("{target} = {value} L{} in {}", r.line, r.from.0)
         })
         .collect();
     (slots, registrations)
+}
+
+/// The call arguments of `source` that may name functions.
+fn arguments_of(language: &str, path: &str, source: &str) -> Vec<String> {
+    use ctxgraph_core::graph::RegisteredValue;
+    let graph = builtin(language)
+        .unwrap()
+        .unwrap()
+        .extract(Path::new(path), source.as_bytes())
+        .unwrap();
+    graph
+        .call_arguments
+        .iter()
+        .map(|a| {
+            let value = match &a.value {
+                RegisteredValue::Function {
+                    name,
+                    qualifier: Some(q),
+                } => format!("{q}::{name}"),
+                RegisteredValue::Function {
+                    name,
+                    qualifier: None,
+                } => name.clone(),
+                RegisteredValue::Parameter { index } => format!("parameter {index}"),
+                RegisteredValue::Field { object, field } => format!("({object}).{field}"),
+            };
+            format!(
+                "{}#{} = {value} L{} in {}",
+                a.call.name, a.index, a.call.line, a.call.from.0
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn callbacks_passed_on_are_call_arguments_and_parameters_stored_are_registrations() {
+    let c = "\
+struct timer { void (*cb)(int); int period; };
+void timer_create(int period, void (*xcb)(int)) {
+    struct timer *t = alloc();
+    t->cb = xcb;
+}
+void every(void (*f)(int)) { timer_create(10, f); }
+void tick(int x) {}
+void start(void) {
+    timer_create(5, tick);
+    timer_create(5, &tick);
+    every(tick);
+    log_value(5 + 1, \"text\");
+}
+";
+    let (_, registrations) = fields_of("c", "t.c", c);
+    assert_eq!(
+        registrations,
+        ["(t).cb = parameter 1 L4 in t.c#timer_create"]
+    );
+    assert_eq!(
+        arguments_of("c", "t.c", c),
+        [
+            "timer_create#1 = parameter 0 L6 in t.c#every",
+            "timer_create#1 = tick L9 in t.c#start",
+            "timer_create#1 = tick L10 in t.c#start",
+            "every#0 = tick L11 in t.c#start",
+        ]
+    );
+    let cpp = "\
+struct View { static void draw(int); };
+void schedule(void (*f)(int));
+void boot() { schedule(&View::draw); schedule(app::redraw); }
+";
+    assert_eq!(
+        arguments_of("cpp", "v.cpp", cpp),
+        [
+            "schedule#0 = View::draw L3 in v.cpp#boot",
+            "schedule#0 = app::redraw L3 in v.cpp#boot",
+        ]
+    );
 }
 
 #[test]
@@ -2076,4 +2157,53 @@ function f(cb: () => void, opt?: () => void) {
         references_in("typescript", "a.ts", typescript, &EdgeKind::Calls),
         ["make - name", "helper - name", "map - value_or_module"]
     );
+}
+
+fn stored_callbacks(store: &SqliteGraphStore) -> Vec<String> {
+    let exec = store.find_by_name("timer_exec", 1).unwrap().remove(0);
+    let mut names: Vec<String> = store
+        .neighbors(&exec.id, Direction::Outgoing, &[EdgeKind::Calls])
+        .unwrap()
+        .into_iter()
+        .map(|(_, node)| node.name)
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn callbacks_stored_through_a_parameter_follow_writes_from_any_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("timer.c"),
+        "struct timer { void (*cb)(int); };\n\
+         void timer_create(void (*xcb)(int)) { struct timer *t = alloc(); t->cb = xcb; }\n\
+         void timer_exec(struct timer *t) { t->cb(1); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app.c"),
+        "void tick(int x) {}\nvoid start(void) { timer_create(tick); }\n",
+    )
+    .unwrap();
+    let db = dir.path().join("graph.sqlite");
+    let writer = SqliteGraphStore::open(&db, &StoreOptions::default()).unwrap();
+    let reader = SqliteGraphStore::open(&db, &StoreOptions::default()).unwrap();
+    let indexer = Indexer::new(&root, &writer, extractors(), OPTIONS);
+    indexer.run(&mut |_| {}).unwrap();
+    assert_eq!(stored_callbacks(&reader), ["tick"]);
+    assert_eq!(stored_callbacks(&writer), ["tick"]);
+
+    // A new registration changes what the field holds, which each store
+    // must see whichever connection wrote it.
+    std::fs::write(
+        root.join("set.c"),
+        "void tock(int x) {}\nvoid set(struct timer *t) { t->cb = tock; }\n",
+    )
+    .unwrap();
+    indexer.run(&mut |_| {}).unwrap();
+    assert_eq!(stored_callbacks(&reader), ["tick", "tock"]);
+    assert_eq!(stored_callbacks(&writer), ["tick", "tock"]);
 }

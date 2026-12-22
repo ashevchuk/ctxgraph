@@ -7,7 +7,9 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
 use ctxgraph_core::Result;
-use ctxgraph_core::graph::{Direction, Edge, EdgeKind, GraphOverview, Node, NodeId, NodeKind};
+use ctxgraph_core::graph::{
+    DEFAULT_MAX_PATH_FANOUT, Direction, Edge, EdgeKind, GraphOverview, Node, NodeId, NodeKind,
+};
 use ctxgraph_core::traits::GraphStore;
 use petgraph::graph::{DiGraph, NodeIndex};
 
@@ -37,6 +39,9 @@ pub struct PathOptions {
     pub max_depth: usize,
     /// Most nodes loaded before the search gives up.
     pub max_nodes: usize,
+    /// Most functions a call through a field may hold for the search to
+    /// pass through it to each of them; 0 passes none (design 5.16).
+    pub max_fanout: usize,
 }
 
 /// What a path search found.
@@ -61,6 +66,7 @@ impl Default for PathOptions {
             kinds: Vec::new(),
             max_depth: 6,
             max_nodes: 10_000,
+            max_fanout: DEFAULT_MAX_PATH_FANOUT,
         }
     }
 }
@@ -189,10 +195,15 @@ impl<'a> GraphQueries<'a> {
                 break;
             }
             let id = graph[current].id.clone();
-            for (edge, neighbor) in self
+            let mut adjacent = self
                 .store
-                .neighbors(&id, options.direction, &options.kinds)?
-            {
+                .neighbors(&id, options.direction, &options.kinds)?;
+            let follows_calls = options.direction != Direction::Incoming
+                && (options.kinds.is_empty() || options.kinds.contains(&EdgeKind::Calls));
+            if follows_calls && options.max_fanout > 0 {
+                adjacent.extend(self.store.fanout_neighbors(&id, options.max_fanout)?);
+            }
+            for (edge, neighbor) in adjacent {
                 let neighbor_id = neighbor.id.clone();
                 let next = *index.entry(neighbor_id.clone()).or_insert_with(|| {
                     let added = graph.add_node(neighbor);
