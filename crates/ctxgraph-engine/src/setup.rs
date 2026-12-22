@@ -17,7 +17,7 @@ use ctxgraph_graph::index::{
     update_or_queue,
 };
 use ctxgraph_graph::lock::{LockFiles, Progress};
-use ctxgraph_graph::query::{GraphQueries, OutlineEntry};
+use ctxgraph_graph::query::OutlineEntry;
 use ctxgraph_store::{
     SqliteGraphStore, SqliteOutputStore, StoreOptions, checkpoint, checkpoint_due,
 };
@@ -183,7 +183,7 @@ impl GraphLookup for ProjectGraph {
             // the file, so it is read as one the graph does not know.
             return Ok(None);
         }
-        let entries = GraphQueries::new(&store).outline(&relative)?;
+        let entries = crate::ops::file_outline(&store, &relative)?;
         Ok((!entries.is_empty()).then_some(entries))
     }
 

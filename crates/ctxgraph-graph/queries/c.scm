@@ -13,6 +13,14 @@
 (preproc_function_def
   name: (identifier) @name) @definition.macro
 
+; `uint32_t LV_ATTR name(void) { ... }` after another definition: the
+; parser ends a declaration after the attribute macro and reads the name
+; as the type of a definition whose declarator is the parameter list.
+(translation_unit
+  (function_definition
+    type: (type_identifier) @name
+    declarator: (parenthesized_declarator)) @definition.function)
+
 ; Every mention of a type. The extractor leaves out names that are being
 ; defined, declared without a body or already a more specific reference.
 (type_identifier) @name @reference.type

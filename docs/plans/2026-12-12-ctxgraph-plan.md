@@ -8,7 +8,7 @@ change the design. A change of design goes into the design document first.
 Each step lists what it produces and the check that marks it done. A step is
 done only when its check has been run and passed.
 
-## Status (2026-12-18)
+## Status (2026-12-22)
 
 Phases 1 to 6 are done: their checks were run, and CI builds and tests on
 Linux, macOS and Windows. The latency budgets hold with the database in
@@ -37,6 +37,7 @@ Phase 7:
 | Calls of local variables and parameters not linked to functions of their name | 5.4 | done |
 | Built-in types, modules imported under another name, what collections hold, locals by line | 5.4 | done |
 | Names imported under another name, constructors as methods, maps and enumerations in loops | 5.4 | done |
+| Where the graph stops knowing: stale places, where a path breaks, calls through function pointers, generated files | 5.16 | done |
 | Latency budgets measured on a disk | 5.11 | open: on NVMe a 1 MB trim in a hook's own process (70.4 ms, budget 50 ms) and a single-file update through the daemon (21.6 ms, budget 20 ms) |
 | Hosts Codex and Gemini CLI; languages Java, Perl, shell | none yet | postponed until the existing parts hold up on real projects and sessions |
 

@@ -1186,6 +1186,33 @@ app::Flag::operator int() const { return 1; }
 }
 
 #[test]
+fn a_c_function_with_an_attribute_macro_before_its_name_is_a_definition() {
+    let source = "\
+void init(void)
+{
+}
+
+uint32_t LV_ATTRIBUTE_TIMER_HANDLER lv_timer_handler(void)
+{
+    trace(\"begin\");
+    FOREACH(item) { visit(item); }
+}
+";
+    let (definitions, references) = extracted("c", "a.c", source);
+    assert_eq!(definitions, ["function init", "function lv_timer_handler"]);
+    // A macro opening a block parses as a nested definition and is not one.
+    assert_eq!(
+        references,
+        [
+            "calls trace",
+            "references FOREACH",
+            "calls visit",
+            "uses item"
+        ]
+    );
+}
+
+#[test]
 fn c_types_and_macros() {
     let source = "\
 #define MAX(a, b) ((a) > (b) ? (a) : (b))

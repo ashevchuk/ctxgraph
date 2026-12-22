@@ -1053,6 +1053,59 @@ fn graph_commands_answer_from_the_index() {
 }
 
 #[test]
+fn an_outline_leaves_out_prototypes_defined_in_the_same_file() {
+    let env = Env::new();
+    write_project_file(&env, "api.h", "void open_it(void);\n");
+    write_project_file(
+        &env,
+        "obj.c",
+        "static void draw(int x);\nvoid shown(void);\n\nstatic void draw(int x) {}\nvoid open_it(void) { draw(1); }\n",
+    );
+    env.run(&["index"]);
+    assert_eq!(
+        env.run(&["graph", "outline", "obj.c"]),
+        "L2-2  function shown\nL4-4  function draw\nL5-5  function open_it\n"
+    );
+    assert_eq!(
+        env.run(&["graph", "outline", "api.h"]),
+        "L1-1  function open_it\n"
+    );
+}
+
+#[test]
+fn a_path_cut_at_the_step_limit_says_a_longer_one_may_exist() {
+    let env = Env::new();
+    write_project_file(
+        &env,
+        "chain.c",
+        "void d(void) {}\nvoid c(void) { d(); }\nvoid b(void) { c(); }\nvoid a(void) { b(); }\n",
+    );
+    env.run(&["index"]);
+    assert_eq!(
+        env.run(&["graph", "path", "a", "d", "--max-depth", "2"]),
+        "No path from a to d within 2 steps.\n\
+         Nodes 2 steps away were not searched further; a longer path may exist (raise the step \
+         limit, max depth).\n\
+         Every call in the 3 definitions the search reached is linked.\n"
+    );
+    let found = env.run(&["graph", "path", "a", "d", "--max-depth", "3"]);
+    assert!(found.starts_with("function a  chain.c:4-4\n"), "{found}");
+}
+
+#[test]
+fn a_path_from_a_function_known_only_by_its_declaration_says_so() {
+    let env = Env::new();
+    write_project_file(&env, "timer.h", "unsigned handler(void);\n");
+    write_project_file(&env, "flush.c", "void flush(void) {}\n");
+    env.run(&["index"]);
+    assert_eq!(
+        env.run(&["graph", "path", "handler", "flush"]),
+        "No path from handler to flush within 6 steps.\n\
+         Known only from a declaration, with no body to search: function handler  timer.h:1-1\n"
+    );
+}
+
+#[test]
 fn definitions_in_generated_files_are_listed_after_hand_written_ones() {
     let env = Env::new();
     write_project_file(&env, "a_moc.c", "void refresh(void) {}\n");

@@ -1,7 +1,7 @@
 //! Retrieval and graph operations shared by the CLI and the MCP server.
 //! Each returns the text to show; both front ends print it unchanged.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -15,7 +15,7 @@ use ctxgraph_core::traits::{GraphStore, OutputStore};
 use ctxgraph_core::{Error, Result};
 use ctxgraph_graph::community::{Part, parts};
 use ctxgraph_graph::index::{EditOutcome, relative_path};
-use ctxgraph_graph::query::{GraphQueries, PathOptions, PathSearch};
+use ctxgraph_graph::query::{GraphQueries, OutlineEntry, PathOptions, PathSearch};
 use ctxgraph_store::SqliteGraphStore;
 
 use crate::setup::Setup;
@@ -405,6 +405,27 @@ fn drop_defined_declarations(store: &SqliteGraphStore, found: &mut Vec<Node>) ->
     Ok(())
 }
 
+/// The outline of one file without the declarations defined in the same
+/// file: the definition's range is the one to read.
+pub(crate) fn file_outline(store: &SqliteGraphStore, relative: &Path) -> Result<Vec<OutlineEntry>> {
+    let mut entries = GraphQueries::new(store).outline(relative)?;
+    let ids: Vec<NodeId> = entries.iter().map(|e| e.node.id.clone()).collect();
+    let declared = store.declarations_among(&ids)?;
+    if declared.is_empty() {
+        return Ok(entries);
+    }
+    let defined: HashSet<(NodeKind, String)> = entries
+        .iter()
+        .filter(|e| !declared.contains(&e.node.id))
+        .map(|e| (e.node.kind.clone(), e.node.qualified_name.clone()))
+        .collect();
+    entries.retain(|e| {
+        !declared.contains(&e.node.id)
+            || !defined.contains(&(e.node.kind.clone(), e.node.qualified_name.clone()))
+    });
+    Ok(entries)
+}
+
 /// Nodes named `name` (or with that qualified name, or that id).
 pub fn graph_node(setup: &Setup, name: &str, limit: usize) -> Result<String> {
     fresh_answer(setup, |store| {
@@ -478,7 +499,11 @@ pub fn graph_path(setup: &Setup, from: &str, to: &str, options: &PathOptions) ->
         let goal = resolve_node(store, to)?;
         let mut answer = Answer::default();
         match GraphQueries::new(store).path_search(&start.id, &goal.id, options)? {
-            PathSearch::NotFound { reached, stopped } => {
+            PathSearch::NotFound {
+                reached,
+                stopped,
+                depth_cut,
+            } => {
                 // Neither end's lines are printed, but a stale file can be
                 // why the path is missing.
                 answer.files.insert(start.path.clone());
@@ -493,6 +518,13 @@ pub fn graph_path(setup: &Setup, from: &str, to: &str, options: &PathOptions) ->
                         answer.text,
                         "The search stopped after loading {} nodes.",
                         options.max_nodes
+                    );
+                } else if depth_cut {
+                    let _ = writeln!(
+                        answer.text,
+                        "Nodes {} steps away were not searched further; a longer path may \
+                         exist (raise the step limit, max depth).",
+                        options.max_depth
                     );
                 }
                 let follows_calls = options.direction != Direction::Incoming
@@ -589,6 +621,22 @@ fn write_breaks(
         }
     }
     breaks.sort_by_key(|(rank, nearness, _, reference, _)| (*rank, *nearness, reference.line));
+    // A start known only from its declaration has no calls to follow,
+    // which would otherwise read as every call being linked.
+    if let Some(start) = examined.first()
+        && store
+            .declarations_among(std::slice::from_ref(&start.id))?
+            .contains(&start.id)
+    {
+        let line = answer.describe(start);
+        let _ = writeln!(
+            answer.text,
+            "Known only from a declaration, with no body to search: {line}"
+        );
+        if examined.len() == 1 && breaks.is_empty() && counted.iter().all(|&n| n == 0) {
+            return Ok(());
+        }
+    }
     let scope = match (examined.len(), reached.len()) {
         (1, 1) => "the one definition the search reached".to_owned(),
         (examined, reached) if examined < reached => {
@@ -687,7 +735,7 @@ pub fn graph_outline(setup: &Setup, path: &Path) -> Result<String> {
     fresh_answer(setup, |store| {
         let mut answer = Answer::default();
         answer.files.insert(relative.clone());
-        let entries = GraphQueries::new(store).outline(&relative)?;
+        let entries = file_outline(store, &relative)?;
         if entries.is_empty() {
             let _ = writeln!(
                 answer.text,

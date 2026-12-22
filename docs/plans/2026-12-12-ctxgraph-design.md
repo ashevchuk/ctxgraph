@@ -267,7 +267,10 @@ interchangeable.
     manifest, return `Replace` through the host's output-replacement field.
   - Read of a whole file over the threshold: `Outline` action — return the
     file's symbol outline from the graph with line ranges, the manifest, and
-    the instruction to read ranges.
+    the instruction to read ranges. A declaration whose definition of the
+    same name and kind lies in the same file (a C `static` prototype) is
+    left out of an outline, here and in `graph outline`: the definition's
+    range is the one to read.
   - Edit/Write/MultiEdit: re-extract the touched file into the graph, then
     `Allow`.
 - `PreToolUse` hook: used only by `DenyRedirect` policies (off by default).
@@ -536,6 +539,17 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   (`operator bool`) are definitions. A variable built with arguments inside
   a function (`Database db(path);`) is not, although the grammar reads it as
   a function declaration.
+- A C function whose return type is followed by an attribute macro
+  (`uint32_t LV_ATTRIBUTE_TIMER_HANDLER lv_timer_handler(void) { ... }`)
+  is a definition of its name. After another definition the C grammar
+  ends a declaration `uint32_t LV_ATTRIBUTE_TIMER_HANDLER` with a missing
+  `;` and reads the name as the return type of a definition whose
+  declarator is the parameter list in parentheses. No valid C definition
+  has that shape, so at file level it is taken as the function; inside a
+  body a macro opening a block (`FOREACH(x) { ... }`) parses the same way
+  and is not. When a path search starts at a declaration with no
+  definition in the graph, the answer says there is no body to search,
+  instead of reporting every call linked.
 - Qualified names and type arguments (`a::b::make<int>`) are taken apart in
   the extractor, not spelled out in the query: the C++ query with three
   levels of qualifiers took 853 ms to compile, without them 79 ms. Every
@@ -1253,8 +1267,9 @@ of guessed or left out. The shapes come from spannercg (MIT;
   on_click)`, the common shape in embedded C libraries) is a `uses` edge
   (below), not a call.
 - **Where a path breaks.** When `graph path` finds no path, it says where
-  the search ended instead of only "No path": the calls in the
-  definitions it reached that link to nothing. Each carries its place and
+  the search ended instead of only "No path": whether nodes at the step
+  limit were left unsearched, so a longer path may exist, and the calls
+  in the definitions it reached that link to nothing. Each carries its place and
   why it is unlinked (`GraphStore::unlinked_references`), most telling
   first: a call through a field of a project type (a function pointer or a
   stored callback); a call on a value of a project type that has no such

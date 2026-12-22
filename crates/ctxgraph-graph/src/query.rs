@@ -43,12 +43,14 @@ pub struct PathOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathSearch {
     Found(Vec<PathStep>),
-    /// No path: the nodes the search reached, nearest first, and whether it
+    /// No path: the nodes the search reached, nearest first, whether it
     /// stopped at [`PathOptions::max_nodes`] instead of running out of
-    /// edges or depth.
+    /// edges or depth, and whether nodes at [`PathOptions::max_depth`] were
+    /// left unsearched.
     NotFound {
         reached: Vec<Node>,
         stopped: bool,
+        depth_cut: bool,
     },
 }
 
@@ -166,6 +168,7 @@ impl<'a> GraphQueries<'a> {
             return Ok(PathSearch::NotFound {
                 reached: Vec::new(),
                 stopped: false,
+                depth_cut: false,
             });
         };
         let mut graph: DiGraph<Node, Edge> = DiGraph::new();
@@ -176,8 +179,13 @@ impl<'a> GraphQueries<'a> {
 
         let mut frontier = VecDeque::from([(start_index, 0usize)]);
         let mut goal = (from == to).then_some(start_index);
+        let mut depth_cut = false;
         while let Some((current, depth)) = frontier.pop_front() {
-            if goal.is_some() || depth >= options.max_depth || index.len() >= options.max_nodes {
+            if goal.is_some() || index.len() >= options.max_nodes {
+                break;
+            }
+            if depth >= options.max_depth {
+                depth_cut = true;
                 break;
             }
             let id = graph[current].id.clone();
@@ -210,7 +218,11 @@ impl<'a> GraphQueries<'a> {
                 .iter()
                 .filter_map(|n| nodes[n.index()].take())
                 .collect();
-            PathSearch::NotFound { reached, stopped }
+            PathSearch::NotFound {
+                reached,
+                stopped,
+                depth_cut,
+            }
         };
         let Some(goal) = goal else {
             return Ok(not_found(graph));
