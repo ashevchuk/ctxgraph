@@ -568,8 +568,11 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   starting cold, genset-ctl's `lv_timer_handler` to
   `lvgl_port_flush_callback` resolved about 1150 nodes in 8.2 s in a debug
   build, with the kept results in 1.2 s; the search itself is the same.
-  The kept results grow at most to what the project's definitions take,
-  as for `file_links`. A bound on the nodes a path search loads was not
+  The engine opens a store for each answer, in the CLI and in the MCP
+  server alike, so the kept results last one answer and grow at most to
+  what the project's definitions take, as for `file_links`: the MCP server
+  on genset-ctl levels off at about 190 MiB after repeated paths,
+  communities and overviews. A bound on the nodes a path search loads was not
   the answer: it loaded about 1000 to 1800, each costing a cold
   resolution.
 - Graph algorithms (paths, neighborhoods, later communities) load the needed
