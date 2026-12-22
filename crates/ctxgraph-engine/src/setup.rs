@@ -13,7 +13,8 @@ use ctxgraph_core::{Error, Result};
 use ctxgraph_graph::builtin_spec;
 use ctxgraph_graph::index::relative_path;
 use ctxgraph_graph::index::{
-    EditOutcome, FileOutcome, IndexOptions, IndexReport, Indexer, index_project, update_or_queue,
+    EditOutcome, FileOutcome, IndexOptions, IndexReport, Indexer, content_hash, index_project,
+    update_or_queue,
 };
 use ctxgraph_graph::lock::{LockFiles, Progress};
 use ctxgraph_graph::query::{GraphQueries, OutlineEntry};
@@ -174,6 +175,13 @@ impl GraphLookup for ProjectGraph {
             return Ok(None);
         };
         let store = self.setup.open_graph_store()?;
+        if self.setup.changed_since_indexed(&store, &relative)?
+            && self.setup.file_changed(&self.registries, path)? == EditOutcome::Queued
+        {
+            // The graph's lines stay stale until the running indexer gets to
+            // the file, so it is read as one the graph does not know.
+            return Ok(None);
+        }
         let entries = GraphQueries::new(&store).outline(&relative)?;
         Ok((!entries.is_empty()).then_some(entries))
     }
@@ -455,6 +463,19 @@ impl Setup {
             return Ok(EditOutcome::Applied(FileOutcome::NotIndexed));
         }
         self.file_changed_with(extractors, &self.open_graph_store()?, path)
+    }
+
+    /// Whether the indexed file `relative` differs on disk from what was
+    /// extracted, or cannot be read there any more. A file the graph has no
+    /// record of has not changed since indexing.
+    pub fn changed_since_indexed(&self, store: &SqliteGraphStore, relative: &Path) -> Result<bool> {
+        let Some(record) = store.file(relative)? else {
+            return Ok(false);
+        };
+        // A file that cannot be read counts as changed: re-extracting it
+        // removes it when it is gone and reports any other error.
+        Ok(std::fs::read(self.project_root.join(relative))
+            .map_or(true, |source| content_hash(&source) != record.content_hash))
     }
 
     /// [`Self::file_changed`] with extractors and a store the caller keeps

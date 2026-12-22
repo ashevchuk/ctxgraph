@@ -1,7 +1,7 @@
 //! Retrieval and graph operations shared by the CLI and the MCP server.
 //! Each returns the text to show; both front ends print it unchanged.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -11,7 +11,7 @@ use ctxgraph_core::output::{LineRange, SearchMode, SearchQuery, SourceId};
 use ctxgraph_core::traits::{GraphStore, OutputStore};
 use ctxgraph_core::{Error, Result};
 use ctxgraph_graph::community::{Part, parts};
-use ctxgraph_graph::index::relative_path;
+use ctxgraph_graph::index::{EditOutcome, relative_path};
 use ctxgraph_graph::query::{GraphQueries, PathOptions};
 use ctxgraph_store::SqliteGraphStore;
 
@@ -25,6 +25,9 @@ const MIN_PART_FILES: usize = 3;
 const MAX_PART_DIRECTORIES: usize = 3;
 const MAX_PART_FILES: usize = 4;
 const MAX_PART_USES: usize = 3;
+/// Most times an answer is worked out again after re-indexing the files it
+/// named; a later answer can name further changed files.
+const MAX_REFRESH_ROUNDS: usize = 3;
 
 fn not_found(message: String) -> Error {
     Error::Other(message.into())
@@ -171,6 +174,108 @@ pub fn stats(setup: &Setup) -> Result<String> {
     Ok(out)
 }
 
+/// A graph answer and the indexed files whose lines it prints.
+#[derive(Default)]
+struct Answer {
+    text: String,
+    files: BTreeSet<PathBuf>,
+}
+
+impl Answer {
+    /// [`describe`], remembering the node's file.
+    fn describe(&mut self, node: &Node) -> String {
+        self.files.insert(node.path.clone());
+        describe(node)
+    }
+}
+
+/// Files an answer named that changed since indexing and were not
+/// re-indexed, with the reason.
+#[derive(Default)]
+struct StaleFiles {
+    queued: Vec<PathBuf>,
+    failed: Vec<(PathBuf, String)>,
+}
+
+/// Works out a graph answer, after first bringing up to date the files it
+/// names that changed since they were indexed (outside the agent's edits,
+/// such as a checkout), and says which files those were.
+fn fresh_answer(
+    setup: &Setup,
+    work: impl Fn(&SqliteGraphStore) -> Result<Answer>,
+) -> Result<String> {
+    let store = setup.open_graph_store()?;
+    let mut answer = work(&store)?;
+    let mut attempted = BTreeSet::new();
+    let mut reindexed = Vec::new();
+    let mut stale = StaleFiles::default();
+    let mut registries = None;
+    for _ in 0..MAX_REFRESH_ROUNDS {
+        let mut changed = Vec::new();
+        for file in &answer.files {
+            if !attempted.contains(file) && setup.changed_since_indexed(&store, file)? {
+                changed.push(file.clone());
+            }
+        }
+        if changed.is_empty() {
+            break;
+        }
+        let mut applied = false;
+        for file in changed {
+            attempted.insert(file.clone());
+            let outcome = match &registries {
+                Some(registries) => Ok(registries),
+                None => setup.registries().map(|built| &*registries.insert(built)),
+            }
+            .and_then(|registries| setup.file_changed(registries, &setup.project_root.join(&file)));
+            match outcome {
+                Ok(EditOutcome::Applied(_)) => {
+                    applied = true;
+                    reindexed.push(file);
+                }
+                Ok(EditOutcome::Queued) => stale.queued.push(file),
+                Err(err) => stale.failed.push((file, err.to_string())),
+            }
+        }
+        if !applied {
+            break;
+        }
+        answer = work(&store)?;
+    }
+    let mut out = indexing_note(setup)?;
+    if !reindexed.is_empty() {
+        let _ = writeln!(
+            out,
+            "Re-indexed first, changed since indexing: {}",
+            path_list(&reindexed)
+        );
+    }
+    if !stale.queued.is_empty() {
+        let _ = writeln!(
+            out,
+            "Changed since indexing, lines may be off (the running indexer re-indexes them): {}",
+            path_list(&stale.queued)
+        );
+    }
+    for (file, error) in &stale.failed {
+        let _ = writeln!(
+            out,
+            "Changed since indexing, lines may be off (re-indexing failed: {error}): {}",
+            file.display()
+        );
+    }
+    out.push_str(&answer.text);
+    Ok(out)
+}
+
+fn path_list(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Graph answers start with this while an indexer runs, so a partial graph
 /// is never taken for a complete one.
 fn indexing_note(setup: &Setup) -> Result<String> {
@@ -283,20 +388,22 @@ fn drop_defined_declarations(store: &SqliteGraphStore, found: &mut Vec<Node>) ->
 
 /// Nodes named `name` (or with that qualified name, or that id).
 pub fn graph_node(setup: &Setup, name: &str, limit: usize) -> Result<String> {
-    let store = setup.open_graph_store()?;
-    let mut out = indexing_note(setup)?;
-    let nodes = if name.contains('#') {
-        store.node(&NodeId(name.to_owned()))?.into_iter().collect()
-    } else {
-        store.find_by_name(name, limit.max(1))?
-    };
-    if nodes.is_empty() {
-        let _ = writeln!(out, "No node named {name}.");
-    }
-    for node in nodes {
-        let _ = writeln!(out, "{}", describe(&node));
-    }
-    Ok(out)
+    fresh_answer(setup, |store| {
+        let mut answer = Answer::default();
+        let nodes = if name.contains('#') {
+            store.node(&NodeId(name.to_owned()))?.into_iter().collect()
+        } else {
+            store.find_by_name(name, limit.max(1))?
+        };
+        if nodes.is_empty() {
+            let _ = writeln!(answer.text, "No node named {name}.");
+        }
+        for node in nodes {
+            let line = answer.describe(&node);
+            let _ = writeln!(answer.text, "{line}");
+        }
+        Ok(answer)
+    })
 }
 
 pub fn graph_neighbors(
@@ -306,135 +413,148 @@ pub fn graph_neighbors(
     kinds: &[EdgeKind],
     limit: usize,
 ) -> Result<String> {
-    let store = setup.open_graph_store()?;
-    let center = resolve_node(&store, node)?;
-    let mut out = indexing_note(setup)?;
-    let _ = writeln!(out, "{}", describe(&center));
-    let neighbors = GraphQueries::new(&store).neighbors(&center.id, direction, kinds)?;
-    if neighbors.is_empty() {
-        out.push_str("  (no neighbors)\n");
-    }
-    for (edge, other) in neighbors.iter().take(limit) {
-        let arrow = if edge.from == center.id { "->" } else { "<-" };
-        let _ = writeln!(
-            out,
-            "  {arrow} {} ({}) {}",
-            edge.kind,
-            provenance(edge),
-            describe(other)
-        );
-    }
-    if neighbors.len() > limit {
-        let _ = writeln!(out, "  … {} more", neighbors.len() - limit);
-    }
-    if direction != Direction::Incoming {
-        let max = setup.resolved.config.graph.max_reference_candidates;
-        for reference in store.ambiguous_references(&center.id)? {
-            if kinds.is_empty() || kinds.contains(&reference.kind) {
-                let reason = match reference.reason {
-                    Ambiguity::TooManyDefinitions => format!("more than {max}"),
-                    Ambiguity::LibraryMethod => {
-                        "called on a value, and library types have such a method too".to_owned()
-                    }
-                };
-                let _ = writeln!(
-                    out,
-                    "  -> {} {}: ambiguous, {} definitions of that name ({reason}); not linked",
-                    reference.kind, reference.name, reference.candidates
-                );
+    fresh_answer(setup, |store| {
+        let center = resolve_node(store, node)?;
+        let mut answer = Answer::default();
+        let line = answer.describe(&center);
+        let _ = writeln!(answer.text, "{line}");
+        let neighbors = GraphQueries::new(store).neighbors(&center.id, direction, kinds)?;
+        if neighbors.is_empty() {
+            answer.text.push_str("  (no neighbors)\n");
+        }
+        for (edge, other) in neighbors.iter().take(limit) {
+            let arrow = if edge.from == center.id { "->" } else { "<-" };
+            let other = answer.describe(other);
+            let _ = writeln!(
+                answer.text,
+                "  {arrow} {} ({}) {other}",
+                edge.kind,
+                provenance(edge)
+            );
+        }
+        if neighbors.len() > limit {
+            let _ = writeln!(answer.text, "  … {} more", neighbors.len() - limit);
+        }
+        if direction != Direction::Incoming {
+            let max = setup.resolved.config.graph.max_reference_candidates;
+            for reference in store.ambiguous_references(&center.id)? {
+                if kinds.is_empty() || kinds.contains(&reference.kind) {
+                    let reason = match reference.reason {
+                        Ambiguity::TooManyDefinitions => format!("more than {max}"),
+                        Ambiguity::LibraryMethod => {
+                            "called on a value, and library types have such a method too".to_owned()
+                        }
+                    };
+                    let _ = writeln!(
+                        answer.text,
+                        "  -> {} {}: ambiguous, {} definitions of that name ({reason}); not linked",
+                        reference.kind, reference.name, reference.candidates
+                    );
+                }
             }
         }
-    }
-    Ok(out)
+        Ok(answer)
+    })
 }
 
 pub fn graph_path(setup: &Setup, from: &str, to: &str, options: &PathOptions) -> Result<String> {
-    let store = setup.open_graph_store()?;
-    let start = resolve_node(&store, from)?;
-    let goal = resolve_node(&store, to)?;
-    let mut out = indexing_note(setup)?;
-    match GraphQueries::new(&store).path(&start.id, &goal.id, options)? {
-        None => {
-            let _ = writeln!(
-                out,
-                "No path from {} to {} within {} steps.",
-                start.qualified_name, goal.qualified_name, options.max_depth
-            );
-        }
-        Some(steps) => {
-            for step in steps {
-                if let Some(edge) = &step.via {
-                    let _ = writeln!(out, "  --{} ({})-->", edge.kind, provenance(edge));
+    fresh_answer(setup, |store| {
+        let start = resolve_node(store, from)?;
+        let goal = resolve_node(store, to)?;
+        let mut answer = Answer::default();
+        match GraphQueries::new(store).path(&start.id, &goal.id, options)? {
+            None => {
+                // Neither end's lines are printed, but a stale file can be
+                // why the path is missing.
+                answer.files.insert(start.path.clone());
+                answer.files.insert(goal.path.clone());
+                let _ = writeln!(
+                    answer.text,
+                    "No path from {} to {} within {} steps.",
+                    start.qualified_name, goal.qualified_name, options.max_depth
+                );
+            }
+            Some(steps) => {
+                for step in steps {
+                    if let Some(edge) = &step.via {
+                        let _ =
+                            writeln!(answer.text, "  --{} ({})-->", edge.kind, provenance(edge));
+                    }
+                    let line = answer.describe(&step.node);
+                    let _ = writeln!(answer.text, "{line}");
                 }
-                let _ = writeln!(out, "{}", describe(&step.node));
             }
         }
-    }
-    Ok(out)
+        Ok(answer)
+    })
 }
 
 /// Definitions of one file (absolute or relative to the project root).
 pub fn graph_outline(setup: &Setup, path: &Path) -> Result<String> {
     let relative = relative_path(&setup.project_root, path)
         .ok_or_else(|| not_found(format!("{} is outside the project", path.display())))?;
-    let store = setup.open_graph_store()?;
-    let entries = GraphQueries::new(&store).outline(&relative)?;
-    let mut out = indexing_note(setup)?;
-    if entries.is_empty() {
-        let _ = writeln!(
-            out,
-            "No definitions known for {}; is it indexed (ctxgraph index)?",
-            relative.display()
-        );
-    }
-    for entry in entries {
-        let span = &entry.node.span;
-        let _ = writeln!(
-            out,
-            "L{}-{}  {}{} {}",
-            span.start_line,
-            span.end_line,
-            "  ".repeat(entry.depth),
-            entry.node.kind,
-            entry.node.qualified_name
-        );
-    }
-    Ok(out)
+    fresh_answer(setup, |store| {
+        let mut answer = Answer::default();
+        answer.files.insert(relative.clone());
+        let entries = GraphQueries::new(store).outline(&relative)?;
+        if entries.is_empty() {
+            let _ = writeln!(
+                answer.text,
+                "No definitions known for {}; is it indexed (ctxgraph index)?",
+                relative.display()
+            );
+        }
+        for entry in entries {
+            let span = &entry.node.span;
+            let _ = writeln!(
+                answer.text,
+                "L{}-{}  {}{} {}",
+                span.start_line,
+                span.end_line,
+                "  ".repeat(entry.depth),
+                entry.node.kind,
+                entry.node.qualified_name
+            );
+        }
+        Ok(answer)
+    })
 }
 
 pub fn graph_overview(setup: &Setup, limit: usize) -> Result<String> {
-    let store = setup.open_graph_store()?;
-    let overview = GraphQueries::new(&store).overview(limit)?;
-    let mut out = indexing_note(setup)?;
-    let s = overview.stats;
-    let _ = writeln!(
-        out,
-        "{} files, {} nodes, {} edges, {} references",
-        s.files, s.nodes, s.edges, s.references
-    );
-    out.push_str("Files by language:\n");
-    for (language, count) in &overview.languages {
-        let _ = writeln!(out, "  {language}: {count}");
-    }
-    out.push_str("Definitions by kind:\n");
-    for (kind, count) in &overview.kinds {
-        let _ = writeln!(out, "  {kind}: {count}");
-    }
-    out.push_str("Largest files:\n");
-    for (path, count) in &overview.largest_files {
-        let noun = if *count == 1 {
-            "definition"
-        } else {
-            "definitions"
-        };
-        let _ = writeln!(out, "  {} ({count} {noun})", path.display());
-    }
-    out.push_str("Most referenced:\n");
-    for (node, uses) in &overview.most_referenced {
-        let _ = writeln!(out, "  {uses} uses  {}", describe(node));
-    }
-    write_parts(&mut out, &project_parts(setup, &store)?, limit);
-    Ok(out)
+    fresh_answer(setup, |store| {
+        let overview = GraphQueries::new(store).overview(limit)?;
+        let mut answer = Answer::default();
+        let s = overview.stats;
+        let _ = writeln!(
+            answer.text,
+            "{} files, {} nodes, {} edges, {} references",
+            s.files, s.nodes, s.edges, s.references
+        );
+        answer.text.push_str("Files by language:\n");
+        for (language, count) in &overview.languages {
+            let _ = writeln!(answer.text, "  {language}: {count}");
+        }
+        answer.text.push_str("Definitions by kind:\n");
+        for (kind, count) in &overview.kinds {
+            let _ = writeln!(answer.text, "  {kind}: {count}");
+        }
+        answer.text.push_str("Largest files:\n");
+        for (path, count) in &overview.largest_files {
+            let noun = if *count == 1 {
+                "definition"
+            } else {
+                "definitions"
+            };
+            let _ = writeln!(answer.text, "  {} ({count} {noun})", path.display());
+        }
+        answer.text.push_str("Most referenced:\n");
+        for (node, uses) in &overview.most_referenced {
+            let line = answer.describe(node);
+            let _ = writeln!(answer.text, "  {uses} uses  {line}");
+        }
+        write_parts(&mut answer.text, &project_parts(setup, store)?, limit);
+        Ok(answer)
+    })
 }
 
 /// The project's files in groups that use each other, the largest first.

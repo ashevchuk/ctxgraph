@@ -1038,6 +1038,138 @@ fn graph_commands_answer_from_the_index() {
     assert!(ambiguous.contains("id: util.c#main"), "{ambiguous}");
 }
 
+/// Prepends `count` empty lines to a project file without telling the
+/// graph, as a checkout or another editor would.
+fn shift_lines(env: &Env, relative: &str, count: usize) {
+    let file = env.project.join(relative);
+    let source = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{}{source}", "\n".repeat(count))).unwrap();
+}
+
+fn database_path(env: &Env) -> PathBuf {
+    let stats = env.run(&["stats"]);
+    let line = stats
+        .lines()
+        .find_map(|l| l.strip_prefix("database: "))
+        .unwrap_or_else(|| panic!("no database in {stats:?}"));
+    PathBuf::from(line)
+}
+
+/// Takes the index lock as a live indexer would hold it.
+fn hold_index_lock(env: &Env) -> PathBuf {
+    let database = database_path(env);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    std::fs::write(
+        database.with_extension("index-lock"),
+        format!("{now} 0 3\n"),
+    )
+    .unwrap();
+    database
+}
+
+#[test]
+fn graph_answers_re_index_files_changed_behind_the_index_first() {
+    let env = Env::new();
+    write_log_sources(&env.project);
+    env.run(&["index"]);
+
+    shift_lines(&env, "util.c", 2);
+    assert_eq!(
+        env.run(&["graph", "outline", "util.c"]),
+        "Re-indexed first, changed since indexing: util.c\n\
+         L4-4  function scale\nL5-10  function main\n"
+    );
+    // Re-indexed once, the file is current and the note goes.
+    assert_eq!(
+        env.run(&["graph", "outline", "util.c"]),
+        "L4-4  function scale\nL5-10  function main\n"
+    );
+
+    shift_lines(&env, "src/parser.rs", 1);
+    assert_eq!(
+        env.run(&["graph", "node", "parse"]),
+        "Re-indexed first, changed since indexing: src/parser.rs\n\
+         function parse  src/parser.rs:2-6\n"
+    );
+
+    shift_lines(&env, "src/main.rs", 1);
+    let callers = env.run(&["graph", "neighbors", "parse", "--direction", "in"]);
+    assert!(
+        callers.starts_with("Re-indexed first, changed since indexing: src/main.rs\n"),
+        "{callers}"
+    );
+    assert!(
+        callers.contains("function main  src/main.rs:4-8"),
+        "{callers}"
+    );
+
+    shift_lines(&env, "src/parser.rs", 1);
+    let path = env.run(&["graph", "path", "src/main.rs#main", "parse"]);
+    assert!(
+        path.starts_with("Re-indexed first, changed since indexing: src/parser.rs\n"),
+        "{path}"
+    );
+    assert!(
+        path.ends_with("function parse  src/parser.rs:3-7\n"),
+        "{path}"
+    );
+
+    std::fs::remove_file(env.project.join("src/parser.rs")).unwrap();
+    assert_eq!(
+        env.run(&["graph", "node", "parse"]),
+        "Re-indexed first, changed since indexing: src/parser.rs\nNo node named parse.\n"
+    );
+    assert_eq!(env.error_log(), Vec::<String>::new());
+}
+
+#[test]
+fn graph_answers_mark_changed_files_a_running_indexer_will_re_index() {
+    let env = Env::new();
+    write_log_sources(&env.project);
+    env.run(&["index"]);
+    let database = hold_index_lock(&env);
+
+    shift_lines(&env, "util.c", 2);
+    assert_eq!(
+        env.run(&["graph", "outline", "util.c"]),
+        "Indexing in progress (0 of 3 files); results may be incomplete.\n\
+         Changed since indexing, lines may be off (the running indexer re-indexes them): util.c\n\
+         L2-2  function scale\nL3-8  function main\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(database.with_extension("index-pending")).unwrap(),
+        "util.c\n"
+    );
+}
+
+#[test]
+fn a_whole_file_read_of_a_file_changed_behind_the_index_gets_a_fresh_outline() {
+    let env = Env::new();
+    let file = env.project.join("src/engine.rs");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, large_rust_source()).unwrap();
+    env.run(&["index"]);
+
+    shift_lines(&env, "src/engine.rs", 2);
+    let source = std::fs::read_to_string(&file).unwrap();
+    let outline = replaced_read_text(&env.hook(read_payload(&env, &file, &source, &[])));
+    assert!(outline.contains("  L3-5"), "{outline}");
+    assert!(outline.contains("  L8-11"), "{outline}");
+    assert!(outline.contains("method Engine::step_0"), "{outline}");
+    assert_eq!(env.error_log(), Vec::<String>::new());
+
+    // With an indexer running the graph's lines stay stale, so the read is
+    // treated as one of a file the graph does not know: it passes.
+    hold_index_lock(&env);
+    shift_lines(&env, "src/engine.rs", 1);
+    let source = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(env.hook(read_payload(&env, &file, &source, &[])).trim(), "");
+    assert_eq!(env.error_log(), Vec::<String>::new());
+}
+
 /// Sends `calls` (tool name, arguments) to `ctxgraph mcp` after the MCP
 /// handshake and returns the answers in order: the tool list first, then
 /// one result per call.

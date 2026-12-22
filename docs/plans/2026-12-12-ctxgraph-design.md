@@ -1200,12 +1200,13 @@ them with `tail` or `grep` themselves (all six runs of a failing-tests task
 in `docs/benchmarks.md`, 2026-12-18). What gets trimmed is mostly printed
 file text, which the rules above keep on purpose.
 
-### 5.16 Where the graph stops knowing (planned, not built)
+### 5.16 Where the graph stops knowing (partly built)
 
-Four changes to the graph half, all following the rule that an answer the
-graph cannot back is stated as such instead of guessed or left out. The
-shapes come from spannercg (MIT; `c-fnptr-synthesizer.ts`,
-`dynamic-boundaries.ts`, `generated-detection.ts`, `source-provider.ts`).
+Four changes to the graph half (only the last is built), all following
+the rule that an answer the graph cannot back is stated as such instead
+of guessed or left out. The shapes come from spannercg (MIT;
+`c-fnptr-synthesizer.ts`, `dynamic-boundaries.ts`,
+`generated-detection.ts`, `source-provider.ts`).
 
 - **Calls through C and C++ function pointers.** A struct field holding a
   function pointer (`int (*run)(int)`, or a field whose type is a typedef
@@ -1258,11 +1259,20 @@ shapes come from spannercg (MIT; `c-fnptr-synthesizer.ts`,
   index, which go stale when a file changes outside the agent's
   Edit/Write tools (a `git checkout`, `sed`, another editor) until the
   next indexing. Before answering, each file an answer names is hashed
-  (blake3, as the indexer does) and compared with `files.content_hash`; a
-  changed or missing file is marked in the answer (`changed since indexed;
-  lines may be off`) and its path is written to the pending queue, so it is
-  re-extracted as after an edit. The cost grows with the files of one
-  answer, not of the project.
+  (blake3, as the indexer does) and compared with `files.content_hash`. A
+  changed or missing file is brought up to date as after an edit
+  (`Setup::file_changed`) and the answer is worked out again, starting
+  with a line that names the files re-indexed first. When an indexer holds
+  the lock, the file is queued for it instead and the answer marks it
+  (`Changed since indexing, lines may be off`, with the reason); so does a
+  failed re-extraction. This covers `graph node`, `neighbors`, `path`,
+  `outline` and `overview`, which print line ranges (`path` without a path
+  checks its two ends), and the outline a whole-file Read is replaced
+  with, which is left out while an indexer has the file queued, as for a
+  file the graph does not know. The cost grows with
+  the files of one answer, not of the project; the extractors are built
+  only when a file has changed. A change that adds a definition to a file
+  the answer does not name is not seen until the next indexing.
 
 ## 6. The manifest (core requirement)
 

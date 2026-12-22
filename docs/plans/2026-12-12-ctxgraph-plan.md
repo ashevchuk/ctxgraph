@@ -255,10 +255,12 @@ design update before work starts.
 
 ### Where the graph stops knowing (design 5.16)
 
-1. Stale places: hash the files an answer names, mark changed or missing
-   ones, queue them for re-extraction. Check: a test that edits a file
-   behind the index's back and gets the mark and a fresh answer after the
-   queue is drained; an unchanged file gets no mark.
+1. Stale places: hash the files an answer names, re-extract changed or
+   missing ones and answer again, or queue and mark them while an indexer
+   runs; the same for the outline of a whole-file Read. Check: tests that
+   change a file behind the index's back and get a fresh answer naming it,
+   that a held lock gives the mark and a queued path, and that an
+   unchanged file gives neither.
 2. Where a path breaks: unnamed calls stored by the extractor (computed
    member, `getattr`, collection element, with a literal key), the
    unlinked calls of the reached nodes listed by `graph path` and MCP

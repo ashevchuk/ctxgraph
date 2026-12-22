@@ -208,7 +208,7 @@ impl<'a> Indexer<'a> {
         let Some(extractor) = self.extractor_for(&relative, &source) else {
             return unindexable(FileOutcome::NotIndexed);
         };
-        let hash = blake3::hash(&source).to_hex().to_string();
+        let hash = content_hash(&source);
         if let Some(recorded) = self.store.file(&relative)?
             && recorded.content_hash == hash
             && recorded.extractor_version == extractor.version()
@@ -290,6 +290,11 @@ pub fn relative_path(root: &Path, path: &Path) -> Option<PathBuf> {
         }
     }
     (!parts.is_empty()).then(|| PathBuf::from(parts.join("/")))
+}
+
+/// The hash recorded for a file's content (`FileRecord::content_hash`).
+pub fn content_hash(source: &[u8]) -> String {
+    blake3::hash(source).to_hex().to_string()
 }
 
 /// Applies every queued path until the queue stays empty.

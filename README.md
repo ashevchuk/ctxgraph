@@ -153,7 +153,9 @@ ctxgraph graph overview                # languages, sizes, most referenced, part
 Each agent session starts a background index of its project (the
 `SessionStart` hook, installed by `ctxgraph setup` and the plugin), and
 files the agent edits are re-extracted as it goes. `ctxgraph index` does
-the same by hand.
+the same by hand. A file changed in another way (a checkout, `sed`,
+another editor) is re-extracted when a graph answer or a Read outline
+names it, and the answer says so.
 
 References are resolved when the graph is queried:
 
