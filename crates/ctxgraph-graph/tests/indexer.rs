@@ -2207,3 +2207,46 @@ fn callbacks_stored_through_a_parameter_follow_writes_from_any_connection() {
     assert_eq!(stored_callbacks(&reader), ["tick", "tock"]);
     assert_eq!(stored_callbacks(&writer), ["tick", "tock"]);
 }
+
+fn callees_of(store: &SqliteGraphStore, name: &str) -> Vec<String> {
+    let node = store.find_by_name(name, 1).unwrap().remove(0);
+    let mut names: Vec<String> = store
+        .neighbors(&node.id, Direction::Outgoing, &[EdgeKind::Calls])
+        .unwrap()
+        .into_iter()
+        .map(|(_, node)| node.name)
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn what_resolving_kept_follows_writes_from_any_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("app.rs"),
+        "pub struct Lexer;\nimpl Lexer {\n    pub fn parse(&self) {}\n}\n\
+         pub fn start(p: Parser) {\n    p.parse();\n}\n",
+    )
+    .unwrap();
+    let db = dir.path().join("graph.sqlite");
+    let writer = SqliteGraphStore::open(&db, &StoreOptions::default()).unwrap();
+    let reader = SqliteGraphStore::open(&db, &StoreOptions::default()).unwrap();
+    let indexer = Indexer::new(&root, &writer, extractors(), OPTIONS);
+    indexer.run(&mut |_| {}).unwrap();
+    assert_eq!(callees_of(&reader, "start"), Vec::<String>::new());
+    assert_eq!(callees_of(&writer, "start"), Vec::<String>::new());
+
+    // Both stores last resolved `start` when no `Parser` type existed, so
+    // its `parse` was a library method, not `Lexer::parse`.
+    std::fs::write(
+        root.join("parser.rs"),
+        "pub struct Parser;\nimpl Parser {\n    pub fn parse(&self) {}\n}\n",
+    )
+    .unwrap();
+    indexer.run(&mut |_| {}).unwrap();
+    assert_eq!(callees_of(&reader, "start"), ["parse"]);
+    assert_eq!(callees_of(&writer, "start"), ["parse"]);
+}

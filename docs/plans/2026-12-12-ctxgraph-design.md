@@ -559,6 +559,19 @@ the error log (anti-goal A2). The hook enforces its own deadline.
 - Resolution happens in Rust over the candidates SQL
   returns, so the scope rules stay in one function
   (`ctxgraph_core::graph::resolve_reference`) shared by every query.
+- What resolving reads from the database (the definitions of a name,
+  bindings, types, imports, registrations by field, callbacks passed
+  through parameters) is kept by the store between queries, with the
+  database's data version (`PRAGMA data_version`); a write by this store
+  or another connection drops it. A path search asks for the neighbors of
+  one node after another in the same files and names: with every query
+  starting cold, genset-ctl's `lv_timer_handler` to
+  `lvgl_port_flush_callback` resolved about 1150 nodes in 8.2 s in a debug
+  build, with the kept results in 1.2 s; the search itself is the same.
+  The kept results grow at most to what the project's definitions take,
+  as for `file_links`. A bound on the nodes a path search loads was not
+  the answer: it loaded about 1000 to 1800, each costing a cold
+  resolution.
 - Graph algorithms (paths, neighborhoods, later communities) load the needed
   subgraph into `petgraph`.
 - *Builder's call:* exact schema, indices, FTS tokenizer options.
@@ -1301,12 +1314,8 @@ of guessed or left out. The shapes come from spannercg (MIT;
   and the break report lists the call as today. The search asks
   `GraphStore::fanout_neighbors` of each node it reaches while following
   calls outward; one indexed query first tells whether the node calls a
-  name some field carries, and the registrations by field are built once
-  per store and shared by its resolvers until the database changes. A
-  search that passes a dispatcher reaches far more definitions, so it
-  takes longer: genset-ctl's `lv_timer_handler` to
-  `lvgl_port_flush_callback` takes about 3 s in a release build against
-  about 0.1 s without passing.
+  name some field carries, and the registrations by field are kept with
+  the rest of what resolving read (section 5.4).
 
   Not covered at first: callbacks kept in Python or JavaScript attributes
   (`self.cb = cb`), arguments built by expressions (`cond ? f : g`, casts

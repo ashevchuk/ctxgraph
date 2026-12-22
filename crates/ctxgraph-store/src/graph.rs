@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use ctxgraph_core::graph::{
@@ -51,7 +50,7 @@ struct ImportGraph {
     ids: FxHashMap<OsString, u32>,
     paths: Vec<PathBuf>,
     /// By file: the files its imports resolve to.
-    direct: Vec<Option<Rc<[u32]>>>,
+    direct: Vec<Option<Arc<[u32]>>>,
     /// By file: the files it imports, directly or not, as a bit set.
     closures: Vec<Option<Vec<u64>>>,
 }
@@ -310,17 +309,6 @@ trait Definitions {
         index: u32,
         family: &str,
     ) -> ctxgraph_core::Result<Vec<StoredCallArgument>>;
-    /// The registrations of `family` by field, as another resolver of the
-    /// same definitions built them, if still current.
-    fn shared_field_calls(&self, family: &str) -> ctxgraph_core::Result<Option<Arc<FieldCalls>>> {
-        let _ = family;
-        Ok(None)
-    }
-    /// Keeps `calls` for the other resolvers of the same definitions.
-    fn share_field_calls(&self, family: &str, calls: Arc<FieldCalls>) -> ctxgraph_core::Result<()> {
-        let _ = (family, calls);
-        Ok(())
-    }
 }
 
 /// A row of `type_of` and the file it is in.
@@ -456,31 +444,6 @@ impl Definitions for SqliteGraphStore {
             .map(|(argument, _)| argument)
             .collect())
     }
-
-    fn shared_field_calls(&self, family: &str) -> ctxgraph_core::Result<Option<Arc<FieldCalls>>> {
-        let version = self.data_version()?;
-        let shared = self.field_calls.lock().map_err(|_| poisoned())?;
-        Ok(shared
-            .as_ref()
-            .filter(|(at, _)| *at == version)
-            .and_then(|(_, by_family)| by_family.get(family).cloned()))
-    }
-
-    fn share_field_calls(&self, family: &str, calls: Arc<FieldCalls>) -> ctxgraph_core::Result<()> {
-        let version = self.data_version()?;
-        let mut shared = self.field_calls.lock().map_err(|_| poisoned())?;
-        match shared.as_mut() {
-            Some((at, by_family)) if *at == version => {
-                by_family.insert(family.to_owned(), calls);
-            }
-            _ => *shared = Some((version, HashMap::from([(family.to_owned(), calls)]))),
-        }
-        Ok(())
-    }
-}
-
-fn poisoned() -> ctxgraph_core::Error {
-    ctxgraph_core::Error::Other("a graph store lock was poisoned".into())
 }
 
 /// Every definition of the project, for queries that need them all.
@@ -573,7 +536,7 @@ struct Resolver<'a, D> {
     known: Names<Qualifier>,
     bindings: Names<NamedBindings>,
     /// `Self` replaced by the type it means.
-    type_of: Names<Rc<Vec<StoredTypeOf>>>,
+    type_of: Names<Arc<Vec<StoredTypeOf>>>,
     candidates: Names<Vec<Candidate>>,
     imports: ImportGraph,
     /// The types of each binding, by file, scope, name, whether a field and
@@ -583,7 +546,28 @@ struct Resolver<'a, D> {
     field_calls: HashMap<String, Arc<FieldCalls>>,
     /// The functions passed as a parameter, by function id, position and
     /// language family.
-    parameter_targets: HashMap<(String, u32, String), Rc<Vec<Node>>>,
+    parameter_targets: HashMap<(String, u32, String), Arc<Vec<Node>>>,
+}
+
+/// What a [`Resolver`] remembers, kept between resolvers of one store.
+#[derive(Default)]
+struct ResolverCache {
+    known: Names<Qualifier>,
+    bindings: Names<NamedBindings>,
+    type_of: Names<Arc<Vec<StoredTypeOf>>>,
+    candidates: Names<Vec<Candidate>>,
+    imports: ImportGraph,
+    expanded: HashMap<(PathBuf, String, String, bool, u64), ValueTypes>,
+    field_calls: HashMap<String, Arc<FieldCalls>>,
+    parameter_targets: HashMap<(String, u32, String), Arc<Vec<Node>>>,
+}
+
+impl std::fmt::Debug for ResolverCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolverCache")
+            .field("files", &self.imports.paths.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Values by language family, then by name, found without allocating.
@@ -726,17 +710,34 @@ impl NamedBindings {
 
 impl<'a, D: Definitions> Resolver<'a, D> {
     fn new(definitions: &'a D, rules: &'a ReferenceRules) -> Self {
+        Self::with_cache(definitions, rules, ResolverCache::default())
+    }
+
+    fn with_cache(definitions: &'a D, rules: &'a ReferenceRules, cache: ResolverCache) -> Self {
         Self {
             definitions,
             rules,
-            known: Names::default(),
-            bindings: Names::default(),
-            type_of: Names::default(),
-            candidates: Names::default(),
-            imports: ImportGraph::default(),
-            expanded: HashMap::new(),
-            field_calls: HashMap::new(),
-            parameter_targets: HashMap::new(),
+            known: cache.known,
+            bindings: cache.bindings,
+            type_of: cache.type_of,
+            candidates: cache.candidates,
+            imports: cache.imports,
+            expanded: cache.expanded,
+            field_calls: cache.field_calls,
+            parameter_targets: cache.parameter_targets,
+        }
+    }
+
+    fn into_cache(self) -> ResolverCache {
+        ResolverCache {
+            known: self.known,
+            bindings: self.bindings,
+            type_of: self.type_of,
+            candidates: self.candidates,
+            imports: self.imports,
+            expanded: self.expanded,
+            field_calls: self.field_calls,
+            parameter_targets: self.parameter_targets,
         }
     }
 
@@ -780,9 +781,9 @@ impl<'a, D: Definitions> Resolver<'a, D> {
     }
 
     /// The files the imports of `file` resolve to.
-    fn direct_imports(&mut self, file: u32, family: &str) -> ctxgraph_core::Result<Rc<[u32]>> {
+    fn direct_imports(&mut self, file: u32, family: &str) -> ctxgraph_core::Result<Arc<[u32]>> {
         if let Some(found) = &self.imports.direct[file as usize] {
-            return Ok(Rc::clone(found));
+            return Ok(Arc::clone(found));
         }
         let path = self.imports.paths[file as usize].clone();
         let mut targets = Vec::new();
@@ -818,11 +819,11 @@ impl<'a, D: Definitions> Resolver<'a, D> {
                 targets.extend(nodes.iter().map(|node| node.path.clone()));
             }
         }
-        let found: Rc<[u32]> = targets
+        let found: Arc<[u32]> = targets
             .iter()
             .map(|target| self.imports.id(target))
             .collect();
-        self.imports.direct[file as usize] = Some(Rc::clone(&found));
+        self.imports.direct[file as usize] = Some(Arc::clone(&found));
         Ok(found)
     }
 
@@ -1321,9 +1322,9 @@ impl<'a, D: Definitions> Resolver<'a, D> {
         &mut self,
         name: &str,
         family: &str,
-    ) -> ctxgraph_core::Result<Rc<Vec<StoredTypeOf>>> {
+    ) -> ctxgraph_core::Result<Arc<Vec<StoredTypeOf>>> {
         if let Some(rows) = self.type_of.get(name, family) {
-            return Ok(Rc::clone(rows));
+            return Ok(Arc::clone(rows));
         }
         {
             let mut found = self.definitions.type_of(name, family)?;
@@ -1337,8 +1338,8 @@ impl<'a, D: Definitions> Resolver<'a, D> {
                     }
                 }
             }
-            let found = Rc::new(found);
-            self.type_of.insert(name, family, Rc::clone(&found));
+            let found = Arc::new(found);
+            self.type_of.insert(name, family, Arc::clone(&found));
             Ok(found)
         }
     }
@@ -1444,13 +1445,10 @@ pub struct SqliteGraphStore {
     /// SQL template mapping `{file}.language` to its family key.
     family_sql: String,
     rules: ReferenceRules,
-    /// Registrations by field and family, with the data version they were
-    /// read at; this store's own writes clear them.
-    field_calls: Mutex<Option<SharedFieldCalls>>,
+    /// What resolving found, with the data version it was read at; this
+    /// store's own writes clear it.
+    resolved: Mutex<Option<(i64, ResolverCache)>>,
 }
-
-/// The data version registrations were read at, and them by family.
-type SharedFieldCalls = (i64, HashMap<String, Arc<FieldCalls>>);
 
 impl SqliteGraphStore {
     /// Every language is its own family until [`Self::with_language_families`].
@@ -1459,8 +1457,32 @@ impl SqliteGraphStore {
             conn: open_database(path, options)?,
             family_sql: "{file}.language".to_owned(),
             rules: ReferenceRules::default(),
-            field_calls: Mutex::new(None),
+            resolved: Mutex::new(None),
         })
+    }
+
+    /// A resolver that starts from what earlier ones found, while the
+    /// database is unchanged: a path search resolves one node after another
+    /// in the same files and names.
+    fn resolver(&self) -> ctxgraph_core::Result<Resolver<'_, Self>> {
+        let version = self.data_version()?;
+        let cache = self
+            .resolved
+            .lock()
+            .ok()
+            .and_then(|mut kept| kept.take())
+            .filter(|(at, _)| *at == version)
+            .map_or_else(ResolverCache::default, |(_, cache)| cache);
+        Ok(Resolver::with_cache(self, &self.rules, cache))
+    }
+
+    /// Keeps what `resolver` found for the next one.
+    fn keep(&self, resolver: Resolver<'_, Self>) -> ctxgraph_core::Result<()> {
+        let version = self.data_version()?;
+        if let Ok(mut kept) = self.resolved.lock() {
+            *kept = Some((version, resolver.into_cache()));
+        }
+        Ok(())
     }
 
     /// Changes when another connection commits to the database.
@@ -1472,8 +1494,8 @@ impl SqliteGraphStore {
 
     /// Forgets what was read before this store's own write.
     fn written(&self) {
-        if let Ok(mut shared) = self.field_calls.lock() {
-            *shared = None;
+        if let Ok(mut kept) = self.resolved.lock() {
+            *kept = None;
         }
     }
 
@@ -1619,7 +1641,7 @@ impl SqliteGraphStore {
     ) -> ctxgraph_core::Result<(Vec<Neighbor>, Vec<AmbiguousReference>)> {
         let references = self.references_of(id)?;
         let mut candidates: HashMap<(String, String), Vec<Candidate>> = HashMap::new();
-        let mut resolver = Resolver::new(self, &self.rules);
+        let mut resolver = self.resolver()?;
         let mut edges = Vec::new();
         let mut ambiguous = Vec::new();
         let mut seen = BTreeSet::new();
@@ -1676,6 +1698,7 @@ impl SqliteGraphStore {
                 }
             }
         }
+        self.keep(resolver)?;
         Ok((edges, ambiguous))
     }
 
@@ -1713,7 +1736,7 @@ impl SqliteGraphStore {
                 ))
             })
             .map_err(storage_error)?;
-        let mut resolver = Resolver::new(self, &self.rules);
+        let mut resolver = self.resolver()?;
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         for row in rows {
@@ -1756,6 +1779,7 @@ impl SqliteGraphStore {
                 }
             }
         }
+        self.keep(resolver)?;
         Ok(out)
     }
 
@@ -2365,7 +2389,7 @@ impl GraphStore for SqliteGraphStore {
         if fields.is_empty() {
             return Ok(Vec::new());
         }
-        let mut resolver = Resolver::new(self, &self.rules);
+        let mut resolver = self.resolver()?;
         let mut found = Vec::new();
         let mut seen = BTreeSet::new();
         for (reference, family) in self.references_of(id)? {
@@ -2402,11 +2426,12 @@ impl GraphStore for SqliteGraphStore {
                 }
             }
         }
+        self.keep(resolver)?;
         Ok(found)
     }
 
     fn unlinked_references(&self, id: &NodeId) -> ctxgraph_core::Result<Vec<UnlinkedReference>> {
-        let mut resolver = Resolver::new(self, &self.rules);
+        let mut resolver = self.resolver()?;
         let mut candidates: HashMap<(String, String), Vec<Candidate>> = HashMap::new();
         let mut found = Vec::new();
         let mut seen = BTreeSet::new();
@@ -2446,6 +2471,7 @@ impl GraphStore for SqliteGraphStore {
         }
         found.extend(self.dynamic_calls_of(id)?);
         found.sort_by_key(|r| r.line);
+        self.keep(resolver)?;
         Ok(found)
     }
 

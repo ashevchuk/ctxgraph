@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use ctxgraph_core::graph::{
@@ -300,16 +299,7 @@ impl<D: Definitions> Resolver<'_, D> {
         if let Some(calls) = self.field_calls.get(family) {
             return Ok(Arc::clone(calls));
         }
-        // Built from every registration of the family, so shared by the
-        // resolvers of one store: a path search makes one per node.
-        let calls = if let Some(calls) = self.definitions.shared_field_calls(family)? {
-            calls
-        } else {
-            let calls = Arc::new(FieldCalls::new(self.definitions, family)?);
-            self.definitions
-                .share_field_calls(family, Arc::clone(&calls))?;
-            calls
-        };
+        let calls = Arc::new(FieldCalls::new(self.definitions, family)?);
         self.field_calls
             .insert(family.to_owned(), Arc::clone(&calls));
         Ok(calls)
@@ -457,14 +447,14 @@ impl<D: Definitions> Resolver<'_, D> {
         index: u32,
         family: &str,
         depth: usize,
-    ) -> ctxgraph_core::Result<Rc<Vec<Node>>> {
+    ) -> ctxgraph_core::Result<Arc<Vec<Node>>> {
         let key = (function.to_owned(), index, family.to_owned());
         if let Some(done) = self.parameter_targets.get(&key) {
-            return Ok(Rc::clone(done));
+            return Ok(Arc::clone(done));
         }
         // A callback passed back to where it came from adds nothing.
         self.parameter_targets
-            .insert(key.clone(), Rc::new(Vec::new()));
+            .insert(key.clone(), Arc::new(Vec::new()));
         let name = type_name(qualified_name_in(function)).to_owned();
         let mut out: Vec<Node> = Vec::new();
         for argument in self.definitions.call_arguments(&name, index, family)? {
@@ -502,8 +492,8 @@ impl<D: Definitions> Resolver<'_, D> {
                 }
             }
         }
-        let out = Rc::new(out);
-        self.parameter_targets.insert(key, Rc::clone(&out));
+        let out = Arc::new(out);
+        self.parameter_targets.insert(key, Arc::clone(&out));
         Ok(out)
     }
 
