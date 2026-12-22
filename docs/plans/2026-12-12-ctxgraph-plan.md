@@ -38,6 +38,7 @@ Phase 7:
 | Built-in types, modules imported under another name, what collections hold, locals by line | 5.4 | done |
 | Names imported under another name, constructors as methods, maps and enumerations in loops | 5.4 | done |
 | Where the graph stops knowing: stale places, where a path breaks, calls through function pointers, generated files | 5.16 | done |
+| Callbacks stored through a parameter | 5.16 | planned |
 | Latency budgets measured on a disk | 5.11 | open: on NVMe a 1 MB trim in a hook's own process (70.4 ms, budget 50 ms) and a single-file update through the daemon (21.6 ms, budget 20 ms) |
 | Hosts Codex and Gemini CLI; languages Java, Perl, shell | none yet | postponed until the existing parts hold up on real projects and sessions |
 
@@ -279,3 +280,11 @@ design update before work starts.
    order in name lookups and ambiguity lists. Check: tests of both signs
    and of a look-alike (a comment mentioning generated values); a
    generated definition is still listed and still resolves.
+5. Callbacks stored through a parameter: `RegisteredValue::Parameter`,
+   `FileGraph::call_arguments`, resolution through callers with wrapper
+   steps, `graph.max_path_fanout` in `graph path`. Check: a test per shape
+   (direct, `&f`, qualified, through a wrapper, beyond two steps), callers,
+   the ambiguity count in neighbors, a path through a fan-out marked and
+   one above `max_path_fanout` not taken; genset-ctl's
+   `lv_timer_handler` to `lvgl_port_flush_callback` found; links, index
+   time and communities of the four projects compared before and after.

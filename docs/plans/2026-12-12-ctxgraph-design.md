@@ -1266,6 +1266,43 @@ of guessed or left out. The shapes come from spannercg (MIT;
   registered by passing it to another function (`set_handler(obj,
   on_click)`, the common shape in embedded C libraries) is a `uses` edge
   (below), not a call.
+- **Callbacks stored through a parameter (planned, not built).** A
+  library function often stores the callback it was given:
+  `lv_timer_create(cb, ...)` does `timer->timer_cb = timer_xcb`, where
+  `timer_xcb` is its parameter, so the functions in that field are the
+  arguments its callers pass at that position. The extractor records:
+  - a registration whose value names a parameter of the enclosing
+    function as `RegisteredValue::Parameter{index}` (C and C++, the
+    parameter's position from the function's parameter list), not as a
+    function name that never resolves;
+  - for every call, each argument that is a bare name, `&name` or a
+    qualified name, with its position (`FileGraph::call_arguments`: the
+    call's site and name, the position, the value).
+
+  Resolution: the functions stored by a `Parameter{index}` registration in
+  function `F` are, for every call that links to `F`, its argument at
+  `index` resolved as a `uses` reference at that call's site. An argument
+  that is itself a parameter of the calling function (a wrapper passing
+  its callback on) is followed the same way, at most two steps, like field
+  copies. As with other registrations, only fields some registration fills
+  are tried, and the callers of `F` are resolved once per family and
+  cached.
+
+  Fan-out: such fields are filled by library dispatchers with many
+  callers (genset-ctl calls `lv_timer_create` with about 30 callbacks).
+  Neighbors, callers, file links and communities keep
+  `graph.max_reference_candidates`: above it the call stays ambiguous,
+  with the exact count (`30 functions stored in that field`). `graph path`
+  alone may pass through such a call, up to `graph.max_path_fanout`
+  (default 50) stored functions, and marks the step as one of several
+  (`calls (one of 30 functions stored in timer_cb)`), so a path through a
+  dispatcher is found and read as one possibility among many. Above that
+  limit the path search does not pass, and the break report lists the
+  call as today.
+
+  Not covered at first: callbacks kept in Python or JavaScript attributes
+  (`self.cb = cb`), arguments built by expressions (`cond ? f : g`, casts
+  other than `&`), and callbacks a library outside the project stores.
 - **Where a path breaks.** When `graph path` finds no path, it says where
   the search ended instead of only "No path": whether nodes at the step
   limit were left unsearched, so a longer path may exist, and the calls
@@ -1514,7 +1551,10 @@ or releases without an explicit request.
   functions as their own kind of ambiguity (`Ambiguity::TooManyStored`).
   Generated-file markers are case sensitive and searched in the first 10
   lines; a generated file is ranked last in name lookups but never marked
-  in answers.
+  in answers. Callbacks stored through a parameter follow wrappers at
+  most two steps, take only arguments that are a name, `&name` or a
+  qualified name, and let `graph path` through at most 50 stored functions
+  by default.
 
 ## 11. Left to the builder
 
