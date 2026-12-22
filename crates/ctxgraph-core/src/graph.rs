@@ -59,6 +59,9 @@ pub enum EdgeKind {
     Imports,
     References,
     Inherits,
+    /// A function or method named without being called: passed, assigned
+    /// or written in an initializer, as a callback is registered.
+    Uses,
     /// A kind contributed by a plugin.
     Custom(String),
 }
@@ -76,6 +79,10 @@ impl EdgeKind {
                 NodeKind::Function | NodeKind::Method | NodeKind::Type | NodeKind::Custom(_)
             ),
             (Self::Inherits, kind) => matches!(kind, NodeKind::Type | NodeKind::Custom(_)),
+            (Self::Uses, kind) => matches!(
+                kind,
+                NodeKind::Function | NodeKind::Method | NodeKind::Custom(_)
+            ),
             (Self::References, kind) => *kind != NodeKind::Method,
             _ => true,
         }
@@ -89,6 +96,7 @@ impl EdgeKind {
             "imports" => Self::Imports,
             "references" => Self::References,
             "inherits" => Self::Inherits,
+            "uses" => Self::Uses,
             other => Self::Custom(other.to_owned()),
         }
     }
@@ -102,6 +110,7 @@ impl fmt::Display for EdgeKind {
             Self::Imports => "imports",
             Self::References => "references",
             Self::Inherits => "inherits",
+            Self::Uses => "uses",
             Self::Custom(name) => name,
         })
     }
@@ -355,6 +364,54 @@ pub struct FileGraph {
     /// Functions and methods declared without a body: a C or C++
     /// prototype, a TypeScript signature.
     pub declarations: Vec<NodeId>,
+    /// Calls whose callee no name tells.
+    pub dynamic_calls: Vec<DynamicCall>,
+}
+
+/// A call whose callee no name tells: of a variable, of a computed member
+/// or through Python's `getattr`. Never resolved; reported where the graph
+/// stops knowing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DynamicCall {
+    pub from: NodeId,
+    pub form: DynamicForm,
+    /// The variable called, or the object the member is taken from, as
+    /// written.
+    pub name: String,
+    /// The member's key when it is a string literal.
+    pub key: Option<String>,
+    pub line: u64,
+}
+
+/// How a [`DynamicCall`] names what it calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DynamicForm {
+    /// A variable or parameter: `cb(x)`, `(*fp)(x)`.
+    Variable,
+    /// A computed member: `handlers[key]()`.
+    Member,
+    /// Python's `getattr(obj, name)`.
+    Getattr,
+}
+
+impl DynamicForm {
+    /// The name stored and captured (`@dynamic.member`).
+    pub fn name(self) -> &'static str {
+        match self {
+            DynamicForm::Variable => "variable",
+            DynamicForm::Member => "member",
+            DynamicForm::Getattr => "getattr",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "variable" => Some(DynamicForm::Variable),
+            "member" => Some(DynamicForm::Member),
+            "getattr" => Some(DynamicForm::Getattr),
+            _ => None,
+        }
+    }
 }
 
 /// What a type alias stands for, or what a function returns.
@@ -946,6 +1003,8 @@ pub const DEFAULT_REFERENCE_SCOPES: [ReferenceScope; 3] = [
     ReferenceScope::Project,
 ];
 pub const DEFAULT_MAX_REFERENCE_CANDIDATES: usize = 3;
+/// The name of a JavaScript or TypeScript constructor's method node.
+const JS_CONSTRUCTOR: &str = "constructor";
 
 impl Default for ReferenceRules {
     fn default() -> Self {
@@ -1022,6 +1081,12 @@ pub enum Unlinked {
     OutsideQualifier(String),
     /// Nothing in the project has the name: a library's or a macro's.
     NoDefinition,
+    /// No name tells what is called (a [`DynamicCall`]); the key, when
+    /// written as a string literal.
+    Dynamic {
+        form: DynamicForm,
+        key: Option<String>,
+    },
 }
 
 /// A set of files one file imports, directly or not.
@@ -1365,6 +1430,22 @@ pub fn resolve_reference<'a>(
     );
     if let Some(imported) = site.imported.filter(|_| by_name) {
         narrow_to_imported_files(&mut possible, site.path, imported);
+    }
+    if *site.kind == EdgeKind::Uses {
+        // A type named as a value (an exception type given to a test macro)
+        // is not its constructor, which cannot be named so.
+        possible.retain(|c| !c.is_constructor() && c.node.name != JS_CONSTRUCTOR);
+    }
+    if *site.kind == EdgeKind::Uses && by_name && site.qualifier.is_none() {
+        // Most names passed or assigned are variables and constants, so a
+        // function named alone needs more than a call does: it must lie in
+        // the file or in a file it imports.
+        possible.retain(|c| {
+            c.node.path.as_os_str() == site.path.as_os_str()
+                || site
+                    .imported
+                    .is_some_and(|imported| imported.contains(&c.node.path))
+        });
     }
     if matches!(site.receiver, Receiver::NameOrMember | Receiver::Enclosing) {
         narrow_to_own_members(&mut possible, site);

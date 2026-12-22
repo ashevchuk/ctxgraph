@@ -89,6 +89,7 @@ fn lib_graph() -> FileGraph {
         type_of: Vec::new(),
         file_local: Vec::new(),
         declarations: Vec::new(),
+        dynamic_calls: Vec::new(),
     }
 }
 

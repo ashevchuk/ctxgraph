@@ -1011,6 +1011,15 @@ fn graph_commands_answer_from_the_index() {
         overview.contains("  src/parser.rs (1 definition)"),
         "{overview}"
     );
+    let most_referenced = overview
+        .split("Most referenced:\n")
+        .nth(1)
+        .and_then(|rest| rest.lines().next())
+        .unwrap_or_default();
+    assert!(
+        most_referenced.contains(" references  ") || most_referenced.contains(" reference  "),
+        "{overview}"
+    );
 
     assert!(
         overview.ends_with(
@@ -1137,6 +1146,60 @@ fn write_project_file(env: &Env, relative: &str, content: &str) {
 }
 
 #[test]
+fn a_function_named_as_a_value_is_a_step_of_a_path() {
+    let env = Env::new();
+    write_project_file(&env, "ui.h", "void ui_init(void);\n");
+    write_project_file(
+        &env,
+        "ui.c",
+        "#include \"ui.h\"\n\
+         static void on_start(int e) {}\n\
+         static void build(void) { add_event_cb(btn, on_start, 1); }\n\
+         void ui_init(void) { build(); }\n",
+    );
+    // Not included by ui.c: its `on_start` is no candidate there.
+    write_project_file(
+        &env,
+        "other.c",
+        "void on_start(int e) {}\nvoid table(void) {}\n",
+    );
+    write_project_file(
+        &env,
+        "test.c",
+        "static int *table = 0;\nvoid check(void) { center(table); }\n",
+    );
+    env.run(&["index"]);
+    assert_eq!(
+        env.run(&["graph", "path", "ui_init", "ui.c#on_start"]),
+        "function ui_init  ui.c:4-4\n  \
+         --calls (inferred)-->\nfunction build  ui.c:3-3\n  \
+         --uses (inferred)-->\nfunction on_start  ui.c:2-2\n"
+    );
+    // A global variable passed by name does not link to a function of
+    // that name in a file not included.
+    let check = env.run(&["graph", "neighbors", "check", "--direction", "out"]);
+    assert!(!check.contains("table"), "{check}");
+}
+
+#[test]
+fn a_type_named_as_a_value_does_not_link_to_its_constructor() {
+    let env = Env::new();
+    write_project_file(
+        &env,
+        "errors.h",
+        "class PathError : public std::runtime_error {\npublic:\n  PathError();\n};\n",
+    );
+    write_project_file(
+        &env,
+        "test.cpp",
+        "#include \"errors.h\"\nvoid check() { REQUIRE_THROWS_AS(open(), PathError); }\n",
+    );
+    env.run(&["index"]);
+    let check = env.run(&["graph", "neighbors", "check", "--direction", "out"]);
+    assert!(!check.contains("uses"), "{check}");
+}
+
+#[test]
 fn a_path_not_found_lists_calls_through_fields_and_unknown_members() {
     let env = Env::new();
     write_project_file(
@@ -1164,6 +1227,46 @@ fn a_path_not_found_lists_calls_through_fields_and_unknown_members() {
     // Callers have no calls of their own to blame.
     let callers = env.run(&["graph", "path", "run_all", "cmd_add", "--direction", "in"]);
     assert_eq!(callers, "No path from run_all to cmd_add within 6 steps.\n");
+}
+
+#[test]
+fn a_path_not_found_lists_calls_no_name_tells_first() {
+    let env = Env::new();
+    write_project_file(
+        &env,
+        "app.py",
+        "class Store:\n    def other(self):\n        pass\n\n\n\
+         def save(req):\n    pass\n\n\n\
+         def dispatch(name, handler, req: Store):\n    req.missing()\n    HANDLERS[\"save\"](req)\n    \
+         getattr(req, name)()\n    handler(req)\n\n\n\
+         def main(req):\n    dispatch(\"save\", None, req)\n",
+    );
+    env.run(&["index"]);
+    // The member the graph does not know comes first in the file but after
+    // the calls no name tells.
+    assert_eq!(
+        env.run(&["graph", "path", "main", "save"]),
+        "No path from main to save within 6 steps.\n\
+         Calls that link to nothing in the 2 definitions the search reached:\n  \
+         app.py:12  HANDLERS in dispatch: a call of the member stored under \"save\", which no name tells\n  \
+         app.py:13  req in dispatch: getattr of a name chosen at run time\n  \
+         app.py:14  handler in dispatch: a call of a variable or parameter, whose value the graph does not know\n  \
+         app.py:11  missing in dispatch: Store has no member of that name the graph knows\n  \
+         Not listed, as they look like calls of libraries or macros: 0 calls on values of \
+         library types or by library names, 0 calls of names the project defines only where \
+         they cannot be meant, 1 call of names the project does not define.\n"
+    );
+    write_project_file(
+        &env,
+        "app.py",
+        "def save(req):\n    pass\n\n\n\
+         def dispatch(handler, req):\n    handler(req)\n\n\n\
+         def main(req):\n    dispatch(None, req)\n",
+    );
+    env.run(&["index"]);
+    let again = env.run(&["graph", "path", "main", "save"]);
+    assert!(again.contains("app.py:6  handler in dispatch"), "{again}");
+    assert!(!again.contains("HANDLERS"), "{again}");
 }
 
 #[test]

@@ -667,6 +667,7 @@ void f() {
             "calls Widget",
             "calls Panel",
             "calls Grid",
+            "uses x",
         ]
     );
 }
@@ -828,7 +829,9 @@ fn a_qualified_name_records_its_innermost_qualifier() {
             "global - name",
             "make Box none",
             "open index none",
+            "p - name_or_member",
             "path fs none",
+            "x - name_or_member",
         ]
     );
     assert_eq!(
@@ -1179,7 +1182,7 @@ app::Flag::operator int() const { return 1; }
             "method app::Flag::operator int",
         ]
     );
-    assert_eq!(references, ["calls SQUARE", "references Text"]);
+    assert_eq!(references, ["calls SQUARE", "uses on", "references Text"]);
 }
 
 #[test]
@@ -1560,6 +1563,300 @@ extern \"C\" { static void hook() {} }
     );
     let c = "static int count(void) { return 0; }\nint total(void) { return count(); }\n";
     assert_eq!(file_local("c", "a.c", c), ["a.c#count"]);
+}
+
+#[test]
+fn internal_linkage_holds_inside_preprocessor_conditionals_and_broken_parses() {
+    let file_local = |language: &str, path: &str, source: &str| -> Vec<String> {
+        let graph = builtin(language)
+            .unwrap()
+            .unwrap()
+            .extract(Path::new(path), source.as_bytes())
+            .unwrap();
+        let mut found: Vec<String> = graph.file_local.into_iter().map(|id| id.0).collect();
+        found.sort();
+        found
+    };
+    let c = "\
+#if USE_GIF
+static void next(void);
+static void next(void) {}
+#ifdef DEEP
+static int deep(void) { return 1; }
+#endif
+#else
+static void other(void) {}
+#endif
+void f(void) { static int counter; }
+";
+    assert_eq!(
+        file_local("c", "a.c", c),
+        ["a.c#deep", "a.c#next", "a.c#next@3", "a.c#other"]
+    );
+    let cpp = "\
+#if X
+namespace app { static void helper() {} }
+#endif
+class Pool {
+#if Y
+  static void make() {}
+#endif
+};
+";
+    assert_eq!(file_local("cpp", "a.cpp", cpp), ["a.cpp#app::helper"]);
+    // Branches that open a block each leave the rest of the file in an
+    // error node.
+    let broken = "\
+#if LV_USE
+void f(int d) {
+    switch(d) {
+#if D == 8
+        case 1: {
+#elif D == 16
+        case 2: {
+#endif
+            break;
+        }
+    }
+}
+static void helper(void)
+{
+}
+#endif
+";
+    assert_eq!(file_local("c", "a.c", broken), ["a.c#helper"]);
+}
+
+/// The names a source refers to as values (`uses` references).
+fn uses(language: &str, path: &str, source: &str) -> Vec<String> {
+    extracted(language, path, source)
+        .1
+        .into_iter()
+        .filter_map(|r| r.strip_prefix("uses ").map(str::to_owned))
+        .collect()
+}
+
+/// The calls whose callee no name tells, as `form name key`.
+fn dynamic_calls(language: &str, path: &str, source: &str) -> Vec<String> {
+    let graph = builtin(language)
+        .unwrap()
+        .unwrap()
+        .extract(Path::new(path), source.as_bytes())
+        .unwrap();
+    graph
+        .dynamic_calls
+        .iter()
+        .map(|c| {
+            let key = c.key.as_deref().unwrap_or("-");
+            format!(
+                "{} {} {} L{} in {}",
+                c.form.name(),
+                c.name,
+                key,
+                c.line,
+                c.from.0
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn calls_no_name_tells_are_kept_apart_from_references() {
+    let c = "\
+static int (*table[2])(int);
+int run(int (*cb)(int), int (*fp)(int), int i) {
+    cb(i);
+    (*fp)(i);
+    return table[i](i);
+}
+";
+    assert_eq!(
+        dynamic_calls("c", "a.c", c),
+        [
+            "variable cb - L3 in a.c#run",
+            "variable fp - L4 in a.c#run",
+            "member table - L5 in a.c#run",
+        ]
+    );
+    // Neither is also a reference by name.
+    assert_eq!(extracted("c", "a.c", c).1, Vec::<String>::new());
+    let cpp = "\
+void Bus::emit(const std::string &name, Handler h, Log &out) {
+    handlers_[name](1);
+    handlers_[\"save\"](2);
+    h(3);
+    // Neither is a call no name tells: an operator of what a call
+    // returns, and an operator call the parser misreads as `out(5)`.
+    Opt(level)[\"-l\"](4);
+    out.operator<<(5);
+}
+";
+    assert_eq!(
+        dynamic_calls("cpp", "a.cpp", cpp),
+        [
+            "member handlers_ - L2 in a.cpp#Bus::emit",
+            "member handlers_ save L3 in a.cpp#Bus::emit",
+            "variable h - L4 in a.cpp#Bus::emit",
+        ]
+    );
+    let python = "\
+def dispatch(self, name, handler, req):
+    self.handlers[name](req)
+    HANDLERS[\"save\"](req)
+    getattr(self, \"on_\" + name)()
+    method = getattr(self, \"close\")
+    handler(req)
+    f\"{name}\"
+";
+    assert_eq!(
+        dynamic_calls("python", "a.py", python),
+        [
+            "member self.handlers - L2 in a.py#dispatch",
+            "member HANDLERS save L3 in a.py#dispatch",
+            "getattr self - L4 in a.py#dispatch",
+            "getattr self close L5 in a.py#dispatch",
+            "variable handler - L6 in a.py#dispatch",
+        ]
+    );
+    let javascript = "\
+function route(req, next) {
+    this[req.method](req);
+    handlers['save'](req);
+    handlers[`on${req.kind}`](req);
+    next();
+}
+";
+    assert_eq!(
+        dynamic_calls("javascript", "a.js", javascript),
+        [
+            "member this - L2 in a.js#route",
+            "member handlers save L3 in a.js#route",
+            "member handlers - L4 in a.js#route",
+            "variable next - L5 in a.js#route",
+        ]
+    );
+    let typescript = "\
+function route(req: Request, next: () => void) {
+    handlers[\"save\"](req);
+    next();
+}
+";
+    assert_eq!(
+        dynamic_calls("typescript", "a.ts", typescript),
+        [
+            "member handlers save L2 in a.ts#route",
+            "variable next - L3 in a.ts#route",
+        ]
+    );
+    let rust = "\
+fn run(ops: &[fn(u8)], f: impl Fn(u8), i: usize) {
+    ops[i](1);
+    f(2);
+}
+";
+    assert_eq!(
+        dynamic_calls("rust", "a.rs", rust),
+        ["member ops - L2 in a.rs#run", "variable f - L3 in a.rs#run"]
+    );
+}
+
+#[test]
+fn functions_named_as_values_are_uses_references() {
+    let c = "\
+struct cmd { int (*run)(int); };
+static struct cmd cmds[] = { { on_add }, { .run = on_sub } };
+node_t *set(struct list *l, int n) {
+    int local = 1; int arr[4];
+    register_cb(on_click, &on_key, l, n, local, arr);
+    handler_fn h = on_tick;
+    l->hook = &on_hook;
+    return 0;
+}
+";
+    assert_eq!(
+        uses("c", "a.c", c),
+        [
+            "on_add", "on_sub", "on_click", "on_key", "on_tick", "on_hook"
+        ]
+    );
+    let cpp = "\
+void View::start() {
+    std::thread t(&View::worker, this);
+    sort(items, View::less);
+    std::function<void()> f = tick;
+}
+";
+    // `items` is not declared here, so it may be a function.
+    assert_eq!(
+        uses("cpp", "a.cpp", cpp),
+        ["worker", "items", "less", "tick"]
+    );
+    let python = "\
+class Window(Base):
+    def wire(self, button, data):
+        button.connect(self.on_click)
+        run(handler, data, other.attr, key=self.on_key, cb=done)
+        self.callback = on_done
+        table = {\"save\": save, \"load\": load}
+        steps = [first, second]
+";
+    assert_eq!(
+        uses("python", "a.py", python),
+        [
+            "on_click", "handler", "on_key", "done", "on_done", "save", "load", "first", "second"
+        ]
+    );
+    let javascript = "\
+function wire(el, opts) {
+    el.addEventListener('click', onClick);
+    el.addEventListener('key', this.onKey, opts);
+    const api = { open: openPanel, close };
+    this.handler = this.onTick;
+    const cb = done;
+    go([first], this.onBound.bind(this));
+    return <Button onClick={handleClick} />;
+}
+";
+    assert_eq!(
+        uses("javascript", "a.jsx", javascript),
+        [
+            "onClick",
+            "onKey",
+            "openPanel",
+            "close",
+            "onTick",
+            "done",
+            "first",
+            "onBound",
+            "handleClick"
+        ]
+    );
+    let typescript = "\
+function wire(el: Element, opts: object) {
+    el.addEventListener('click', onClick, opts);
+    const api = { open: openPanel };
+}
+";
+    assert_eq!(
+        uses("typescript", "a.ts", typescript),
+        ["onClick", "openPanel"]
+    );
+    let rust = "\
+fn wire(items: Vec<Item>, limit: usize) {
+    let mapped = items.iter().map(Item::key);
+    spawn(worker, limit);
+    let cb = on_done;
+    let table = Table { run: crate::ops::run, close };
+    let list = [first, second];
+    let pos = std::cmp::max(a, b);
+}
+";
+    assert_eq!(
+        uses("rust", "a.rs", rust),
+        [
+            "key", "worker", "on_done", "run", "first", "second", "a", "b"
+        ]
+    );
 }
 
 #[test]

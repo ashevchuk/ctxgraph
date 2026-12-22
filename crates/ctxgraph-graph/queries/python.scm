@@ -96,3 +96,56 @@
     (tuple_pattern . (_) . (identifier) @binding.name .)
   ]
   right: (_) @binding.value_of)
+
+; Functions named as values: passed, assigned or written in a collection.
+; Of members only the enclosing object's (`self.on_click`): another
+; object's attribute is far more often data than a bound method.
+(call arguments: (argument_list (identifier) @name @reference.uses))
+
+(call
+  arguments: (argument_list
+    (keyword_argument value: (identifier) @name) @reference.uses))
+
+(call
+  arguments: (argument_list
+    (attribute
+      object: (identifier) @_object
+      attribute: (identifier) @name) @reference.uses)
+  (#any-of? @_object "self" "cls"))
+
+(call
+  arguments: (argument_list
+    (keyword_argument
+      value: (attribute
+        object: (identifier) @_object
+        attribute: (identifier) @name)) @reference.uses)
+  (#any-of? @_object "self" "cls"))
+
+(assignment right: (identifier) @name @reference.uses)
+
+(assignment
+  right: (attribute
+    object: (identifier) @_object
+    attribute: (identifier) @name) @reference.uses
+  (#any-of? @_object "self" "cls"))
+
+(list (identifier) @name @reference.uses)
+
+(tuple (identifier) @name @reference.uses)
+
+(set (identifier) @name @reference.uses)
+
+(pair value: (identifier) @name @reference.uses)
+
+; Calls whose callee no name tells (of a member: taken from a variable or
+; field, not from what a call returns): of an element of a dict or list, and
+; getattr, called or not.
+(call
+  function: (subscript
+    value: [(identifier) (attribute)] @name
+    subscript: (_) @dynamic.key)) @dynamic.member
+
+(call
+  function: (identifier) @_getattr
+  arguments: (argument_list . (_) @name . (_) @dynamic.key)
+  (#eq? @_getattr "getattr")) @dynamic.getattr

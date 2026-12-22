@@ -301,8 +301,8 @@ range and node id."
     }
 
     #[tool(
-        description = "Definitions connected to one definition: what it calls, imports, \
-contains or inherits (out) and what does that to it (in)."
+        description = "Definitions connected to one definition: what it calls, names as a \
+value (uses), imports, contains or inherits (out) and what does that to it (in)."
     )]
     async fn graph_neighbors(
         &self,

@@ -6,7 +6,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use ctxgraph_core::graph::{
-    Ambiguity, Direction, EdgeKind, Node, NodeId, NodeKind, Unlinked, UnlinkedReference,
+    Ambiguity, Direction, DynamicForm, EdgeKind, Node, NodeId, NodeKind, Unlinked,
+    UnlinkedReference,
 };
 use ctxgraph_core::journal::JournalInput;
 use ctxgraph_core::output::{LineRange, SearchMode, SearchQuery, SourceId};
@@ -519,6 +520,22 @@ fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+fn dynamic_reason(form: DynamicForm, key: Option<&str>) -> String {
+    match (form, key) {
+        (DynamicForm::Variable, _) => {
+            "a call of a variable or parameter, whose value the graph does not know".to_owned()
+        }
+        (DynamicForm::Member, Some(key)) => {
+            format!("a call of the member stored under \"{key}\", which no name tells")
+        }
+        (DynamicForm::Member, None) => "a call of a member chosen at run time".to_owned(),
+        (DynamicForm::Getattr, Some(key)) => {
+            format!("getattr of \"{key}\", a method looked up by its name at run time")
+        }
+        (DynamicForm::Getattr, None) => "getattr of a name chosen at run time".to_owned(),
+    }
+}
+
 fn ambiguity_reason(reason: Ambiguity, max_candidates: usize) -> String {
     match reason {
         Ambiguity::TooManyDefinitions => format!("more than {max_candidates}"),
@@ -616,6 +633,7 @@ fn break_reason(why: &Unlinked, max_candidates: usize) -> Listed {
             0,
             format!("through a field of {owner} (a function pointer or a stored callback)"),
         ),
+        Unlinked::Dynamic { form, key } => Listed::Rank(0, dynamic_reason(*form, key.as_deref())),
         Unlinked::NoMember(owner) => Listed::Rank(
             1,
             format!("{owner} has no member of that name the graph knows"),
@@ -701,9 +719,14 @@ pub fn graph_overview(setup: &Setup, limit: usize) -> Result<String> {
             let _ = writeln!(answer.text, "  {} ({count} {noun})", path.display());
         }
         answer.text.push_str("Most referenced:\n");
-        for (node, uses) in &overview.most_referenced {
+        for (node, references) in &overview.most_referenced {
             let line = answer.describe(node);
-            let _ = writeln!(answer.text, "  {uses} uses  {line}");
+            let noun = if *references == 1 {
+                "reference"
+            } else {
+                "references"
+            };
+            let _ = writeln!(answer.text, "  {references} {noun}  {line}");
         }
         write_parts(&mut answer.text, &project_parts(setup, store)?, limit);
         Ok(answer)

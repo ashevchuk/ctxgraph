@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use ctxgraph_core::graph::{
-    AmbiguousReference, Binding, CALL_STEP, Candidate, Confidence, Direction, ENCLOSING_FIELD,
-    Edge, EdgeKind, FileGraph, FileLink, FileLinks, FileRecord, GraphOverview, GraphStats,
-    HELD_STEPS, ImportedFiles, Node, NodeId, NodeKind, Qualifier, Receiver, ReferenceRules,
-    ReferenceSite, Resolution, Score, Span, Step, TypeOf, TypeOfKind, Unlinked, UnlinkedReference,
-    ValueType, adapted_types, binding_for, expand_types, held_types, is_object_path, last_part,
-    resolve_reference, same_tail, steps,
+    AmbiguousReference, Binding, CALL_STEP, Candidate, Confidence, Direction, DynamicForm,
+    ENCLOSING_FIELD, Edge, EdgeKind, FileGraph, FileLink, FileLinks, FileRecord, GraphOverview,
+    GraphStats, HELD_STEPS, ImportedFiles, Node, NodeId, NodeKind, Qualifier, Receiver,
+    ReferenceRules, ReferenceSite, Resolution, Score, Span, Step, TypeOf, TypeOfKind, Unlinked,
+    UnlinkedReference, ValueType, adapted_types, binding_for, expand_types, held_types,
+    is_object_path, last_part, resolve_reference, same_tail, steps,
 };
 use ctxgraph_core::traits::GraphStore;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -148,11 +148,18 @@ fn union_bits(bits: &mut Vec<u64>, other: &[u64]) {
 /// Whether what `path` imports decides among `candidates` for a reference
 /// made from there: a name with definitions in several files, or a
 /// definition local to another file.
-fn depends_on_imports(receiver: Receiver, candidates: &[Candidate], path: &Path) -> bool {
+fn depends_on_imports(
+    kind: &EdgeKind,
+    receiver: Receiver,
+    candidates: &[Candidate],
+    path: &Path,
+) -> bool {
     let by_name = matches!(
         receiver,
         Receiver::Name | Receiver::NameOrMember | Receiver::None
     );
+    // A function named as a value links only within what the file imports.
+    let used_elsewhere = *kind == EdgeKind::Uses && candidates.iter().any(|c| c.node.path != path);
     let first = candidates.first().map(|c| c.node.path.as_os_str());
     let spread = candidates
         .iter()
@@ -160,7 +167,7 @@ fn depends_on_imports(receiver: Receiver, candidates: &[Candidate], path: &Path)
     let hidden = candidates
         .iter()
         .any(|c| c.file_local && c.node.path != path);
-    by_name && spread || hidden
+    by_name && (spread || used_elsewhere) || hidden
 }
 
 /// `refs.kind` of an import.
@@ -713,7 +720,7 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             self.learn(type_name(written), family)?;
         }
         let path = Path::new(&reference.path);
-        let needed = depends_on_imports(reference.receiver, candidates, path);
+        let needed = depends_on_imports(&reference.kind, reference.receiver, candidates, path);
         let imported = self.imported_for(path, needed, family)?;
         let imported = imported.and_then(|file| self.imports.closure(file));
         let known = |name: &str| self.known.get(name, family);
@@ -1030,7 +1037,7 @@ impl<'a, D: Definitions> Resolver<'a, D> {
         let needed = self
             .candidates
             .get(name, family)
-            .is_some_and(|found| depends_on_imports(receiver, found, place.path));
+            .is_some_and(|found| depends_on_imports(&EdgeKind::Calls, receiver, found, place.path));
         let imported = self.imported_for(place.path, needed, family)?;
         let imported = imported.and_then(|file| self.imports.closure(file));
         let known = |name: &str| self.known.get(name, family);
@@ -1409,6 +1416,40 @@ impl SqliteGraphStore {
             })
             .map_err(storage_error)?;
         rows.collect::<Result<_, _>>().map_err(storage_error)
+    }
+
+    /// The calls of `id` whose callee no name tells, as unlinked references.
+    fn dynamic_calls_of(&self, id: &NodeId) -> ctxgraph_core::Result<Vec<UnlinkedReference>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT DISTINCT form, name, key, line FROM dynamic_calls WHERE src = ?1
+                 ORDER BY line, name",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map([&id.0], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, u64>(3)?,
+                ))
+            })
+            .map_err(storage_error)?;
+        let mut found = Vec::new();
+        for row in rows {
+            let (form, name, key, line) = row.map_err(storage_error)?;
+            let form = DynamicForm::from_name(&form)
+                .ok_or_else(|| storage_error(format!("unknown dynamic call form {form}")))?;
+            found.push(UnlinkedReference {
+                name,
+                kind: EdgeKind::Calls,
+                line,
+                why: Unlinked::Dynamic { form, key },
+            });
+        }
+        Ok(found)
     }
 
     fn outgoing_references(
@@ -1967,6 +2008,7 @@ impl GraphStore for SqliteGraphStore {
                 });
             }
         }
+        found.extend(self.dynamic_calls_of(id)?);
         found.sort_by_key(|r| r.line);
         Ok(found)
     }
@@ -2285,6 +2327,24 @@ fn insert_graph(
                     file_id,
                     reference.receiver.name(),
                     reference.qualifier,
+                ])
+                .map_err(storage_error)?;
+        }
+        let mut insert_dynamic = tx
+            .prepare_cached(
+                "INSERT INTO dynamic_calls (src, form, name, key, line, file_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .map_err(storage_error)?;
+        for call in &graph.dynamic_calls {
+            insert_dynamic
+                .execute(params![
+                    call.from.0,
+                    call.form.name(),
+                    call.name,
+                    call.key,
+                    call.line,
+                    file_id,
                 ])
                 .map_err(storage_error)?;
         }

@@ -236,7 +236,7 @@ enum GraphCommand {
         node: String,
         #[arg(long, value_enum, default_value_t = Dir::Both)]
         direction: Dir,
-        /// Edge kind to follow (calls, imports, contains, references,
+        /// Edge kind to follow (calls, uses, imports, contains, references,
         /// inherits); repeatable; default all.
         #[arg(long = "kind")]
         kinds: Vec<String>,

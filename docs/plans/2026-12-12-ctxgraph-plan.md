@@ -261,12 +261,14 @@ design update before work starts.
    change a file behind the index's back and get a fresh answer naming it,
    that a held lock gives the mark and a queued path, and that an
    unchanged file gives neither.
-2. Where a path breaks: unnamed calls stored by the extractor (computed
-   member, `getattr`, collection element, with a literal key), the
-   unlinked calls of the reached nodes listed by `graph path` and MCP
-   `graph_path`. Check: a test per form and per reason; a path that exists
-   answers as before; paths of the four projects that find nothing read by
-   hand for whether the listed calls are where they break.
+2. Where a path breaks: the unlinked calls of the reached nodes listed by
+   `graph path` and MCP `graph_path` (done in 770344b). Then functions
+   named as values (`uses` references in the six queries), then calls the
+   graph cannot name (`dynamic_calls`: variables, computed members,
+   `getattr`, with a literal key). Check: a test per form and per reason;
+   a path that exists answers as before; refs, edges, index time and
+   communities of the four projects compared before and after; the
+   pulseview and genset-ctl callback paths found through `uses`.
 3. Function pointers: registrations (positional, designated, assignment),
    calls through `S.field`, field-to-field propagation. Check: a test per
    shape and for the unique-field fallback and the candidate limit; links

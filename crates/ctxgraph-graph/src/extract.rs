@@ -11,7 +11,8 @@
 //!   match are joined, outermost first.
 //! - `@local.type` with `@name`: a type name that means nothing outside the
 //!   captured node (a C++ template parameter); references to it are dropped.
-//! - `@local.file`: the definitions inside the captured node are seen only
+//! - `@local.file`: the definitions inside the captured node, unless it lies
+//!   in a class body, are seen only
 //!   in their own file and the files including it (C and C++ internal
 //!   linkage).
 //! - `@module.alias` with `@module.name` (and `@module.from`, the package
@@ -19,11 +20,16 @@
 //!   that name is a call on the module.
 //! - `@shadow.name`: a variable or parameter; a call by its name alone later
 //!   in its scope (see [`LanguageSpec::variable_scopes`]) means it and is
-//!   dropped.
+//!   kept as a call of a variable (a [`DynamicCall`]), a use dropped.
+//! - `@dynamic.<form>` with `@name` (and `@dynamic.key`): a call whose callee
+//!   no name tells, of the forms `variable`, `member` (`@name` the object)
+//!   and `getattr` ([`DynamicForm`]); the key is kept when it is a string
+//!   literal.
 //! - `@name` may be qualified or carry type arguments; the qualifiers of a
 //!   definition become its prefix.
 //! - `@reference.<kind>` with `@name`: a use of a name. Kinds: `call`,
-//!   `class`/`type`, `implementation`, `import`; anything else is custom.
+//!   `class`/`type`, `implementation`, `import`, `uses` (a function named
+//!   without being called); anything else is custom.
 //!
 //! Other captures (such as `@doc`) are ignored.
 
@@ -34,16 +40,16 @@ use std::sync::OnceLock;
 
 use crate::retained::RetainedTrees;
 use ctxgraph_core::graph::{
-    ANY_EXTENSION, Binding, CALL_STEP, Confidence, ELEMENT_STEP, ENCLOSING_FIELD, Edge, EdgeKind,
-    FileGraph, KEY_STEP, Node, NodeId, NodeKind, Receiver, Reference, Span, TypeOf, TypeOfKind,
-    VALUE_STEP,
+    ANY_EXTENSION, Binding, CALL_STEP, Confidence, DynamicCall, DynamicForm, ELEMENT_STEP,
+    ENCLOSING_FIELD, Edge, EdgeKind, FileGraph, KEY_STEP, Node, NodeId, NodeKind, Receiver,
+    Reference, Span, TypeOf, TypeOfKind, VALUE_STEP,
 };
 use ctxgraph_core::traits::Extractor;
 use ctxgraph_core::{Error, Result};
 use tree_sitter::{Language, Parser, Query, QueryCursor, QueryMatch, StreamingIterator};
 
 /// Bumped whenever the extraction logic changes output for the same query.
-const REVISION: u32 = 14;
+const REVISION: u32 = 16;
 /// How the built-in languages write the object a method runs on.
 const ENCLOSING_OBJECTS: &[&str] = &["self", "this", "cls"];
 /// Objects whose method is the parent's, not the enclosing type's own.
@@ -56,7 +62,13 @@ const ENCLOSING_TYPE: &str = "Self";
 const STANDARD_LIBRARY: &str = "std";
 const LOCAL_TYPE: &str = "local.type";
 const LOCAL_FILE: &str = "local.file";
+/// A C++ class body: `static` inside it makes a member, not internal linkage.
+const CLASS_BODY: &str = "field_declaration_list";
 const SHADOW_NAME: &str = "shadow.name";
+const DYNAMIC: &str = "dynamic.";
+const DYNAMIC_KEY: &str = "dynamic.key";
+/// The longest object text kept for a call of a computed member.
+const MAX_DYNAMIC_NAME: usize = 60;
 const MODULE_ALIAS: &str = "module.alias";
 const MODULE_NAME: &str = "module.name";
 const MODULE_FROM: &str = "module.from";
@@ -416,6 +428,11 @@ struct RefCapture {
     /// Byte range of the captured reference node.
     range: (usize, usize),
     line: u64,
+    /// Set for a call whose callee no name tells: its form and literal key.
+    dynamic: Option<(DynamicForm, Option<String>)>,
+    /// The parser left an error beside the name (C++ `x.operator<<(v)` read
+    /// as a call of `x`), so the name may not be what is called.
+    misparsed: bool,
 }
 
 impl Extractor for QueryExtractor {
@@ -520,27 +537,23 @@ impl QueryExtractor {
         let mut matches = cursor.matches(query, tree.root_node(), source.bytes);
         while let Some(found) = matches.next() {
             if let Some(local) = captured_node(found, names, LOCAL_FILE) {
-                file_local.push((local.start_byte(), local.end_byte()));
+                file_local.extend(file_level_range(local, &source));
                 continue;
             }
             if let Some(variable) = captured_node(found, names, SHADOW_NAME) {
                 shadows.extend(self.shadow(variable, &source));
                 continue;
             }
-            let is_binding = found
-                .captures()
-                .iter()
-                .any(|capture| names[capture.index as usize].starts_with(BINDING));
-            if is_binding {
+            if has_capture(found, names, BINDING) {
                 bindings.extend(self.binding(found, names, &source));
                 continue;
             }
-            let is_type_of = found
-                .captures()
-                .iter()
-                .any(|capture| names[capture.index as usize].starts_with(TYPE_OF));
-            if is_type_of {
+            if has_capture(found, names, TYPE_OF) {
                 type_of.extend(read_type_of(found, names, &source));
+                continue;
+            }
+            if has_capture(found, names, DYNAMIC) {
+                references.extend(read_dynamic_call(found, names, &source));
                 continue;
             }
             if let Some(local) = captured_node(found, names, MODULE_ALIAS) {
@@ -728,7 +741,7 @@ impl QueryExtractor {
             return None;
         }
         let (receiver, qualifier) = match kind {
-            EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits => {
+            EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits | EdgeKind::Uses => {
                 self.written_on(node, source)
             }
             EdgeKind::Imports => match imported_file(&source.text(node), self.spec.imports) {
@@ -745,6 +758,8 @@ impl QueryExtractor {
             name_range: (node.start_byte(), node.end_byte()),
             range: (found.node.start_byte(), found.node.end_byte()),
             line: found.node.start_position().row as u64 + 1,
+            dynamic: None,
+            misparsed: has_error_child(found.node),
         })
     }
 
@@ -1112,6 +1127,24 @@ fn name_of_object(object: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>
 }
 
 /// Whether the call of `name` is what `SIGNAL(name(int))` is given.
+/// The byte range of `node` unless a class body encloses it. Other
+/// enclosing nodes do not matter: C has no nested functions, and a
+/// preprocessor conditional inside a function body often leaves the rest of
+/// the file parsed as nested in that body.
+fn file_level_range<'tree>(
+    node: tree_sitter::Node<'tree>,
+    source: &Source<'tree>,
+) -> Option<(usize, usize)> {
+    let mut current = node;
+    while let Some(parent) = source.parent(current) {
+        if parent.kind() == CLASS_BODY {
+            return None;
+        }
+        current = parent;
+    }
+    Some((node.start_byte(), node.end_byte()))
+}
+
 fn is_in_member_macro<'tree>(name: tree_sitter::Node<'tree>, source: &Source<'tree>) -> bool {
     source
         .parent(name)
@@ -1761,6 +1794,71 @@ enum Container {
     Scope(usize),
 }
 
+/// A call whose callee no name tells (`@dynamic.<form>`).
+fn read_dynamic_call<'tree>(
+    found: &QueryMatch<'_, 'tree>,
+    names: &[&str],
+    source: &Source<'tree>,
+) -> Option<RefCapture> {
+    let (form, call) = found.captures().iter().find_map(|capture| {
+        let name = names[capture.index as usize];
+        let form = name.strip_prefix(DYNAMIC).filter(|_| name != DYNAMIC_KEY)?;
+        Some((DynamicForm::from_name(form)?, capture.node))
+    })?;
+    let object = captured_node(found, names, "name")?;
+    let written: String = source
+        .text(object)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let name: String = written.chars().take(MAX_DYNAMIC_NAME).collect();
+    let key = captured_node(found, names, DYNAMIC_KEY).and_then(|key| string_literal(key, source));
+    Some(RefCapture {
+        kind: EdgeKind::Calls,
+        name,
+        receiver: Receiver::None,
+        qualifier: None,
+        name_range: (object.start_byte(), object.end_byte()),
+        range: (call.start_byte(), call.end_byte()),
+        line: call.start_position().row as u64 + 1,
+        dynamic: Some((form, key)),
+        misparsed: false,
+    })
+}
+
+fn has_error_child(node: tree_sitter::Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(|child| child.is_error())
+}
+
+/// Whether a capture of `found` is named with `prefix`.
+fn has_capture(found: &QueryMatch<'_, '_>, names: &[&str], prefix: &str) -> bool {
+    found
+        .captures()
+        .iter()
+        .any(|capture| names[capture.index as usize].starts_with(prefix))
+}
+
+/// The text of a string literal without its quotes; `None` for anything
+/// else, an interpolated string included.
+fn string_literal<'tree>(node: tree_sitter::Node<'tree>, source: &Source<'tree>) -> Option<String> {
+    if !node.kind().contains("string") {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let mut text = String::new();
+    for part in node.named_children(&mut cursor) {
+        match part.kind() {
+            "string_content" | "string_fragment" | "escape_sequence" => {
+                text.push_str(&source.text(part));
+            }
+            "string_start" | "string_end" => {}
+            _ => return None,
+        }
+    }
+    Some(text)
+}
+
 /// The node of the capture called `wanted` in `found`.
 fn captured_node<'tree>(
     found: &QueryMatch<'_, 'tree>,
@@ -1774,9 +1872,9 @@ fn captured_node<'tree>(
         .map(|capture| capture.node)
 }
 
-/// Drops the calls by a name alone that mean a variable declared before
-/// them in an enclosing scope, unless a definition of that name lies in the
-/// scope too.
+/// Marks the calls by a name alone that mean a variable declared before
+/// them in an enclosing scope as calls of a variable, and drops such uses,
+/// unless a definition of that name lies in the scope too.
 fn drop_shadowed(
     references: &mut Vec<RefCapture>,
     shadows: &[Shadow],
@@ -1797,13 +1895,18 @@ fn drop_shadowed(
                     .any(|d| d.name == call.name && within(shadow.scope, d.range))
         })
     };
-    references.retain(|call| {
-        let by_name = matches!(call.receiver, Receiver::Name | Receiver::NameOrMember);
-        !(call.kind == EdgeKind::Calls
-            && by_name
+    let by_variable = |call: &RefCapture| {
+        matches!(call.receiver, Receiver::Name | Receiver::NameOrMember)
             && call.qualifier.is_none()
-            && means_variable(call))
-    });
+            && call.dynamic.is_none()
+            && means_variable(call)
+    };
+    references.retain(|r| !((r.kind == EdgeKind::Uses || r.misparsed) && by_variable(r)));
+    for call in references.iter_mut() {
+        if call.kind == EdgeKind::Calls && by_variable(call) {
+            call.dynamic = Some((DynamicForm::Variable, None));
+        }
+    }
 }
 
 /// Whether a captured function or method has no body: a C or C++
@@ -2182,12 +2285,26 @@ impl<'a> Builder<'a> {
         let positions: Vec<usize> = references.iter().map(|r| r.range.0).collect();
         let innermost = self.innermost_at(&positions);
         let mut seen = HashSet::new();
+        let mut seen_dynamic = HashSet::new();
         graph.bindings = self.bindings(bindings);
         let declared_again = declared_more_than_once(&graph.bindings);
         for (reference, innermost) in references.into_iter().zip(innermost) {
             let Some(from) = self.owner_of(&reference, innermost) else {
                 continue;
             };
+            if let Some((form, key)) = reference.dynamic {
+                let call = DynamicCall {
+                    from,
+                    form,
+                    name: reference.name,
+                    key,
+                    line: reference.line,
+                };
+                if seen_dynamic.insert(call.clone()) {
+                    graph.dynamic_calls.push(call);
+                }
+                continue;
+            }
             // The object of a call on a value may be another variable of
             // the same name further down.
             let object = reference
@@ -2318,6 +2435,7 @@ fn edge_kind(name: &str) -> EdgeKind {
         "class" | "type" => EdgeKind::References,
         "implementation" => EdgeKind::Inherits,
         "import" => EdgeKind::Imports,
+        "uses" => EdgeKind::Uses,
         other => EdgeKind::Custom(other.to_owned()),
     }
 }

@@ -53,11 +53,10 @@
   type: (_) @type_of.type
   declarator: (_) @type_of.alias)
 
-; Internal linkage: `static` at the top level.
-(translation_unit
-  [(function_definition (storage_class_specifier) @_static)
-   (declaration (storage_class_specifier) @_static)] @local.file
-  (#eq? @_static "static"))
+; Internal linkage: `static` wherever it is written.
+([(function_definition (storage_class_specifier) @_static)
+  (declaration (storage_class_specifier) @_static)] @local.file
+ (#eq? @_static "static"))
 
 ; Variables and parameters, which shadow functions of their name.
 (declaration
@@ -65,16 +64,51 @@
     (identifier) @shadow.name
     (init_declarator declarator: (identifier) @shadow.name)
     (init_declarator declarator: (pointer_declarator declarator: (identifier) @shadow.name))
+    (array_declarator declarator: (identifier) @shadow.name)
+    (init_declarator declarator: (array_declarator declarator: (identifier) @shadow.name))
   ])
 
-(function_definition
-  declarator: (function_declarator
-    parameters: (parameter_list
-      (parameter_declaration
-        declarator: [
-          (identifier) @shadow.name
-          (pointer_declarator declarator: (identifier) @shadow.name)
-          (function_declarator
-            declarator: (parenthesized_declarator
-              (pointer_declarator declarator: (identifier) @shadow.name)))
-        ]))))
+; Parameters, also of functions returning a pointer, whose declarator
+; wraps the parameter list.
+(parameter_declaration
+  declarator: [
+    (identifier) @shadow.name
+    (pointer_declarator declarator: (identifier) @shadow.name)
+    (function_declarator
+      declarator: (parenthesized_declarator
+        (pointer_declarator declarator: (identifier) @shadow.name)))
+  ])
+
+; Functions named as values: passed, assigned or written in an
+; initializer, with `&` or without.
+(argument_list
+  [(identifier) @name
+   (pointer_expression operator: "&" argument: (identifier) @name)] @reference.uses)
+
+(initializer_list
+  [(identifier) @name
+   (pointer_expression operator: "&" argument: (identifier) @name)] @reference.uses)
+
+(initializer_pair
+  value: [(identifier) @name
+          (pointer_expression operator: "&" argument: (identifier) @name)] @reference.uses)
+
+(init_declarator
+  value: [(identifier) @name
+          (pointer_expression operator: "&" argument: (identifier) @name)] @reference.uses)
+
+(assignment_expression
+  right: [(identifier) @name
+          (pointer_expression operator: "&" argument: (identifier) @name)] @reference.uses)
+
+; Calls whose callee no name tells (of a member: taken from a variable or
+; field, not from what a call returns): through a pointer variable, or of an
+; element of an array of functions.
+(call_expression
+  function: (parenthesized_expression
+    (pointer_expression argument: (identifier) @name))) @dynamic.variable
+
+(call_expression
+  function: (subscript_expression
+    argument: [(identifier) (field_expression)] @name
+    index: (_) @dynamic.key)) @dynamic.member

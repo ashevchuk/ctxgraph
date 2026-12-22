@@ -193,6 +193,20 @@ ALTER TABLE bindings ADD COLUMN line INTEGER NOT NULL DEFAULT 0;
     r"
 ALTER TABLE nodes ADD COLUMN declaration INTEGER NOT NULL DEFAULT 0;
 ",
+    // Calls whose callee no name tells (design 5.16); files are extracted
+    // again, as above.
+    r"
+CREATE TABLE dynamic_calls (
+    src TEXT NOT NULL,
+    form TEXT NOT NULL,
+    name TEXT NOT NULL,
+    key TEXT,
+    line INTEGER NOT NULL,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE
+);
+CREATE INDEX dynamic_calls_src ON dynamic_calls(src);
+CREATE INDEX dynamic_calls_file ON dynamic_calls(file_id);
+",
 ];
 
 /// Schema version this build writes.

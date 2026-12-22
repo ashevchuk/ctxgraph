@@ -108,15 +108,10 @@
 ; Internal linkage: an anonymous namespace, and `static` outside a class.
 (namespace_definition !name) @local.file
 
-(translation_unit
-  [(function_definition (storage_class_specifier) @_static)
-   (declaration (storage_class_specifier) @_static)] @local.file
-  (#eq? @_static "static"))
-
-(declaration_list
-  [(function_definition (storage_class_specifier) @_static)
-   (declaration (storage_class_specifier) @_static)] @local.file
-  (#eq? @_static "static"))
+; The extractor leaves out what lies in a class body.
+([(function_definition (storage_class_specifier) @_static)
+  (declaration (storage_class_specifier) @_static)] @local.file
+ (#eq? @_static "static"))
 
 ; Variables and parameters, which shadow functions of their name.
 (declaration
@@ -124,21 +119,22 @@
     (identifier) @shadow.name
     (init_declarator declarator: (identifier) @shadow.name)
     (init_declarator declarator: (pointer_declarator declarator: (identifier) @shadow.name))
+    (array_declarator declarator: (identifier) @shadow.name)
+    (init_declarator declarator: (array_declarator declarator: (identifier) @shadow.name))
     (init_declarator declarator: (reference_declarator (identifier) @shadow.name))
   ])
 
-(function_definition
-  declarator: (function_declarator
-    parameters: (parameter_list
-      (parameter_declaration
-        declarator: [
-          (identifier) @shadow.name
-          (pointer_declarator declarator: (identifier) @shadow.name)
-          (reference_declarator (identifier) @shadow.name)
-          (function_declarator
-            declarator: (parenthesized_declarator
-              (pointer_declarator declarator: (identifier) @shadow.name)))
-        ]))))
+; Parameters, also of functions returning a pointer, whose declarator
+; wraps the parameter list.
+(parameter_declaration
+  declarator: [
+    (identifier) @shadow.name
+    (pointer_declarator declarator: (identifier) @shadow.name)
+    (reference_declarator (identifier) @shadow.name)
+    (function_declarator
+      declarator: (parenthesized_declarator
+        (pointer_declarator declarator: (identifier) @shadow.name)))
+  ])
 
 (lambda_expression
   declarator: (abstract_function_declarator
@@ -180,3 +176,42 @@
       (structured_binding_declarator . (identifier) . (identifier) @binding.name .))
   ]
   right: (_) @binding.value_of)
+
+; Functions named as values: passed, assigned or written in an
+; initializer, with `&` or without.
+(argument_list
+  [(identifier) @name
+   (qualified_identifier) @name
+   (pointer_expression operator: "&" argument: [(identifier) (qualified_identifier)] @name)] @reference.uses)
+
+(initializer_list
+  [(identifier) @name
+   (qualified_identifier) @name
+   (pointer_expression operator: "&" argument: [(identifier) (qualified_identifier)] @name)] @reference.uses)
+
+(initializer_pair
+  value: [(identifier) @name
+          (qualified_identifier) @name
+          (pointer_expression operator: "&" argument: [(identifier) (qualified_identifier)] @name)] @reference.uses)
+
+(init_declarator
+  value: [(identifier) @name
+          (qualified_identifier) @name
+          (pointer_expression operator: "&" argument: [(identifier) (qualified_identifier)] @name)] @reference.uses)
+
+(assignment_expression
+  right: [(identifier) @name
+          (qualified_identifier) @name
+          (pointer_expression operator: "&" argument: [(identifier) (qualified_identifier)] @name)] @reference.uses)
+
+; Calls whose callee no name tells (of a member: taken from a variable or
+; field, not from what a call returns): through a pointer variable, or of an
+; element of an array or map of functions.
+(call_expression
+  function: (parenthesized_expression
+    (pointer_expression argument: (identifier) @name))) @dynamic.variable
+
+(call_expression
+  function: (subscript_expression
+    argument: [(identifier) (field_expression) (qualified_identifier)] @name
+    indices: (subscript_argument_list . (_) @dynamic.key))) @dynamic.member

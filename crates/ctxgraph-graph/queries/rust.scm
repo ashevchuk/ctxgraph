@@ -133,3 +133,39 @@
 (for_expression
   pattern: (tuple_pattern . (_) . (identifier) @binding.name .)
   value: (_) @binding.value_of)
+
+; Functions named as values: passed, assigned or written in a struct or
+; array.
+(arguments (identifier) @name @reference.uses)
+
+(arguments
+  (scoped_identifier
+    path: (_) @_path
+    name: (identifier) @name) @reference.uses
+  (#not-match? @_path "^(std|core|alloc)(::|$)"))
+
+(field_initializer value: (identifier) @name @reference.uses)
+
+(field_initializer
+  value: (scoped_identifier
+    path: (_) @_path
+    name: (identifier) @name) @reference.uses
+  (#not-match? @_path "^(std|core|alloc)(::|$)"))
+
+(let_declaration value: (identifier) @name @reference.uses)
+
+(let_declaration
+  value: (scoped_identifier
+    path: (_) @_path
+    name: (identifier) @name) @reference.uses
+  (#not-match? @_path "^(std|core|alloc)(::|$)"))
+
+(assignment_expression right: (identifier) @name @reference.uses)
+
+(array_expression (identifier) @name @reference.uses)
+
+; Calls whose callee no name tells (of a member: taken from a variable or
+; field, not from what a call returns): of an element of a slice or map of
+; functions.
+(call_expression
+  function: (index_expression . [(identifier) (field_expression) (scoped_identifier)] @name . (_) @dynamic.key)) @dynamic.member

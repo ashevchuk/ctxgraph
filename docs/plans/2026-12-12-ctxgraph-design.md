@@ -380,7 +380,11 @@ the error log (anti-goal A2). The hook enforces its own deadline.
   visible. A C or C++ definition with internal linkage, declared `static`
   outside a class or inside an anonymous namespace, is visible only in its
   own file and in the files that include it, directly or not
-  (`FileGraph::file_local`, captured as `@local.file`). A function or
+  (`FileGraph::file_local`, captured as `@local.file`). Only a class body
+  around `static` makes it something else, a member: whatever else the
+  parser puts around it does not count, as a preprocessor conditional
+  inside a function body often leaves the rest of the file parsed as
+  nested in that body. A function or
   method declared without a body (a C or C++ prototype, a member declared
   in its class and defined outside it, a TypeScript signature) is a
   declaration (`FileGraph::declarations`). A reference that resolves to a
@@ -1202,7 +1206,8 @@ file text, which the rules above keep on purpose.
 
 ### 5.16 Where the graph stops knowing (partly built)
 
-Four changes to the graph half (only the last is built), all following
+Four changes to the graph half (built: places that went stale, the
+break report of a path and functions named as values), all following
 the rule that an answer the graph cannot back is stated as such instead
 of guessed or left out. The shapes come from spannercg (MIT;
 `c-fnptr-synthesizer.ts`, `dynamic-boundaries.ts`,
@@ -1227,11 +1232,9 @@ of guessed or left out. The shapes come from spannercg (MIT;
     `neighbors` and `path` show how they came about. More than
     `graph.max_reference_candidates` functions for one field leaves the
     call ambiguous, as for any other reference.
-  Not covered at first: tables built by macros, and callbacks registered by
-  passing a function to another function (`set_handler(obj, on_click)`),
-  the common shape in embedded C libraries. A broken path (below) lists
-  the call through the field, not where the function was registered: the
-  graph does not store a function named as a value.
+  Not covered at first: tables built by macros. A function registered by
+  passing it to another function (`set_handler(obj, on_click)`, the common
+  shape in embedded C libraries) is a `uses` edge (below), not a call.
 - **Where a path breaks.** When `graph path` finds no path, it says where
   the search ended instead of only "No path": the calls in the
   definitions it reached that link to nothing. Each carries its place and
@@ -1252,12 +1255,49 @@ of guessed or left out. The shapes come from spannercg (MIT;
   200 definitions reached are examined and up to 20 calls listed, so a
   search that loaded thousands of nodes does not resolve them all again.
   Only a search that follows outgoing calls (the default) gets the list.
-  The extractor additionally stores, as a
-  reference without a name, a call it cannot name at all: a computed member
-  (`handlers[key]()`, `obj[name]()`), Python `getattr(...)(...)`, a call of
-  an element of a collection; with a string literal as the key, the key is
-  kept, so the agent can look for its handlers. The graph itself is not
-  changed by this and no edge is guessed.
+  Calls the graph cannot name (below) are listed first, with calls
+  through a field. The graph itself is not changed by this and no edge is
+  guessed.
+- **Functions named as values.** A function or method named without
+  being called is a reference of the kind `uses` (`EdgeKind::Uses`,
+  captured as `@reference.uses`): passed as an argument
+  (`lv_obj_add_event_cb(btn, on_click, ...)`,
+  `srd_pd_output_callback_add(s, t, Signal::callback, this)`,
+  `button.clicked.connect(self.on_click)`,
+  `el.addEventListener("click", this.onClick)`), assigned
+  (`x->fn = f`, `self.cb = f`), or written in an initializer, array, dict
+  or object literal (`{ "add", cmd_add }`, `.fn = f`, `{"save": save}`,
+  `{ onClick: handle }`), with `&` in front or not. It is resolved like a
+  call by its name, qualifier or object, but links only to functions and
+  methods, never to a constructor (an exception type given to a test
+  macro names the type, not its constructor). As most names passed or
+  assigned are variables and constants, a name written alone links only to
+  a function in its own file or in a file it imports or includes, directly
+  or not; a qualified name or one on an object resolves as a call does. A
+  name that is a variable, parameter or local array in scope
+  (`@shadow.name`) is dropped as for calls; a name the project does not
+  define as a function resolves to nothing, as most passed values do.
+  `neighbors` and `path` follow `uses` edges like any other, so
+  `graph path ui_init btn_start_cb` finds `ui_init --uses--> btn_start_cb`:
+  the registration is the step the path takes. Edges of this kind count
+  in "most referenced" and in the links of communities.
+- **Calls the graph cannot name.** Three forms (`DynamicForm`): a call of
+  a variable or parameter in scope (`cb(x)`, `handler(req)`, C's
+  `(*fp)(x)`), which the extractor used to drop as not meaning a function
+  of that name, and still drops where the parser left an error beside the
+  name (tree-sitter-cpp reads `out.operator<<(v)` as a call of `out`); a call of a computed member (`handlers[key]()`,
+  `obj[name]()`, `this[method]()`, `table[i](x)`; captured as
+  `@dynamic.member`, only on a variable, field or `this`: a member of
+  what a call returns is a C++ operator chain such as Catch's
+  `Opt(x)["-l"]("--list")`); and Python's `getattr(obj, name)`, called or not
+  (`@dynamic.getattr`). Each is stored in `dynamic_calls` (source
+  definition, form, the variable or object as written, a key, line;
+  `FileGraph::dynamic_calls`), not as a reference, so resolution never
+  sees it. The key is kept only when it is a string literal (captured as
+  `@dynamic.key`), so the agent can look for what is stored under it.
+  `GraphStore::unlinked_references` returns them as `Unlinked::Dynamic`,
+  and where a path breaks they are listed first, with calls through a
+  field.
 - **Generated files rank last.** A definition in a generated file
   (`graph.generated_files`, globs; by default Qt's `moc_*`, `ui_*.h`,
   `qrc_*`, protobuf's `*.pb.*` and `*_pb2.py`, and `*.g.*`) is listed after
@@ -1423,7 +1463,11 @@ or releases without an explicit request.
   marked INFERRED with origin `function-pointer`; a broken path lists its
   unlinked calls instead of guessing an edge; generated files rank last
   rather than being hidden; stale places found by hashing the answered
-  files at query time.
+  files at query time. A function named alone as a value links only
+  within its file and what it imports, never to a constructor; calls no
+  name tells are stored apart from references; `static` is internal
+  linkage anywhere but in a C++ class body; "most referenced" counts are
+  worded as references, since `uses` is now an edge kind.
 
 ## 11. Left to the builder
 
