@@ -252,3 +252,25 @@ design update before work starts.
 2. `Receiver` on references, `graph.library_methods`, the reason of an
    ambiguous reference. Check: resolution tests; links of four projects
    compared before and after, samples read.
+
+### Where the graph stops knowing (design 5.16)
+
+1. Stale places: hash the files an answer names, mark changed or missing
+   ones, queue them for re-extraction. Check: a test that edits a file
+   behind the index's back and gets the mark and a fresh answer after the
+   queue is drained; an unchanged file gets no mark.
+2. Where a path breaks: unnamed calls stored by the extractor (computed
+   member, `getattr`, collection element, with a literal key), the
+   unlinked calls of the reached nodes listed by `graph path` and MCP
+   `graph_path`. Check: a test per form and per reason; a path that exists
+   answers as before; paths of the four projects that find nothing read by
+   hand for whether the listed calls are where they break.
+3. Function pointers: registrations (positional, designated, assignment),
+   calls through `S.field`, field-to-field propagation. Check: a test per
+   shape and for the unique-field fallback and the candidate limit; links
+   of wiki, pulseview and genset-ctl compared before and after, samples
+   read.
+4. Generated files: `graph.generated_files`, the first-lines check, the
+   order in name lookups and ambiguity lists. Check: tests of both signs
+   and of a look-alike (a comment mentioning generated values); a
+   generated definition is still listed and still resolves.
