@@ -1760,6 +1760,118 @@ fn run(ops: &[fn(u8)], f: impl Fn(u8), i: usize) {
     );
 }
 
+/// The field slots and registrations of a source, written out.
+fn fields_of(language: &str, path: &str, source: &str) -> (Vec<String>, Vec<String>) {
+    use ctxgraph_core::graph::{RegisteredIn, RegisteredValue, Slot};
+    let graph = builtin(language)
+        .unwrap()
+        .unwrap()
+        .extract(Path::new(path), source.as_bytes())
+        .unwrap();
+    let slots = graph
+        .field_slots
+        .iter()
+        .map(|s| {
+            let pointer = if s.function_pointer { " fn" } else { "" };
+            format!("{}.{}#{}{pointer}", s.owner, s.name, s.index)
+        })
+        .collect();
+    let registrations = graph
+        .registrations
+        .iter()
+        .map(|r| {
+            let target = match &r.target {
+                RegisteredIn::Initializer {
+                    struct_type,
+                    slot: Slot::Named(f),
+                } => {
+                    format!("{struct_type}.{f}")
+                }
+                RegisteredIn::Initializer {
+                    struct_type,
+                    slot: Slot::Index(i),
+                } => {
+                    format!("{struct_type}#{i}")
+                }
+                RegisteredIn::Assignment { object, field } => format!("({object}).{field}"),
+            };
+            let value = match &r.value {
+                RegisteredValue::Function {
+                    name,
+                    qualifier: Some(q),
+                } => format!("{q}::{name}"),
+                RegisteredValue::Function {
+                    name,
+                    qualifier: None,
+                } => name.clone(),
+                RegisteredValue::Field { object, field } => format!("({object}).{field}"),
+            };
+            format!("{target} = {value} L{} in {}", r.line, r.from.0)
+        })
+        .collect();
+    (slots, registrations)
+}
+
+#[test]
+fn functions_stored_in_fields_are_registrations() {
+    let c = "\
+typedef int (*handler_fn)(int);
+struct cmd { const char *name; int (*run)(int); handler_fn hook, alt; int flags : 2; };
+typedef struct { void (*open)(void); } drv_t;
+static struct cmd cmds[] = { { \"add\", cmd_add, &cmd_hook }, { .run = cmd_sub, 0 } };
+static drv_t drv = { drv_open };
+void setup(struct cmd *c, struct cmd *d) {
+    c->run = cmd_mul;
+    d->hook = c->run;
+    c->name = \"x\";
+}
+";
+    assert_eq!(
+        fields_of("c", "a.c", c),
+        (
+            vec![
+                "cmd.name#0".to_owned(),
+                "cmd.run#1 fn".to_owned(),
+                "cmd.hook#2".to_owned(),
+                "cmd.alt#3".to_owned(),
+                "cmd.flags#4".to_owned(),
+                "drv_t.open#0 fn".to_owned(),
+            ],
+            vec![
+                "cmd#1 = cmd_add L4 in a.c#".to_owned(),
+                "cmd#2 = cmd_hook L4 in a.c#".to_owned(),
+                "cmd.run = cmd_sub L4 in a.c#".to_owned(),
+                "drv_t#0 = drv_open L5 in a.c#".to_owned(),
+                "(c).run = cmd_mul L7 in a.c#setup".to_owned(),
+                "(d).hook = (c).run L8 in a.c#setup".to_owned(),
+            ]
+        )
+    );
+    let cpp = "\
+struct Ops { void (*start)(); void stop(); static int count; void (*end)(); };
+class View { void (*paint)(View *); };
+void View::init() {
+    Ops ops{ &View::begin, &finish };
+    this->paint = &View::draw;
+}
+";
+    assert_eq!(
+        fields_of("cpp", "a.cpp", cpp),
+        (
+            vec![
+                "Ops.start#0 fn".to_owned(),
+                "Ops.end#1 fn".to_owned(),
+                "View.paint#0 fn".to_owned(),
+            ],
+            vec![
+                "Ops#0 = View::begin L4 in a.cpp#View::init".to_owned(),
+                "Ops#1 = finish L4 in a.cpp#View::init".to_owned(),
+                "(self).paint = View::draw L5 in a.cpp#View::init".to_owned(),
+            ]
+        )
+    );
+}
+
 #[test]
 fn functions_named_as_values_are_uses_references() {
     let c = "\

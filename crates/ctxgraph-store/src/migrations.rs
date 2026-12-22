@@ -207,6 +207,34 @@ CREATE TABLE dynamic_calls (
 CREATE INDEX dynamic_calls_src ON dynamic_calls(src);
 CREATE INDEX dynamic_calls_file ON dynamic_calls(file_id);
 ",
+    // Struct fields in order and what is stored in them, for calls through
+    // function pointers (design 5.16); files are extracted again, as above.
+    r"
+CREATE TABLE field_slots (
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    owner TEXT NOT NULL,
+    idx INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    function_pointer INTEGER NOT NULL
+);
+CREATE INDEX field_slots_owner ON field_slots(owner);
+CREATE INDEX field_slots_name ON field_slots(name);
+CREATE INDEX field_slots_file ON field_slots(file_id);
+CREATE TABLE registrations (
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    src TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    struct_type TEXT,
+    object TEXT,
+    field TEXT,
+    idx INTEGER,
+    value_name TEXT,
+    value_qualifier TEXT,
+    value_object TEXT,
+    value_field TEXT
+);
+CREATE INDEX registrations_file ON registrations(file_id);
+",
 ];
 
 /// Schema version this build writes.

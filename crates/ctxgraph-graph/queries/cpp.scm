@@ -215,3 +215,36 @@
   function: (subscript_expression
     argument: [(identifier) (field_expression) (qualified_identifier)] @name
     indices: (subscript_argument_list . (_) @dynamic.key))) @dynamic.member
+
+; The fields of struct bodies in order, under the struct's name and the
+; typedef naming it, and the functions and fields stored in fields.
+(struct_specifier
+  name: (type_identifier) @slots.owner
+  body: (field_declaration_list) @slots)
+
+(type_definition
+  type: (struct_specifier
+    body: (field_declaration_list) @slots)
+  declarator: (type_identifier) @slots.owner)
+
+(class_specifier
+  name: (type_identifier) @slots.owner
+  body: (field_declaration_list) @slots)
+
+(declaration
+  type: (_) @register.type
+  declarator: (init_declarator
+    declarator: (identifier)
+    value: (initializer_list) @register.list))
+
+(declaration
+  type: (_) @register.type
+  declarator: (init_declarator
+    declarator: (array_declarator)
+    value: (initializer_list) @register.array))
+
+(assignment_expression
+  left: (field_expression
+    argument: (_) @register.object
+    field: (field_identifier) @register.field)
+  right: (_) @register.value)

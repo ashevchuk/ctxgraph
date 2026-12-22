@@ -366,6 +366,62 @@ pub struct FileGraph {
     pub declarations: Vec<NodeId>,
     /// Calls whose callee no name tells.
     pub dynamic_calls: Vec<DynamicCall>,
+    /// The fields of C and C++ struct and class bodies, in order.
+    pub field_slots: Vec<FieldSlot>,
+    /// Functions and fields stored in fields (C and C++ function pointers).
+    pub registrations: Vec<Registration>,
+}
+
+/// A field of a struct or class body, by its place among the fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldSlot {
+    /// The struct's name, or the typedef naming an anonymous struct.
+    pub owner: String,
+    /// From 0; each declarator counts (`int a, b;` is two fields).
+    pub index: u32,
+    pub name: String,
+    /// Written as a function pointer (`int (*run)(int)`).
+    pub function_pointer: bool,
+}
+
+/// Something stored in a field: a function, or what another field holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registration {
+    /// The definition it is written in, or the file.
+    pub from: NodeId,
+    pub target: RegisteredIn,
+    pub value: RegisteredValue,
+    pub line: u64,
+}
+
+/// The field a [`Registration`] stores into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegisteredIn {
+    /// An initializer of a value or array of the struct type written
+    /// (`struct cmd cmds[] = { { cmd_add } }`, `.run = f`).
+    Initializer { struct_type: String, slot: Slot },
+    /// An assignment to a field of an object path (`x->run = f`), whose
+    /// type is found when it is resolved.
+    Assignment { object: String, field: String },
+}
+
+/// A field named, or taken by its place in a positional initializer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Slot {
+    Named(String),
+    Index(u32),
+}
+
+/// What a [`Registration`] stores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegisteredValue {
+    /// A function named so, qualified or not (`&View::worker`).
+    Function {
+        name: String,
+        qualifier: Option<String>,
+    },
+    /// What a field of another object path holds (`a->f = b->g`).
+    Field { object: String, field: String },
 }
 
 /// A call whose callee no name tells: of a variable, of a computed member
@@ -1037,6 +1093,9 @@ pub enum Ambiguity {
     /// Called on a value of unknown type by a name in
     /// [`ReferenceRules::library_methods`].
     LibraryMethod,
+    /// Called through a field more functions are stored in than a
+    /// reference may link to.
+    TooManyStored,
 }
 
 /// A reference that has definitions to link but no way to choose.
@@ -1432,20 +1491,7 @@ pub fn resolve_reference<'a>(
         narrow_to_imported_files(&mut possible, site.path, imported);
     }
     if *site.kind == EdgeKind::Uses {
-        // A type named as a value (an exception type given to a test macro)
-        // is not its constructor, which cannot be named so.
-        possible.retain(|c| !c.is_constructor() && c.node.name != JS_CONSTRUCTOR);
-    }
-    if *site.kind == EdgeKind::Uses && by_name && site.qualifier.is_none() {
-        // Most names passed or assigned are variables and constants, so a
-        // function named alone needs more than a call does: it must lie in
-        // the file or in a file it imports.
-        possible.retain(|c| {
-            c.node.path.as_os_str() == site.path.as_os_str()
-                || site
-                    .imported
-                    .is_some_and(|imported| imported.contains(&c.node.path))
-        });
+        narrow_uses(&mut possible, site, by_name);
     }
     if matches!(site.receiver, Receiver::NameOrMember | Receiver::Enclosing) {
         narrow_to_own_members(&mut possible, site);
@@ -1506,6 +1552,37 @@ pub fn resolve_reference<'a>(
 /// no other file of its own stem declares it: `impl.cpp` defining what the
 /// included `api.h` declares stays, `two.cpp` beside its own `two.h` does
 /// not.
+/// Narrows the candidates of a `uses` reference (a function named as a
+/// value).
+fn narrow_uses(possible: &mut Vec<&Candidate>, site: &ReferenceSite<'_>, by_name: bool) {
+    // A type named as a value (an exception type given to a test macro) is
+    // not its constructor, which cannot be named so.
+    possible.retain(|c| !c.is_constructor() && c.node.name != JS_CONSTRUCTOR);
+    if by_name && site.qualifier.is_none() {
+        // Most names passed or assigned are variables and constants, so a
+        // function named alone needs more than a call does: it must lie in
+        // the file or in a file it imports, or be declared there (a C
+        // prototype in an included header, defined in another source).
+        let seen = |c: &Candidate| {
+            c.node.path.as_os_str() == site.path.as_os_str()
+                || site
+                    .imported
+                    .is_some_and(|imported| imported.contains(&c.node.path))
+        };
+        let declared: Vec<(String, NodeKind)> = possible
+            .iter()
+            .filter(|c| c.declaration && seen(c))
+            .map(|c| (c.node.qualified_name.clone(), c.node.kind.clone()))
+            .collect();
+        possible.retain(|c| {
+            seen(c)
+                || declared
+                    .iter()
+                    .any(|(name, kind)| *name == c.node.qualified_name && *kind == c.node.kind)
+        });
+    }
+}
+
 fn narrow_to_imported_files(
     candidates: &mut Vec<&Candidate>,
     from: &std::path::Path,

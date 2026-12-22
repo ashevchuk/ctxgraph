@@ -1,5 +1,7 @@
 //! [`GraphStore`] on SQLite, in the same database file as the outputs.
 
+mod field_calls;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -7,14 +9,15 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use ctxgraph_core::graph::{
-    AmbiguousReference, Binding, CALL_STEP, Candidate, Confidence, Direction, DynamicForm,
-    ENCLOSING_FIELD, Edge, EdgeKind, FileGraph, FileLink, FileLinks, FileRecord, GraphOverview,
-    GraphStats, HELD_STEPS, ImportedFiles, Node, NodeId, NodeKind, Qualifier, Receiver,
-    ReferenceRules, ReferenceSite, Resolution, Score, Span, Step, TypeOf, TypeOfKind, Unlinked,
-    UnlinkedReference, ValueType, adapted_types, binding_for, expand_types, held_types,
-    is_object_path, last_part, resolve_reference, same_tail, steps,
+    Ambiguity, AmbiguousReference, Binding, CALL_STEP, Candidate, Confidence, Direction,
+    DynamicForm, ENCLOSING_FIELD, Edge, EdgeKind, FieldSlot, FileGraph, FileLink, FileLinks,
+    FileRecord, GraphOverview, GraphStats, HELD_STEPS, ImportedFiles, Node, NodeId, NodeKind,
+    Qualifier, Receiver, ReferenceRules, ReferenceSite, Resolution, Score, Span, Step, TypeOf,
+    TypeOfKind, Unlinked, UnlinkedReference, ValueType, adapted_types, binding_for, expand_types,
+    held_types, is_object_path, last_part, resolve_reference, same_tail, steps,
 };
 use ctxgraph_core::traits::GraphStore;
+use field_calls::{FUNCTION_POINTER, FieldCalls, StoredRegistration, ThroughField};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::open::{StoreOptions, open_database};
@@ -290,6 +293,12 @@ trait Definitions {
     fn candidates_named(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<Candidate>>;
     /// The imports `path` makes.
     fn imports(&self, path: &Path) -> ctxgraph_core::Result<Vec<StoredReference>>;
+    /// Every function or field stored in a field.
+    fn registrations(&self, family: &str) -> ctxgraph_core::Result<Vec<StoredRegistration>>;
+    /// The fields of the structs named `owner`.
+    fn slots_of(&self, owner: &str, family: &str) -> ctxgraph_core::Result<Vec<FieldSlot>>;
+    /// The fields named `name`, of any struct.
+    fn slots_named(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<FieldSlot>>;
 }
 
 /// A row of `type_of` and the file it is in.
@@ -304,6 +313,18 @@ impl StoredTypeOf {
     fn key(&self) -> (PathBuf, String) {
         (self.path.clone(), self.row.qualified_name.clone())
     }
+}
+
+/// Columns of `field_slots` read by [`slot_from_row`].
+const SLOT_COLUMNS: &str = "s.owner, s.idx, s.name, s.function_pointer";
+
+fn slot_from_row(row: &Row<'_>) -> rusqlite::Result<FieldSlot> {
+    Ok(FieldSlot {
+        owner: row.get(0)?,
+        index: row.get(1)?,
+        name: row.get(2)?,
+        function_pointer: row.get(3)?,
+    })
 }
 
 /// Reads `kind, qualified_name, name, types, path` of `type_of`.
@@ -384,6 +405,22 @@ impl Definitions for SqliteGraphStore {
             .map_err(storage_error)?;
         rows.collect::<Result<_, _>>().map_err(storage_error)
     }
+
+    fn registrations(&self, family: &str) -> ctxgraph_core::Result<Vec<StoredRegistration>> {
+        Ok(self
+            .stored_registrations(Some(family))?
+            .into_iter()
+            .map(|(row, _)| row)
+            .collect())
+    }
+
+    fn slots_of(&self, owner: &str, family: &str) -> ctxgraph_core::Result<Vec<FieldSlot>> {
+        self.slots_where("s.owner = ?1", owner, family)
+    }
+
+    fn slots_named(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<FieldSlot>> {
+        self.slots_where("s.name = ?1", name, family)
+    }
 }
 
 /// Every definition of the project, for queries that need them all.
@@ -398,6 +435,10 @@ struct AllDefinitions {
     type_of: HashMap<(String, String), Vec<StoredTypeOf>>,
     /// By the importing file.
     imports: HashMap<PathBuf, Vec<StoredReference>>,
+    /// By language family.
+    registrations: HashMap<String, Vec<StoredRegistration>>,
+    /// By language family.
+    slots: HashMap<String, Vec<FieldSlot>>,
 }
 
 impl Definitions for AllDefinitions {
@@ -436,6 +477,20 @@ impl Definitions for AllDefinitions {
     fn imports(&self, path: &Path) -> ctxgraph_core::Result<Vec<StoredReference>> {
         Ok(self.imports.get(path).cloned().unwrap_or_default())
     }
+
+    fn registrations(&self, family: &str) -> ctxgraph_core::Result<Vec<StoredRegistration>> {
+        Ok(self.registrations.get(family).cloned().unwrap_or_default())
+    }
+
+    fn slots_of(&self, owner: &str, family: &str) -> ctxgraph_core::Result<Vec<FieldSlot>> {
+        let slots = self.slots.get(family).into_iter().flatten();
+        Ok(slots.filter(|slot| slot.owner == owner).cloned().collect())
+    }
+
+    fn slots_named(&self, name: &str, family: &str) -> ctxgraph_core::Result<Vec<FieldSlot>> {
+        let slots = self.slots.get(family).into_iter().flatten();
+        Ok(slots.filter(|slot| slot.name == name).cloned().collect())
+    }
 }
 
 /// Resolves references, remembering what the project knows of each name.
@@ -451,6 +506,8 @@ struct Resolver<'a, D> {
     /// The types of each binding, by file, scope, name, whether a field and
     /// line.
     expanded: HashMap<(PathBuf, String, String, bool, u64), ValueTypes>,
+    /// By language family, loaded when a call through a field is resolved.
+    field_calls: HashMap<String, Rc<FieldCalls>>,
 }
 
 /// Values by language family, then by name, found without allocating.
@@ -602,6 +659,7 @@ impl<'a, D: Definitions> Resolver<'a, D> {
             candidates: Names::default(),
             imports: ImportGraph::default(),
             expanded: HashMap::new(),
+            field_calls: HashMap::new(),
         }
     }
 
@@ -771,7 +829,12 @@ impl<'a, D: Definitions> Resolver<'a, D> {
         for written in &types {
             let fields =
                 self.field_types(std::slice::from_ref(written), &reference.name, family, 0)?;
-            if !fields.is_empty() {
+            let pointer_field = self
+                .definitions
+                .slots_of(type_name(written), family)?
+                .iter()
+                .any(|slot| slot.name == reference.name && slot.function_pointer);
+            if !fields.is_empty() || pointer_field {
                 return Ok(Unlinked::ThroughField {
                     owner: type_name(written).to_owned(),
                 });
@@ -1470,7 +1533,28 @@ impl SqliteGraphStore {
             }
             let kind = &reference.kind;
             match resolver.resolve(&reference, &key.1, &candidates[&key])? {
-                Resolution::Unresolved => {}
+                Resolution::Unresolved => match resolver.through_field(&reference, &key.1)? {
+                    Some(ThroughField::Targets(targets)) => {
+                        for target in targets {
+                            if target.id != *id
+                                && seen.insert((target.id.0.clone(), kind.to_string()))
+                            {
+                                edges.push((field_edge(id, &target.id), target));
+                            }
+                        }
+                    }
+                    Some(ThroughField::Ambiguous(candidates))
+                        if seen.insert((key.0.clone(), kind.to_string())) =>
+                    {
+                        ambiguous.push(AmbiguousReference {
+                            name: key.0.clone(),
+                            kind: kind.clone(),
+                            candidates,
+                            reason: Ambiguity::TooManyStored,
+                        });
+                    }
+                    Some(ThroughField::Ambiguous(_)) | None => {}
+                },
                 Resolution::Ambiguous { candidates, reason } => {
                     if seen.insert((key.0.clone(), kind.to_string())) {
                         ambiguous.push(AmbiguousReference {
@@ -1546,6 +1630,32 @@ impl SqliteGraphStore {
             let kind = reference.kind;
             if links_here && seen.insert((source.id.0.clone(), kind.to_string())) {
                 out.push((inferred_edge(&source.id, &target.id, kind), source));
+            }
+        }
+        // Calls through the fields the target is stored in, named after
+        // the field rather than the target.
+        let calls = resolver.field_calls(&family)?;
+        for field in calls.fields_holding(&target.name) {
+            let rows = stmt
+                .query_map(params![field, &family], |row| {
+                    Ok((
+                        node_from_row(row)?,
+                        StoredReference::from_row(row, NODE_COLUMN_COUNT)?,
+                    ))
+                })
+                .map_err(storage_error)?;
+            for row in rows {
+                let (source, reference) = row.map_err(storage_error)?;
+                if source.id == target.id || reference.kind != EdgeKind::Calls {
+                    continue;
+                }
+                let links_here = matches!(
+                    resolver.through_field(&reference, &family)?,
+                    Some(ThroughField::Targets(targets)) if targets.iter().any(|t| t.id == target.id)
+                );
+                if links_here && seen.insert((source.id.0.clone(), EdgeKind::Calls.to_string())) {
+                    out.push((field_edge(&source.id, &target.id), source));
+                }
             }
         }
         Ok(out)
@@ -1657,6 +1767,91 @@ impl SqliteGraphStore {
                 .entry(PathBuf::from(&import.path))
                 .or_default()
                 .push(import);
+        }
+        Ok(found)
+    }
+
+    /// The stored registrations with their language family, of one family
+    /// or all.
+    fn stored_registrations(
+        &self,
+        family: Option<&str>,
+    ) -> ctxgraph_core::Result<Vec<(StoredRegistration, String)>> {
+        let family_sql = self.family("rf");
+        let filter = if family.is_some() {
+            format!("WHERE {family_sql} = ?1")
+        } else {
+            String::new()
+        };
+        let sql = format!(
+            "SELECT {}, {family_sql} FROM registrations g JOIN files rf ON rf.id = g.file_id {filter}",
+            StoredRegistration::COLUMNS
+        );
+        let mut stmt = self.conn.prepare_cached(&sql).map_err(storage_error)?;
+        let read = |row: &Row<'_>| {
+            Ok((
+                StoredRegistration::from_row(row)?,
+                row.get::<_, String>(StoredRegistration::COLUMN_COUNT)?,
+            ))
+        };
+        let rows = match family {
+            Some(family) => stmt.query_map([family], read),
+            None => stmt.query_map([], read),
+        }
+        .map_err(storage_error)?;
+        let mut found = Vec::new();
+        for row in rows {
+            if let (Some(registration), family) = row.map_err(storage_error)? {
+                found.push((registration, family));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Every registration, by language family.
+    fn all_registrations(&self) -> ctxgraph_core::Result<HashMap<String, Vec<StoredRegistration>>> {
+        let mut found: HashMap<String, Vec<StoredRegistration>> = HashMap::new();
+        for (registration, family) in self.stored_registrations(None)? {
+            found.entry(family).or_default().push(registration);
+        }
+        Ok(found)
+    }
+
+    /// The field slots matching `condition` on `value` in `family`.
+    fn slots_where(
+        &self,
+        condition: &str,
+        value: &str,
+        family: &str,
+    ) -> ctxgraph_core::Result<Vec<FieldSlot>> {
+        let sql = format!(
+            "SELECT {SLOT_COLUMNS} FROM field_slots s JOIN files sf ON sf.id = s.file_id
+             WHERE {condition} AND {} = ?2 ORDER BY s.owner, s.idx",
+            self.family("sf")
+        );
+        let mut stmt = self.conn.prepare_cached(&sql).map_err(storage_error)?;
+        let rows = stmt
+            .query_map(params![value, family], slot_from_row)
+            .map_err(storage_error)?;
+        rows.collect::<Result<_, _>>().map_err(storage_error)
+    }
+
+    /// Every field slot, by language family.
+    fn all_slots(&self) -> ctxgraph_core::Result<HashMap<String, Vec<FieldSlot>>> {
+        let sql = format!(
+            "SELECT {SLOT_COLUMNS}, {} FROM field_slots s JOIN files sf ON sf.id = s.file_id",
+            self.family("sf")
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(storage_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((slot_from_row(row)?, row.get::<_, String>(4)?))
+            })
+            .map_err(storage_error)?;
+        let mut found: HashMap<String, Vec<FieldSlot>> = HashMap::new();
+        for row in rows {
+            let (slot, family) = row.map_err(storage_error)?;
+            found.entry(family).or_default().push(slot);
         }
         Ok(found)
     }
@@ -1780,6 +1975,8 @@ impl SqliteGraphStore {
             bindings: self.all_bindings()?,
             type_of: self.all_type_of()?,
             imports: self.all_imports()?,
+            registrations: self.all_registrations()?,
+            slots: self.all_slots()?,
         };
         let mut resolver = Resolver::new(&definitions, &self.rules);
         let sql = format!(
@@ -1799,11 +1996,21 @@ impl SqliteGraphStore {
         for row in rows {
             let (reference, family) = row.map_err(storage_error)?;
             let key = (reference.name.clone(), family);
-            let Some(found) = definitions.candidates.get(&key) else {
-                continue;
+            let resolution = match definitions.candidates.get(&key) {
+                Some(found) => resolver.resolve(&reference, &key.1, found)?,
+                None => Resolution::Unresolved,
             };
-            if let Resolution::Targets(targets) = resolver.resolve(&reference, &key.1, found)? {
-                visit(&reference.path, &reference.source, &targets);
+            match resolution {
+                Resolution::Targets(targets) => visit(&reference.path, &reference.source, &targets),
+                Resolution::Unresolved => {
+                    if let Some(ThroughField::Targets(nodes)) =
+                        resolver.through_field(&reference, &key.1)?
+                    {
+                        let targets: Vec<&Node> = nodes.iter().collect();
+                        visit(&reference.path, &reference.source, &targets);
+                    }
+                }
+                Resolution::Ambiguous { .. } => {}
             }
         }
         Ok(nodes_by_id)
@@ -1839,6 +2046,14 @@ impl SqliteGraphStore {
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .map_err(storage_error)?;
         rows.collect::<Result<_, _>>().map_err(storage_error)
+    }
+}
+
+/// A call through a function pointer stored in a field.
+fn field_edge(from: &NodeId, to: &NodeId) -> Edge {
+    Edge {
+        origin: Some(FUNCTION_POINTER.to_owned()),
+        ..inferred_edge(from, to, EdgeKind::Calls)
     }
 }
 
@@ -1991,9 +2206,14 @@ impl GraphStore for SqliteGraphStore {
                 Resolution::Ambiguous { candidates, reason } => {
                     Unlinked::Ambiguous { candidates, reason }
                 }
-                Resolution::Unresolved => {
-                    resolver.why_unresolved(&reference, &key.1, !named.is_empty())?
-                }
+                Resolution::Unresolved => match resolver.through_field(&reference, &key.1)? {
+                    Some(ThroughField::Targets(_)) => continue,
+                    Some(ThroughField::Ambiguous(candidates)) => Unlinked::Ambiguous {
+                        candidates,
+                        reason: Ambiguity::TooManyStored,
+                    },
+                    None => resolver.why_unresolved(&reference, &key.1, !named.is_empty())?,
+                },
             };
             if seen.insert((
                 reference.name.clone(),
@@ -2243,6 +2463,57 @@ impl GraphStore for SqliteGraphStore {
     }
 }
 
+/// Stores the field slots and registrations of `graph`.
+fn insert_fields(
+    tx: &rusqlite::Transaction<'_>,
+    file_id: i64,
+    graph: &FileGraph,
+) -> ctxgraph_core::Result<()> {
+    let mut insert_slot = tx
+        .prepare_cached(
+            "INSERT INTO field_slots (file_id, owner, idx, name, function_pointer)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .map_err(storage_error)?;
+    for slot in &graph.field_slots {
+        insert_slot
+            .execute(params![
+                file_id,
+                slot.owner,
+                slot.index,
+                slot.name,
+                slot.function_pointer
+            ])
+            .map_err(storage_error)?;
+    }
+    let mut insert_registration = tx
+        .prepare_cached(
+            "INSERT INTO registrations (file_id, src, line, struct_type, object, field, idx,
+                                        value_name, value_qualifier, value_object, value_field)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )
+        .map_err(storage_error)?;
+    for registration in &graph.registrations {
+        let columns = StoredRegistration::columns_of(&registration.target, &registration.value);
+        insert_registration
+            .execute(params![
+                file_id,
+                registration.from.0,
+                registration.line,
+                columns.struct_type,
+                columns.object,
+                columns.field,
+                columns.index,
+                columns.value_name,
+                columns.value_qualifier,
+                columns.value_object,
+                columns.value_field,
+            ])
+            .map_err(storage_error)?;
+    }
+    Ok(())
+}
+
 /// Stores the nodes of `graph`, as [`insert_graph`] does.
 fn insert_nodes(
     tx: &rusqlite::Transaction<'_>,
@@ -2348,6 +2619,7 @@ fn insert_graph(
                 ])
                 .map_err(storage_error)?;
         }
+        insert_fields(tx, file_id, graph)?;
         let mut insert_binding = tx
             .prepare_cached(
                 "INSERT INTO bindings (file_id, scope, is_field, name, types, inferred, line)

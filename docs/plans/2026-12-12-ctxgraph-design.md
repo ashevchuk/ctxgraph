@@ -1216,25 +1216,42 @@ of guessed or left out. The shapes come from spannercg (MIT;
 - **Calls through C and C++ function pointers.** A struct field holding a
   function pointer (`int (*run)(int)`, or a field whose type is a typedef
   of one) is filled in one place and called in another, so `p->run(x)`
-  resolves to nothing today and the function stored there looks unused.
-  Such calls link by the pair (struct type, field):
-  - a registration binds a function to `S.field` through a positional
-    initializer of a value or array of `S` (matched by the field's index),
-    a designated initializer `.field = f`, or an assignment
-    `x.field = f` / `x->field = f` where `x` has type `S`;
-  - a call `recv->field(...)` or `recv.field(...)` whose object path has
-    type `S` (the existing type rules of section 5.4) links to every
-    function registered for `S.field`; when the type is unknown and only
-    one struct of the project has a function-pointer field of that name,
-    that struct is taken;
-  - `a->f = b->g` adds the functions registered for `B.g` to `A.f`;
-  - the edges are INFERRED, with the origin `function-pointer`, so
-    `neighbors` and `path` show how they came about. More than
-    `graph.max_reference_candidates` functions for one field leaves the
-    call ambiguous, as for any other reference.
-  Not covered at first: tables built by macros. A function registered by
-  passing it to another function (`set_handler(obj, on_click)`, the common
-  shape in embedded C libraries) is a `uses` edge (below), not a call.
+  resolves to nothing by name and the function stored there looks unused.
+  Such calls link by the pair (struct type, field). The extractor records
+  two things, the store resolves them when a call is asked about:
+  - the fields of each struct or class body in order
+    (`FileGraph::field_slots`, captured as `@slots` with `@slots.owner`,
+    the struct's name or the typedef naming an anonymous struct): name,
+    index (each declarator counts, `int a, b;` is two) and whether it is
+    written as a function pointer;
+  - registrations (`FileGraph::registrations`, captured as
+    `@register.list` with `@register.type`, or `@register.field` with
+    `@register.object` and `@register.value`): a function stored in a
+    field by a positional initializer of a value or array of `S` (the
+    field's index), a designated initializer `.field = f`, or an
+    assignment `x.field = f` / `x->field = f`; or another field stored in
+    it, `a->f = b->g`. A registration keeps the type written for an
+    initializer and the object path for an assignment, whose type is found
+    when it is resolved (the rules of section 5.4).
+  A call `recv->field(...)` or `recv.field(...)` that no definition of its
+  name links to, whose object path has type `S`, links to every function
+  registered for `S.field`: each registered name is resolved where it was
+  registered, as a `uses` reference there would be, and a field stored
+  from another field adds what that one holds (two steps at most). When
+  the object's type is unknown and only one struct has a field of that
+  name written as a function pointer or registered, that struct is taken.
+  Structs are matched by name, as written types are. The edges are
+  INFERRED with the origin `function-pointer`, in every direction and
+  answer (callers, paths, links between files); more than
+  `graph.max_reference_candidates` functions for one field leaves the call
+  ambiguous. A call through a field written as a function pointer that
+  nothing registers is reported as a call through a field where a path
+  breaks. Only names that some registration fills are tried, so calls of
+  other fields cost nothing more. Not covered at first: tables built by
+  macros, and nested initializers (`.ops = { .run = f }`). A function
+  registered by passing it to another function (`set_handler(obj,
+  on_click)`, the common shape in embedded C libraries) is a `uses` edge
+  (below), not a call.
 - **Where a path breaks.** When `graph path` finds no path, it says where
   the search ended instead of only "No path": the calls in the
   definitions it reached that link to nothing. Each carries its place and
@@ -1273,7 +1290,7 @@ of guessed or left out. The shapes come from spannercg (MIT;
   macro names the type, not its constructor). As most names passed or
   assigned are variables and constants, a name written alone links only to
   a function in its own file or in a file it imports or includes, directly
-  or not; a qualified name or one on an object resolves as a call does. A
+  or not, or to the definitions of a prototype seen there; a qualified name or one on an object resolves as a call does. A
   name that is a variable, parameter or local array in scope
   (`@shadow.name`) is dropped as for calls; a name the project does not
   define as a function resolves to nothing, as most passed values do.
@@ -1467,7 +1484,10 @@ or releases without an explicit request.
   within its file and what it imports, never to a constructor; calls no
   name tells are stored apart from references; `static` is internal
   linkage anywhere but in a C++ class body; "most referenced" counts are
-  worded as references, since `uses` is now an edge kind.
+  worded as references, since `uses` is now an edge kind. Calls through
+  function pointers match structs by name only, take the class of the
+  enclosing method for `this->field()`, and report too many stored
+  functions as their own kind of ambiguity (`Ambiguity::TooManyStored`).
 
 ## 11. Left to the builder
 

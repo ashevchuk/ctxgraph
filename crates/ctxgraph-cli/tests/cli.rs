@@ -1182,6 +1182,36 @@ fn a_function_named_as_a_value_is_a_step_of_a_path() {
 }
 
 #[test]
+fn a_function_named_as_a_value_links_to_the_definition_of_its_prototype() {
+    let env = Env::new();
+    write_project_file(&env, "draw.h", "void draw_bg(int x);\n");
+    write_project_file(
+        &env,
+        "draw_rect.c",
+        "#include \"draw.h\"\nvoid draw_bg(int x) {}\n",
+    );
+    write_project_file(
+        &env,
+        "draw.c",
+        "#include \"draw.h\"\nvoid init(struct ctx *c) { c->bg = draw_bg; }\n",
+    );
+    env.run(&["index"]);
+    let init = env.run(&[
+        "graph",
+        "neighbors",
+        "init",
+        "--direction",
+        "out",
+        "--kind",
+        "uses",
+    ]);
+    assert_eq!(
+        init,
+        "function init  draw.c:2-2\n  -> uses (inferred) function draw_bg  draw_rect.c:2-2\n"
+    );
+}
+
+#[test]
 fn a_type_named_as_a_value_does_not_link_to_its_constructor() {
     let env = Env::new();
     write_project_file(
@@ -1200,6 +1230,110 @@ fn a_type_named_as_a_value_does_not_link_to_its_constructor() {
 }
 
 #[test]
+fn calls_through_function_pointers_link_to_the_functions_stored_in_the_field() {
+    let env = Env::new();
+    write_project_file(
+        &env,
+        "drv.h",
+        "struct drv { const char *name; int (*open)(int); int (*close)(int); };\n\
+         typedef struct { int (*tick)(void); } timer_t;\n",
+    );
+    write_project_file(
+        &env,
+        "drv.c",
+        "#include \"drv.h\"\n\
+         static int uart_open(int p) { return p; }\n\
+         static int uart_close(int p) { return p; }\n\
+         static int spi_open(int p) { return p; }\n\
+         static int on_tick(void) { return 0; }\n\
+         static struct drv drivers[] = { { \"uart\", uart_open, uart_close }, { .open = spi_open } };\n\
+         void arm(timer_t *t) { t->tick = on_tick; }\n\
+         int start(struct drv *d) { return d->open(1); }\n\
+         int stop(struct drv *d) { return d->close(1); }\n\
+         int fire(timer_t *t) { return t->tick(); }\n",
+    );
+    env.run(&["index"]);
+    let opened = env.run(&["graph", "neighbors", "start", "--direction", "out"]);
+    assert!(
+        opened.contains("-> calls (inferred by function-pointer) function uart_open")
+            && opened.contains("-> calls (inferred by function-pointer) function spi_open")
+            && !opened.contains("uart_close"),
+        "{opened}"
+    );
+    let stopped = env.run(&["graph", "neighbors", "stop", "--direction", "out"]);
+    assert!(
+        stopped.contains("function uart_close") && !stopped.contains("open"),
+        "{stopped}"
+    );
+    assert!(
+        env.run(&["graph", "path", "fire", "on_tick"])
+            .contains("--calls (inferred by function-pointer)-->\nfunction on_tick"),
+    );
+    let callers = env.run(&["graph", "neighbors", "spi_open", "--direction", "in"]);
+    assert!(
+        callers.contains("<- calls (inferred by function-pointer) function start"),
+        "{callers}"
+    );
+    write_project_file(
+        &env,
+        "view.cpp",
+        "class View {\npublic:\n  void (*paint)(View *);\n  static void draw(View *v);\n  \
+         void init();\n  void show();\n};\n\
+         void View::draw(View *v) {}\n\
+         void View::init() { this->paint = &View::draw; }\n\
+         void View::show() { this->paint(this); }\n",
+    );
+    env.run(&["index"]);
+    let show = env.run(&["graph", "neighbors", "View::show", "--direction", "out"]);
+    assert!(
+        show.contains("-> calls (inferred by function-pointer) method View::draw"),
+        "{show}"
+    );
+}
+
+#[test]
+fn a_function_pointer_field_follows_fields_and_unknown_objects_and_the_candidate_limit() {
+    let env = Env::new();
+    write_project_file(
+        &env,
+        "ops.c",
+        "struct ops { void (*run)(void); };\n\
+         static void a(void) {}\n\
+         static void b(void) {}\n\
+         static void c(void) {}\n\
+         static void d(void) {}\n\
+         static struct ops many[] = { { a }, { b }, { c }, { d } };\n\
+         struct task { void (*act)(void); };\n\
+         struct link { void (*hop)(void); };\n\
+         static struct task t1 = { b };\n\
+         void copy(struct link *l, struct task *t) { l->hop = t->act; }\n\
+         void go(struct ops *o) { o->run(); }\n\
+         void jump(struct link *l) { l->hop(); }\n\
+         void guess(void) { current->act(); }\n",
+    );
+    env.run(&["index"]);
+    let go = env.run(&["graph", "neighbors", "go", "--direction", "out"]);
+    assert!(
+        go.contains(
+            "  -> calls run: ambiguous, 4 functions stored in that field (more than 3); not linked"
+        ),
+        "{go}"
+    );
+    // `hop` is stored from `act`, which holds `b`.
+    let jump = env.run(&["graph", "neighbors", "jump", "--direction", "out"]);
+    assert!(
+        jump.contains("  -> calls (inferred by function-pointer) function b  ops.c:3-3"),
+        "{jump}"
+    );
+    // `current` has no known type; `task` is the one struct with an `act`.
+    let guess = env.run(&["graph", "neighbors", "guess", "--direction", "out"]);
+    assert!(
+        guess.contains("  -> calls (inferred by function-pointer) function b  ops.c:3-3"),
+        "{guess}"
+    );
+}
+
+#[test]
 fn a_path_not_found_lists_calls_through_fields_and_unknown_members() {
     let env = Env::new();
     write_project_file(
@@ -1208,18 +1342,19 @@ fn a_path_not_found_lists_calls_through_fields_and_unknown_members() {
         "typedef int (*handler_fn)(int);\n\
          struct cmd { int (*run)(int); handler_fn hook; };\n\
          static int cmd_add(int x) { return x + 1; }\n\
-         static struct cmd cmds[] = { { cmd_add, 0 } };\n\
-         int dispatch(struct cmd *c, int v) { return c->run(v) + c->hook(v); }\n\
+         int dispatch(struct cmd *c, int v) { return c->run(v) + c->hook(v) + c->missing(v); }\n\
          int run_all(struct cmd *c) { printf(\"x\"); return dispatch(c, 1); }\n",
     );
     env.run(&["index"]);
+    // Nothing stores cmd_add in a field, so no call through one reaches it.
     let path = env.run(&["graph", "path", "run_all", "cmd_add"]);
     assert_eq!(
         path,
         "No path from run_all to cmd_add within 6 steps.\n\
          Calls that link to nothing in the 3 definitions the search reached:\n  \
-         cmd.c:5  hook in dispatch: through a field of cmd (a function pointer or a stored callback)\n  \
-         cmd.c:5  run in dispatch: cmd has no member of that name the graph knows\n  \
+         cmd.c:4  hook in dispatch: through a field of cmd (a function pointer or a stored callback)\n  \
+         cmd.c:4  run in dispatch: through a field of cmd (a function pointer or a stored callback)\n  \
+         cmd.c:4  missing in dispatch: cmd has no member of that name the graph knows\n  \
          Not listed, as they look like calls of libraries or macros: 0 calls on values of \
          library types or by library names, 0 calls of names the project defines only where \
          they cannot be meant, 1 call of names the project does not define.\n"

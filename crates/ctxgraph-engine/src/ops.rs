@@ -459,10 +459,11 @@ pub fn graph_neighbors(
             for reference in store.ambiguous_references(&center.id)? {
                 if kinds.is_empty() || kinds.contains(&reference.kind) {
                     let reason = ambiguity_reason(reference.reason, max);
+                    let among = ambiguous_among(reference.reason, reference.candidates);
                     let _ = writeln!(
                         answer.text,
-                        "  -> {} {}: ambiguous, {} definitions of that name ({reason}); not linked",
-                        reference.kind, reference.name, reference.candidates
+                        "  -> {} {}: ambiguous, {among} ({reason}); not linked",
+                        reference.kind, reference.name
                     );
                 }
             }
@@ -536,9 +537,28 @@ fn dynamic_reason(form: DynamicForm, key: Option<&str>) -> String {
     }
 }
 
+/// What an ambiguous reference has too many of.
+fn ambiguous_among(reason: Ambiguity, candidates: usize) -> String {
+    match reason {
+        Ambiguity::TooManyStored => count(
+            candidates,
+            "function stored in that field",
+            "functions stored in that field",
+        ),
+        Ambiguity::TooManyDefinitions | Ambiguity::LibraryMethod => {
+            format!(
+                "{} of that name",
+                count(candidates, "definition", "definitions")
+            )
+        }
+    }
+}
+
 fn ambiguity_reason(reason: Ambiguity, max_candidates: usize) -> String {
     match reason {
-        Ambiguity::TooManyDefinitions => format!("more than {max_candidates}"),
+        Ambiguity::TooManyDefinitions | Ambiguity::TooManyStored => {
+            format!("more than {max_candidates}")
+        }
         Ambiguity::LibraryMethod => {
             "called on a value, and library types have such a method too".to_owned()
         }
@@ -640,12 +660,12 @@ fn break_reason(why: &Unlinked, max_candidates: usize) -> Listed {
         ),
         Unlinked::Ambiguous {
             candidates,
-            reason: reason @ Ambiguity::TooManyDefinitions,
+            reason: reason @ (Ambiguity::TooManyDefinitions | Ambiguity::TooManyStored),
         } => Listed::Rank(
             2,
             format!(
-                "ambiguous, {} of that name ({})",
-                count(*candidates, "definition", "definitions"),
+                "ambiguous, {} ({})",
+                ambiguous_among(*reason, *candidates),
                 ambiguity_reason(*reason, max_candidates)
             ),
         ),

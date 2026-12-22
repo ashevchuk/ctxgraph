@@ -33,6 +33,8 @@
 //!
 //! Other captures (such as `@doc`) are ignored.
 
+mod fields;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -49,7 +51,7 @@ use ctxgraph_core::{Error, Result};
 use tree_sitter::{Language, Parser, Query, QueryCursor, QueryMatch, StreamingIterator};
 
 /// Bumped whenever the extraction logic changes output for the same query.
-const REVISION: u32 = 16;
+const REVISION: u32 = 17;
 /// How the built-in languages write the object a method runs on.
 const ENCLOSING_OBJECTS: &[&str] = &["self", "this", "cls"];
 /// Objects whose method is the parent's, not the enclosing type's own.
@@ -386,6 +388,19 @@ struct Captures {
     type_of: Vec<TypeOfCapture>,
     /// Byte ranges whose definitions have internal linkage.
     file_local: Vec<(usize, usize)>,
+    slots: Vec<ctxgraph_core::graph::FieldSlot>,
+    registrations: Vec<fields::RegistrationCapture>,
+}
+
+/// What a file's matches record besides definitions and references by name.
+#[derive(Default)]
+struct Facts {
+    file_local: Vec<(usize, usize)>,
+    shadows: Vec<Shadow>,
+    bindings: Vec<BindingCapture>,
+    type_of: Vec<TypeOfCapture>,
+    slots: Vec<ctxgraph_core::graph::FieldSlot>,
+    registrations: Vec<fields::RegistrationCapture>,
 }
 
 /// A variable or parameter and the range in which its name means it.
@@ -514,6 +529,9 @@ impl Extractor for QueryExtractor {
         );
         graph.file_local = definitions_within(&graph.nodes, &captured.file_local);
         graph.declarations = definitions_within(&graph.nodes, &declarations);
+        graph.field_slots = captured.slots;
+        let file = graph.nodes[0].id.clone();
+        graph.registrations = fields::owned(captured.registrations, &graph.nodes, &file);
         Ok(graph)
     }
 }
@@ -527,33 +545,13 @@ impl QueryExtractor {
         let mut references: Vec<RefCapture> = Vec::new();
         let mut local_types = Vec::new();
         let mut aliases = Vec::new();
-        let mut bindings = Vec::new();
-        let mut type_of = Vec::new();
-        let mut file_local = Vec::new();
-        let mut shadows = Vec::new();
         let mut module_aliases = Vec::new();
+        let mut facts = Facts::default();
 
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(query, tree.root_node(), source.bytes);
         while let Some(found) = matches.next() {
-            if let Some(local) = captured_node(found, names, LOCAL_FILE) {
-                file_local.extend(file_level_range(local, &source));
-                continue;
-            }
-            if let Some(variable) = captured_node(found, names, SHADOW_NAME) {
-                shadows.extend(self.shadow(variable, &source));
-                continue;
-            }
-            if has_capture(found, names, BINDING) {
-                bindings.extend(self.binding(found, names, &source));
-                continue;
-            }
-            if has_capture(found, names, TYPE_OF) {
-                type_of.extend(read_type_of(found, names, &source));
-                continue;
-            }
-            if has_capture(found, names, DYNAMIC) {
-                references.extend(read_dynamic_call(found, names, &source));
+            if self.read_fact(found, names, &source, &mut facts, &mut references) {
                 continue;
             }
             if let Some(local) = captured_node(found, names, MODULE_ALIAS) {
@@ -609,16 +607,49 @@ impl QueryExtractor {
         for reference in &mut references {
             expand_aliases(reference, &aliases, &module_aliases);
         }
-        drop_shadowed(&mut references, &shadows, &definitions);
-        drop_type_parameters(&local_types, &mut bindings, &mut type_of);
+        drop_shadowed(&mut references, &facts.shadows, &definitions);
+        drop_type_parameters(&local_types, &mut facts.bindings, &mut facts.type_of);
         Captures {
             definitions: definitions.into_values().collect(),
             scopes,
             references,
-            bindings,
-            type_of,
-            file_local,
+            bindings: facts.bindings,
+            type_of: facts.type_of,
+            file_local: facts.file_local,
+            slots: facts.slots,
+            registrations: facts.registrations,
         }
+    }
+
+    /// Reads a match that records a fact about the file rather than a
+    /// definition or reference by name; whether it was one.
+    fn read_fact<'tree>(
+        &self,
+        found: &QueryMatch<'_, 'tree>,
+        names: &[&str],
+        source: &Source<'tree>,
+        facts: &mut Facts,
+        references: &mut Vec<RefCapture>,
+    ) -> bool {
+        if let Some(local) = captured_node(found, names, LOCAL_FILE) {
+            facts.file_local.extend(file_level_range(local, source));
+        } else if let Some(variable) = captured_node(found, names, SHADOW_NAME) {
+            facts.shadows.extend(self.shadow(variable, source));
+        } else if has_capture(found, names, BINDING) {
+            facts.bindings.extend(self.binding(found, names, source));
+        } else if has_capture(found, names, TYPE_OF) {
+            facts.type_of.extend(read_type_of(found, names, source));
+        } else if has_capture(found, names, DYNAMIC) {
+            references.extend(read_dynamic_call(found, names, source));
+        } else if has_capture(found, names, fields::SLOTS) {
+            facts.slots.extend(fields::read_slots(found, names, source));
+        } else if has_capture(found, names, fields::REGISTER) {
+            let registrations = fields::read_registrations(self, found, names, source);
+            facts.registrations.extend(registrations);
+        } else {
+            return false;
+        }
+        true
     }
 
     /// `variable` and its scope; `None` outside every scope. The variable
